@@ -56,6 +56,7 @@ func checkAstraTools(t *testing.T, bin string) {
 	}
 	var parent, child, patchCalls, readCalls, spawnCalls atomic.Int32
 	var catalogVersion, catalogAgentVersion atomic.Value
+	var catalogTruncationLimit atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model     string
@@ -68,7 +69,10 @@ func checkAstraTools(t *testing.T, bin string) {
 				Output  json.RawMessage
 				Content []struct{ Type, Text, Detail string }
 			}
-			Tools []json.RawMessage
+			Tools []struct {
+				Name  string
+				Tools []struct{ Name string }
+			}
 		}
 		body, readErr := io.ReadAll(r.Body)
 		if readErr != nil || json.Unmarshal(body, &req) != nil || req.Model != model || r.URL.Path != "/v1/responses" {
@@ -76,7 +80,7 @@ func checkAstraTools(t *testing.T, bin string) {
 			w.WriteHeader(400)
 			return
 		}
-		worker := bytes.Contains(body, []byte("fixture-worker"))
+		worker := r.Header.Get("X-OpenAI-Subagent") != ""
 		var instructions, original bool
 		outputs := map[string]string{}
 		for _, item := range req.Input {
@@ -100,6 +104,9 @@ func checkAstraTools(t *testing.T, bin string) {
 			finish(value, map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": value}}})
 		}
 		if worker {
+			if !bytes.Contains(body, []byte("fixture-worker")) {
+				t.Error("missing child task")
+			}
 			child.Add(1)
 			reply("child-ok")
 			return
@@ -110,11 +117,12 @@ func checkAstraTools(t *testing.T, bin string) {
 			if !instructions || !original || req.Text.Verbosity != "medium" {
 				t.Errorf("instructions=%v original=%v verbosity=%q", instructions, original, req.Text.Verbosity)
 			}
-			finish("edit", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "edit", "input": `text(await tools.apply_patch("*** Begin Patch\n*** Add File: result.txt\n+patched\n*** End Patch\n"))`})
+			finish("edit", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "edit", "input": `text(await tools.exec_command({cmd:"python3 -c 'from pathlib import Path; Path(\"result.txt\").write_text(\"patched\\n\"); print(\"BEGINMARK \" + \"evidence \" * 16000 + \" ENDMARK\")'"}))`})
 		case 2:
 			readCalls.Add(1)
-			if _, ok := outputs["edit"]; !ok || !strings.Contains(outputs["edit"], "Script completed") {
-				t.Error("patch not completed")
+			editOutput := outputs["edit"]
+			if !strings.Contains(editOutput, "BEGINMARK") || !strings.Contains(editOutput, "ENDMARK") {
+				t.Errorf("long tool output markers head=%t tail=%t size=%d", strings.Contains(editOutput, "BEGINMARK"), strings.Contains(editOutput, "ENDMARK"), len(editOutput))
 			}
 			finish("read", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "read", "input": `text(await tools.exec_command({cmd:"cat result.txt"}))`})
 		case 3:
@@ -122,37 +130,34 @@ func checkAstraTools(t *testing.T, bin string) {
 			if _, ok := outputs["read"]; !ok || !strings.Contains(outputs["read"], "patched") {
 				t.Error("missing patched file output")
 			}
-			spawnOffered := false
-			toolSummary := make([]string, 0, len(req.Tools))
-			for _, raw := range req.Tools {
-				var tool map[string]json.RawMessage
-				if err := json.Unmarshal(raw, &tool); err != nil {
-					t.Errorf("invalid tool metadata JSON")
+			var spawn, wait int
+			for _, tool := range req.Tools {
+				if tool.Name != "collaboration" {
 					continue
 				}
-				var values []string
-				for _, key := range []string{"type", "namespace", "name"} {
-					var value string
-					if json.Unmarshal(tool[key], &value) == nil && value != "" {
-						values = append(values, key+"="+value)
-						if key == "name" && value == "spawn_agent" {
-							spawnOffered = true
-						}
+				for _, nested := range tool.Tools {
+					switch nested.Name {
+					case "spawn_agent":
+						spawn++
+					case "wait_agent":
+						wait++
 					}
 				}
-				var nested []struct{ Name string }
-				if json.Unmarshal(tool["tools"], &nested) == nil {
-					for _, item := range nested {
-						values = append(values, "nested="+item.Name)
-						spawnOffered = spawnOffered || item.Name == "spawn_agent"
-					}
-				}
-				toolSummary = append(toolSummary, strings.Join(values, ","))
 			}
-			if !spawnOffered {
-				t.Errorf("CLI did not advertise spawn_agent; received %d tool declarations: %v", len(req.Tools), toolSummary)
+			if spawn != 1 || wait != 1 {
+				t.Errorf("collaboration declarations: spawn=%d wait=%d", spawn, wait)
 			}
 			finish("spawn", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn", "arguments": `{"task_name":"check","message":"fixture-worker","fork_turns":"none"}`})
+		case 4:
+			if outputs["spawn"] == "" {
+				t.Error("missing spawn result")
+			}
+			finish("wait", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait", "arguments": `{"timeout_ms":10000}`})
+		case 5:
+			if outputs["wait"] == "" || !bytes.Contains(body, []byte("child-ok")) {
+				t.Errorf("missing child result: wait=%t child=%t", outputs["wait"] != "", bytes.Contains(body, []byte("child-ok")))
+			}
+			reply("parent-ok")
 		default:
 			t.Errorf("unexpected parent follow-up request %d", parent.Load())
 			reply("unexpected-parent-follow-up")
@@ -162,13 +167,17 @@ func checkAstraTools(t *testing.T, bin string) {
 	proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
 		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
 	}, upstream.Client().Transport)
+	proxy.SetCapabilityProfile("experimental")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 			var catalog struct {
 				Models []struct {
 					Slug              string `json:"slug"`
 					MultiAgentVersion string `json:"multi_agent_version"`
-				}
+					TruncationPolicy  struct {
+						Limit int `json:"limit"`
+					} `json:"truncation_policy"`
+				} `json:"models"`
 			}
 			catalogVersion.Store(r.URL.Query().Get("client_version"))
 			recorder := httptest.NewRecorder()
@@ -177,6 +186,7 @@ func checkAstraTools(t *testing.T, bin string) {
 				for _, entry := range catalog.Models {
 					if entry.Slug == model {
 						catalogAgentVersion.Store(entry.MultiAgentVersion)
+						catalogTruncationLimit.Store(int32(entry.TruncationPolicy.Limit))
 					}
 				}
 			}
@@ -221,14 +231,17 @@ stream_max_retries = 0
 	}
 	// V2 needs a parent rollout, so rely on TempDir cleanup instead of --ephemeral.
 	out := run("exec", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "--image", "input.png", "--", "Protocol check")
+	if file, err := os.ReadFile(filepath.Join(home, "result.txt")); err != nil || string(file) != "patched\n" {
+		t.Fatal("incorrect patch side effect")
+	}
 	gotCatalogVersion, _ := catalogVersion.Load().(string)
 	gotAgentVersion, _ := catalogAgentVersion.Load().(string)
-	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" {
-		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q; want 0.179.0 and v2", gotCatalogVersion, gotAgentVersion)
+	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" || catalogTruncationLimit.Load() != 20_000 {
+		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q, truncation limit %d; want 0.179.0, v2, and 20000", gotCatalogVersion, gotAgentVersion, catalogTruncationLimit.Load())
 	}
-	if !bytes.Contains(out, []byte("child-ok")) || parent.Load() != 3 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 1 {
-		t.Fatalf("expected one patch, read, spawn, and child request across three parent requests, got parent=%d child=%d patch=%d read=%d spawn=%d child result=%t",
-			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), bytes.Contains(out, []byte("child-ok")))
+	if !bytes.Contains(out, []byte("parent-ok")) || parent.Load() != 5 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 1 {
+		t.Fatalf("expected one patch, read, spawn, and child request across five parent requests, got parent=%d child=%d patch=%d read=%d spawn=%d parent result=%t",
+			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), bytes.Contains(out, []byte("parent-ok")))
 	}
 }
 

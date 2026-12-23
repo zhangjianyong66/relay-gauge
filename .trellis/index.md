@@ -19,7 +19,6 @@
 - docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
 - docs/mysql-test-environment.md — 查询私有临时 MySQL 的介质选择、并行回归、磁盘对照、隔离和清理规则。
 - docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
-- docs/mysql-test-environment.md — 查询本机测试入口、临时 MySQL 并行回归、磁盘对照、ECS2 只读验收及隔离边界。
 - docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
 - docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。

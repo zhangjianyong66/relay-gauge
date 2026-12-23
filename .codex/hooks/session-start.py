@@ -72,6 +72,8 @@ def _normalize_windows_shell_path(path_str: str) -> str:
 
 
 MAX_CONTEXT_CHARS = 4000
+# Match .codex/hooks.json so the host never silently drops the protected tail.
+CODEX_CONTEXT_CHARS = 2500
 
 RUNTIME_STATUS_VERSION = 1
 _LAST_PROJECT_DIR: Path | None = None
@@ -605,6 +607,20 @@ def _build_compact_current_state(
     return "\n".join(lines)
 
 
+def _has_codex_memory_instructions(repo_root: Path) -> bool:
+    """Only defer to an intact project block; inherited hooks need a fallback."""
+    agents = repo_root / "AGENTS.md"
+    try:
+        if agents.is_symlink() or not agents.is_file() or (repo_root / "AGENTS.override.md").exists():
+            return False
+        with agents.open(encoding="utf-8") as handle:
+            _, _, rest = handle.read(32768).partition("<!-- TRELLIS:START -->")
+    except (OSError, UnicodeError):
+        return False
+    block, end, _ = rest.partition("<!-- TRELLIS:END -->")
+    return bool(end) and "mini-trellis mem recall" in block and "$mini-trellis-remember" in block
+
+
 def _truncate_context(context_text: str, max_chars: int = MAX_CONTEXT_CHARS) -> tuple[str, bool]:
     """Bound injected context while retaining guidance and the final status block."""
     if len(context_text) <= max_chars:
@@ -858,7 +874,9 @@ def _deliver_context(trellis_dir: Path, hook_input: dict, platform: str | None, 
     else:
         remember_command = "/mini-trellis:remember"
 
-    output.write("""<session-context>
+    project_guidance = platform == "codex" and _has_codex_memory_instructions(trellis_dir.parent)
+    if not project_guidance:
+        output.write("""<session-context>
 mini-trellis SessionStart context. Orient from journal, spec, and research.
 </session-context>
 
@@ -874,13 +892,16 @@ mini-trellis SessionStart context. Orient from journal, spec, and research.
     output.write("\n</current-state>\n\n")
 
     output.write("<guidelines>\n")
-    output.write(
-        "Before a design, behavior change or project-specific answer, use the relevant entry above "
-        "if you need project knowledge. For remaining gaps use `mini-trellis mem recall <query>`; "
-        "expand missing context with `mini-trellis mem read <ref>`. If still insufficient, try one rewrite "
-        "using a term from the project. Stop when the evidence suffices.\n"
-        f"On a confirmed or corrected rule, run `{remember_command}` unless asked not to save.\n"
-    )
+    if project_guidance:
+        output.write("Follow AGENTS.md for mini-trellis lookup and saving; respect no-save requests.\n")
+    else:
+        output.write(
+            "Before a design, behavior change or project-specific answer, use the relevant entry above "
+            "if you need project knowledge. For remaining gaps use `mini-trellis mem recall <query>`; "
+            "expand missing context with `mini-trellis mem read <ref>`. If still insufficient, try one rewrite "
+            "using a term from the project. Stop when the evidence suffices.\n"
+            f"On a confirmed or corrected rule, run `{remember_command}` unless asked not to save.\n"
+        )
 
     if source == "compact" and platform in {"cursor", "codebuddy", "zcode", "kiro", "trae"}:
         output.write(
@@ -916,11 +937,15 @@ mini-trellis SessionStart context. Orient from journal, spec, and research.
             )
     output.write("</guidelines>\n\n")
 
-    output.write("""<ready>
+    if project_guidance:
+        output.write("<ready>Context loaded.</ready>")
+    else:
+        output.write("""<ready>
 Context loaded. Use journal, spec, research, and `mini-trellis mem` on demand. Save confirmed reusable knowledge in its topic. Journal entries are optional.
 </ready>""")
 
-    context_text, context_truncated = _truncate_context(output.getvalue())
+    limit = CODEX_CONTEXT_CHARS if platform == "codex" else MAX_CONTEXT_CHARS
+    context_text, context_truncated = _truncate_context(output.getvalue(), limit)
 
     content_hash = hashlib.sha256(context_text.encode("utf-8")).hexdigest()[:24]
 

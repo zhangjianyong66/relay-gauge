@@ -41,6 +41,36 @@ type codexModelContext struct {
 	maxContextWindow int
 }
 
+type contextCapabilityDiagnostic struct {
+	workingWindowTokens          int
+	maximumWindowTokens          int
+	autoCompactDefaultTokens     int
+	autoCompactDefaultPercent    int
+	autoCompactValueIsClientSide bool
+}
+
+func contextCapabilityFor(model string) (contextCapabilityDiagnostic, bool) {
+	context, ok := codexModelContexts[model]
+	if !ok {
+		return contextCapabilityDiagnostic{}, false
+	}
+	return contextCapabilityDiagnostic{
+		workingWindowTokens:          context.contextWindow,
+		maximumWindowTokens:          context.maxContextWindow,
+		autoCompactDefaultTokens:     context.contextWindow * 90 / 100,
+		autoCompactDefaultPercent:    90,
+		autoCompactValueIsClientSide: true,
+	}, true
+}
+
+func toolOutputTruncationLimit(model, version string, profile capabilityProfile) int {
+	const auditedLimit = 10_000
+	if model == "gpt-6.3-astra" && profile == profileExperimental && slices.Contains(astra.Versions, version) {
+		return 20_000
+	}
+	return auditedLimit
+}
+
 var codexModelContexts = map[string]codexModelContext{
 	"gpt-6.3-astra":            {contextWindow: 272_000, maxContextWindow: 872_000},
 	"gpt-6.2-sol":              {contextWindow: 500_000, maxContextWindow: 872_000},
@@ -77,7 +107,7 @@ func modelCatalogEntry(model string, priority int, version string, profile capab
 		"base_instructions": "",
 		"support_verbosity": false, "supports_reasoning_summary_parameter": false,
 		"context_window": context.contextWindow, "max_context_window": context.maxContextWindow,
-		"truncation_policy":            map[string]any{"mode": "tokens", "limit": 10_000},
+		"truncation_policy":            map[string]any{"mode": "tokens", "limit": toolOutputTruncationLimit(model, version, profile)},
 		"experimental_supported_tools": []string{},
 	}
 	// Advertise only profile-approved request options for the exact model slug.
@@ -93,5 +123,6 @@ func modelCatalogEntry(model string, priority int, version string, profile capab
 			maps.Copy(entry, astra.Fields)
 		}
 	}
+	entry["truncation_policy"] = map[string]any{"mode": "tokens", "limit": toolOutputTruncationLimit(model, version, profile)}
 	return entry, true
 }

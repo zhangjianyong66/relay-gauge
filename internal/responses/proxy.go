@@ -672,6 +672,14 @@ func writeResponsesModels(w http.ResponseWriter, models []string, version string
 			continue
 		}
 		entry, ok := modelCatalogEntry(model, len(catalog), version, profile)
+		if diagnostic, exists := contextCapabilityFor(model); exists {
+			slog.Info("responses.context_capabilities", "event", "responses.context_capabilities", "model", model,
+				"working_window_tokens", diagnostic.workingWindowTokens, "maximum_window_tokens", diagnostic.maximumWindowTokens,
+				"auto_compact_default_tokens", diagnostic.autoCompactDefaultTokens,
+				"auto_compact_default_percent", diagnostic.autoCompactDefaultPercent,
+				"auto_compact_value_is_client_side", diagnostic.autoCompactValueIsClientSide,
+				"tool_output_truncation_limit_tokens", toolOutputTruncationLimit(model, version, profile))
+		}
 		if !ok {
 			relayError(w, http.StatusServiceUnavailable, "model_catalog_metadata_missing",
 				"模型 "+model+" 没有匹配的 Codex CLI 目录元数据，请更新模型目录映射后重试。")

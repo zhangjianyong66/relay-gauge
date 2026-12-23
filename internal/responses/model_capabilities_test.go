@@ -104,3 +104,23 @@ func TestCodexModelContextsMatchPinnedCatalog(t *testing.T) {
 		t.Fatalf("pinned Codex context map = %#v, want %#v", codexModelContexts, want)
 	}
 }
+
+func TestContextCapabilityDiagnosticSeparatesWindowAndDefaultCompaction(t *testing.T) {
+	got, ok := contextCapabilityFor("gpt-6.3-astra")
+	if !ok {
+		t.Fatal("Astra context diagnostic missing")
+	}
+	want := contextCapabilityDiagnostic{
+		workingWindowTokens:          272_000,
+		maximumWindowTokens:          872_000,
+		autoCompactDefaultTokens:     244_800,
+		autoCompactDefaultPercent:    90,
+		autoCompactValueIsClientSide: true,
+	}
+	if got != want {
+		t.Fatalf("Astra context diagnostic = %#v, want %#v", got, want)
+	}
+	if _, ok := contextCapabilityFor("unknown"); ok {
+		t.Fatal("unknown model received context diagnostics")
+	}
+}
