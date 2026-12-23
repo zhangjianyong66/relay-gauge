@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>登录 · 模型退化检测</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/login.css">
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <section class="cover" aria-label="模型退化检测">
+      <div class="brand"><span class="brandmark" aria-hidden="true">◉</span>模型退化检测</div>
+      <div class="plate" aria-hidden="true">
+        <svg viewBox="0 0 600 440" role="presentation">
+          <defs>
+            <pattern id="grid" width="25" height="25" patternUnits="userSpaceOnUse"><path d="M25 0H0V25" fill="none" stroke="#c0d5b8" stroke-opacity=".11"/></pattern>
+            <g id="spokes" fill="none" stroke="#c1c9a5" stroke-width="1.2">
+              <path d="M-8 -4L0 -126M4 -8L63 -109M8 4L109 -63M8 4L126 0M4 8L109 63M-4 8L63 109M-8 4L0 126M-8 -4L-63 109M-4 -8L-109 63M4 -8L-126 0M8 -4L-109 -63M8 4L-63 -109"/>
+            </g>
+          </defs>
+          <rect width="600" height="440" fill="url(#grid)"/>
+          <g fill="none" stroke="#e1a078" stroke-width=".85" stroke-dasharray="4 6" opacity=".8"><path d="M0 247H600M271 0V440"/><circle cx="271" cy="247" r="162"/></g>
+          <g transform="translate(271 247)">
+            <circle r="139" fill="none" stroke="#f2eedc" stroke-width="8"/>
+            <circle r="129" fill="none" stroke="#b7c6ac" stroke-width="2"/>
+            <use href="#spokes"/><use href="#spokes" transform="rotate(15)"/>
+            <circle r="12" fill="#e8e7ce" stroke="#214734" stroke-width="3"/>
+          </g>
+          <g stroke-linecap="round" stroke-linejoin="round" fill="none">
+            <path d="M271 247L379 80L489 265Z" stroke="#183d2f" stroke-width="16"/>
+            <path d="M271 247L379 80L489 265Z" stroke="#e39a6e" stroke-width="8"/>
+            <path d="M489 265L581 58L370 67M379 80L347 22" stroke="#e39a6e" stroke-width="8"/>
+            <path d="M317 20Q348 22 373 17" stroke="#ecedd8" stroke-width="9"/>
+            <circle cx="489" cy="265" r="27" stroke="#e9e8cb" stroke-width="3"/>
+            <path d="M489 265L519 299H537" stroke="#e9e8cb" stroke-width="5"/>
+          </g>
+          <g class="fig-label"><path d="M150 169L110 134H45M512 273L548 312H588"/><text x="45" y="127">后轮</text><text x="550" y="334">曲柄</text></g>
+        </svg>
+      </div>
+      <div class="caption"><span></span> 鹈鹕骑自行车 <span class="caption-detail">/ 内联 SVG 动画对比</span></div>
+    </section>
+    <section class="entry" aria-labelledby="heading">
+      <div class="login-box">
+        <div class="lock" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="10" width="14" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg></div>
+        <h1 id="heading">登录工作台</h1>
+        <p class="hint">输入访问密码，管理中转站并对比动画作品。</p>
+        <form id="login">
+          <label for="password">访问密码</label>
+          <div class="field"><input type="password" id="password" name="password" required autocomplete="current-password" placeholder="请输入访问密码"><button class="reveal" type="button" id="reveal" aria-pressed="false">显示</button></div>
+          <p class="error" role="alert" id="error"></p>
+          <button class="submit" id="submit" type="submit"><span>进入工作台</span><span aria-hidden="true">→</span></button>
+        </form>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

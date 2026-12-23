@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pélican · La corniche</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:grid;place-items:center;background:#163e40}
+main{width:min(100%,160vh,1320px);line-height:0}
+svg{display:block;width:100%;height:auto}
+.ink{stroke:#173f40;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round}
+.type{font-family:Georgia,'Times New Roman',serif;fill:#173f40}
+.small{font:700 12px Arial,sans-serif;letter-spacing:3px;fill:#173f40}
+</style>
+</head>
+<body><main>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 625" role="img" aria-labelledby="title desc">
+<title id="title">Pélican, la corniche</title>
+<desc id="desc">Une affiche animée. Un pélican blanc au long bec orange pédale au bord de la mer sur un vélo vert. Son foulard rouge flotte au vent.</desc>
+<defs>
+ <clipPath id="window"><rect x="22" y="22" width="956" height="532" rx="3"/></clipPath>
+ <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".7" fill="#204b49" opacity=".21"/></pattern>
+ <pattern id="sea" width="190" height="42" patternUnits="userSpaceOnUse">
+ <path d="M3 14q12 2 24 0m5 0h8m66 17q17 2 34-1m6 0h6" fill="none" stroke="#f3eed5" stroke-width="2" opacity=".7"/>
+ </pattern>
+ <pattern id="road" width="240" height="27" patternUnits="userSpaceOnUse"><path d="M3 10h27m6 0h4m48 13h12m75-18h14" fill="none" stroke="#987d60" stroke-width="2" opacity=".55"/></pattern>
+ <g id="spokepair" fill="none" stroke="#537775" stroke-width="1.7"><path d="M-5 -3 0 -81M5 3 21 -78"/></g>
+ <g id="spokes">
+ <use href="#spokepair"/><use href="#spokepair" transform="rotate(30)"/><use href="#spokepair" transform="rotate(60)"/><use href="#spokepair" transform="rotate(90)"/><use href="#spokepair" transform="rotate(120)"/><use href="#spokepair" transform="rotate(150)"/><use href="#spokepair" transform="rotate(180)"/><use href="#spokepair" transform="rotate(210)"/><use href="#spokepair" transform="rotate(240)"/><use href="#spokepair" transform="rotate(270)"/><use href="#spokepair" transform="rotate(300)"/><use href="#spokepair" transform="rotate(330)"/>
+ <path d="M-2 -79v8" stroke="#183f40" stroke-width="3"/>
+ </g>
+ <g id="wheel">
+ <circle r="88" fill="none" stroke="#183f40" stroke-width="12"/>
+ <circle r="84" fill="none" stroke="#ecd6ab" stroke-width="7"/>
+ <circle r="80" fill="none" stroke="#587371" stroke-width="2"/>
+ <g class="spin"><use href="#spokes"/></g><circle r="7" fill="#e1c9a1" stroke="#173f40" stroke-width="3"/>
+ </g>
+ <g id="gull" fill="none" stroke="#486c66" stroke-width="2.5" stroke-linecap="round"><path d="M-12 0q8-2 12 5 5-9 13-10"/></g>
+ <g id="foot" class="ink"><path d="M-19-10q4-3 9 2l10 3 13-1q4 1 4 4L6 0q-10 3-20 1-7-2-5-11Z" fill="#f3a342"/><path d="m-4-4 11 2" fill="none" stroke="#b65c2c" stroke-width="1.5"/></g>
+ <path id="frame" d="M351 433 468 338 512 435 351 433Zm117-95 182-12-138 109m138-109 11 28q14 47 44 79"/>
+</defs>
+<rect width="1000" height="625" fill="#fbf1d9"/>
+<g clip-path="url(#window)">
+ <rect x="22" y="22" width="956" height="455" fill="#b9daca"/>
+ <circle cx="815" cy="136" r="79" fill="#fbd592"/><circle cx="815" cy="136" r="79" fill="url(#dots)" opacity=".32"/>
+ <g class="type"><text x="54" y="67" class="small">VÉLO CLUB DU LITTORAL</text>
+ <text x="48" y="146" font-size="90" font-weight="bold" letter-spacing="-5">Pélican<tspan fill="#d55c3b">.</tspan></text></g>
+ <use href="#gull" transform="translate(740 107) scale(.8)"/><use href="#gull" transform="translate(765 96) scale(.55)"/>
+ <g id="coast"><path d="M-30 323q90-38 159-26 82 18 179-4l97 34h210q102-17 153-46 67-35 125-33 66 0 171-29 92-36 174-26v151H-30Z" fill="#85afa1"/>
+ <g transform="translate(887 247)" class="ink" stroke-width="2"><path d="m-9 6 5-43h9l5 43" fill="#fbefd0"/><path d="m-7-12 2-13h12l1 13" fill="#cd6347" stroke="none"/><path d="M-7-38H7v-8H-7Zm-3-9 10-7 10 7Z" fill="#35605a"/></g></g>
+ <path d="M0 326q148-6 347 1t368-4q129-10 285 2v168H0Z" fill="#71b5b0"/>
+ <rect y="335" width="1000" height="140" fill="url(#sea)" id="ripples"/>
+ <g transform="translate(127 361)"><path d="m0 0 27-43v43Z" fill="#fff3d4"/><path d="m32-31 13 31H32Z" fill="#dd7856"/><path d="M-4 3h54l-9 7H4Z" fill="#486861"/></g>
+ <path d="M0 408h1000v10H0Z" fill="#ebe4c7"/><path d="M0 418h1000v24H0Z" fill="#bdc0a5"/><path d="M0 441h1000v121H0Z" fill="#e9cda6"/>
+ <path d="M0 442h1000" stroke="#81948a" stroke-width="2"/>
+ <rect y="448" width="1000" height="106" fill="url(#road)" id="gravel"/>
+ <ellipse cx="530" cy="528" rx="221" ry="7" fill="#9b966e" opacity=".45"/>
+ <g id="bike">
+ <g transform="translate(351 433)"><use href="#wheel"/></g><g transform="translate(705 433)"><use href="#wheel"/></g>
+ <g class="ink" fill="none">
+ <path d="m457 308 13 37m177-33 14 43" stroke-width="7"/>
+ <use href="#frame" stroke-width="11"/><use href="#frame" stroke="#23867b" stroke-width="6.5"/>
+ <path d="M644 303q-5-12 6-16l26-4q15-1 13 8t-16 7" stroke-width="6" stroke="#355756"/>
+ <path d="m646 312-3-12" stroke="#c6c2a8" stroke-width="7"/>
+ <path d="M662 290q35 4 11 33-9 12-6 23" stroke-width="1.7"/>
+ <path d="M424 301q11-6 30-2l27 2q6 1 2 6-7 6-18 4l-33-2q-10-1-8-8Z" fill="#864a39"/>
+ <circle cx="512" cy="435" r="21" fill="#e6d7b5" stroke-width="4"/><circle cx="512" cy="435" r="14" stroke-width="3"/>
+ <path d="m350 425 160-11a21 21 0 0 1 3 42l-163-16a8 8 0 0 1 0-15Z" stroke-width="2.5"/>
+ </g>
+ </g>
+ <g id="farleg" class="ink"><path id="farOutline" fill="none" stroke-width="13"/><path id="farLimb" fill="none" stroke="#ca8338" stroke-width="8"/><g id="farPedal"><rect x="-14" width="28" height="6" rx="2" fill="#42625b"/><use href="#foot"/></g></g>
+ <g id="rider" class="ink">
+ <!-- Tail, body and the folded neck share one silhouette. -->
+ <path d="M354 245q-28-9-53-35 22 4 47 7-25-14-36-32 31 16 70 17 61-19 99 5 19 13 31 9 13-4 13-22 0-24 13-42 7-12 22-18 24-9 44 5 16 10 12 27-4 12-20 18l-12 4q-12 3-12 17 2 33-15 60-22 36-71 40-48 5-87-19-23-14-45-41Z" fill="#fff4d8"/>
+ <path d="M349 227q44 12 70 2 19-9 36 2-14 17-44 20 18 7 39 5-22 16-48 9-32-14-53-38Z" fill="#486866"/>
+ <path d="M480 292q53-4 74-38 12-18 12-48" fill="none" stroke="#ccc7a9" stroke-width="5"/>
+ <path d="M537 154q-7-3-17-1 6-6 18-9l-10-2q10-6 20-6" fill="#fff4d8"/>
+ <!-- The pouch hangs below the long, slightly hooked upper bill. -->
+ <path d="M595 163q36 8 75 13l72 8q-8 12-28 15-37 7-70 3-37-4-54-29Z" fill="#efa149"/>
+ <path d="M592 157q10-4 23-1 58 11 111 19 23 3 23 10-1 7-8 10l-1-9q-79-6-148-18Z" fill="#ffd075"/>
+ <path d="M610 178q23 15 50 17" fill="none" stroke="#d87e3e" stroke-width="2"/>
+ <ellipse cx="585" cy="153" rx="9" ry="10" fill="#f3c771" stroke-width="2"/><circle cx="588" cy="153" r="4.3" fill="#173f40" stroke="none"/><circle cx="589" cy="151" r="1.5" fill="#fff8d9" stroke="none"/>
+ <path d="M522 201q19 10 48 7l-2 12q-23 4-47-7Z" fill="#d8573b"/>
+ <path id="scarf" d="M527 207q-24-20-52-12-17 4-36-8l10 17q20 10 38 3 17-5 36 7Z" fill="#e96b47"/>
+ <path d="M530 205q-8-5-12 1-4 8 4 12 8-1 10-7Z" fill="#b94b37"/>
+ <!-- The near wing reaches the handlebar. -->
+ <path d="M424 218q18-20 49-6 34 14 66 30 47 26 104 37 10 1 16 7 0 5-11 5l-13-2q7 6 3 8-22-2-47-11-46-9-89-19-40-7-68-22-16-9-10-27Z" fill="#f4e8c9"/>
+ <path d="M450 231q36 21 78 28m-50-8q47 20 96 24m-20-12q36 16 68 20" fill="none" stroke="#acb6a4" stroke-width="2.6"/>
+ </g>
+ <g class="ink"><path id="crank" fill="none" stroke-width="7"/><circle cx="512" cy="435" r="5" fill="#c6c0a2"/>
+ <path id="nearOutline" fill="none" stroke-width="15"/><path id="nearLimb" fill="none" stroke="#f2ad4e" stroke-width="10"/>
+ <g id="nearPedal"><rect x="-15" width="30" height="6" rx="2" fill="#435751"/><use href="#foot"/></g>
+ </g>
+</g>
+<path d="M52 577h896" stroke="#b5b39a"/>
+<text x="52" y="604" class="small">LA CORNICHE</text>
+<text x="500" y="605" class="type" font-style="italic" font-size="19" text-anchor="middle">Promenade à bicyclette</text>
+<text x="949" y="604" class="small" text-anchor="end">CÔTE ATLANTIQUE</text>
+</svg></main>
+<script>
+const el = id => document.getElementById(id);
+const tau = Math.PI * 2;
+const wheels = document.querySelectorAll('.spin');
+const start = performance.now();
+function drawLeg(side, phase, hipX, hipY) {
+  const x = 512 + 35 * Math.cos(phase);
+  const y = 435 + 35 * Math.sin(phase);
+  const ax = x - 17, ay = y - 9;
+  const dx = ax - hipX, dy = ay - hipY;
+  const length = Math.hypot(dx, dy);
+  const upper = 94, lower = 102;
+  const along = (upper * upper - lower * lower + length * length) / (2 * length);
+  const bend = Math.sqrt(Math.max(0, upper * upper - along * along));
+  const kx = hipX + (along * dx + bend * dy) / length;
+  const ky = hipY + (along * dy - bend * dx) / length;
+  const line = 'M'+hipX+' '+hipY+' L'+kx+' '+ky+' '+ax+' '+ay;
+  el(side+'Outline').setAttribute('d',line);
+  el(side+'Limb').setAttribute('d',line);
+  el(side+'Pedal').setAttribute('transform','translate('+x+' '+y+')');
+  return [x,y];
+}
+function animate(now) {
+  const seconds = (now - start) / 1000;
+  const phase = seconds * tau / 1.65;
+  const bob = 2.4 * Math.sin(2 * phase);
+  const travel = seconds * 320;
+  wheels.forEach(wheel => wheel.setAttribute('transform','rotate('+(travel / 92 * 180 / Math.PI % 360)+')'));
+  el('road').setAttribute('patternTransform','translate('+(-travel % 240)+' 0)');
+  el('sea').setAttribute('patternTransform','translate('+(-seconds * 16 % 190)+' 0)');
+  el('rider').setAttribute('transform','translate(0 '+bob+')');
+  el('scarf').setAttribute('transform','rotate('+(3.4*Math.sin(phase*2))+' 526 208)');
+  drawLeg('far',phase+Math.PI,449,289+bob);
+  const pedal = drawLeg('near',phase,465,295+bob);
+  el('crank').setAttribute('d','M512 435L'+pedal.join(' '));
+  requestAnimationFrame(animate);
+}
+animate(start);
+</script>
+</body></html>

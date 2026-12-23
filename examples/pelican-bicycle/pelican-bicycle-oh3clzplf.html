@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鹈鹕的月下骑行</title>
+<style>
+  * { box-sizing: border-box }
+  html, body { height: 100%; margin: 0 }
+  body { display: grid; place-items: center; background: #152b39 }
+  svg { display: block; width: min(100vw, 166.67vh); height: auto }
+</style>
+</head>
+<body>
+<svg viewBox="0 0 1000 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">鹈鹕的月下骑行</title>
+  <desc id="desc">戴着水手帽的白鹈鹕在海边骑一辆朱红色自行车，脚蹼交替踩动踏板，身后掠过岛屿和灯塔。</desc>
+  <defs>
+    <linearGradient id="sky" x2=".23" y2="1">
+      <stop stop-color="#192f49"/><stop offset=".62" stop-color="#587e8a"/><stop offset="1" stop-color="#f3b59e"/>
+    </linearGradient>
+    <linearGradient id="sea" x2="0" y2="1"><stop stop-color="#88b6ad"/><stop offset="1" stop-color="#477786"/></linearGradient>
+    <linearGradient id="light"><stop stop-color="#fff5c5" stop-opacity=".46"/><stop offset="1" stop-color="#fff5c5" stop-opacity="0"/></linearGradient>
+    <pattern id="stars" width="249" height="131" patternUnits="userSpaceOnUse">
+      <g fill="#ffebc7"><circle cx="32" cy="29" r="1.4"/><circle cx="68" cy="85" r="1" opacity=".65"/>
+      <circle cx="219" cy="53" r="1.2"/><path d="m154 100 1 3.2 3 1-3 1-1 3-1-3-3-1 3-1z"/></g>
+    </pattern>
+    <pattern id="islands" width="1100" height="390" patternUnits="userSpaceOnUse">
+      <path d="M0 387 Q44 365 94 367 T214 347 Q252 319 294 336 T381 348 Q428 338 460 359 T589 373 Q645 363 684 379 T824 367 Q890 333 947 357 T1100 387 V390H0Z" fill="#516979"/>
+      <g transform="translate(805 367)">
+        <path d="M-8 1 -4-56H4L8 1Z" fill="#ebdabe"/><path d="m-6-24 11-7 1 10-12 7Z" fill="#b47169"/>
+        <path d="M-6-56V-66H6V-56Z" fill="#fff1ab"/><path d="m-9-66 9-8 9 8zM-8-57H8V-54H-8Z" fill="#374e60"/>
+        <path d="m5-65 143-19v43L5-58Z" fill="url(#light)"/>
+      </g>
+      <animateTransform attributeName="patternTransform" type="translate" from="0 0" to="-1100 0" dur="95s" repeatCount="indefinite"/>
+    </pattern>
+    <pattern id="ripples" width="184" height="43" patternUnits="userSpaceOnUse">
+      <path d="M4 8q19-2 36 0m7 0h9m49 18q20-2 43 0m8 0h11" fill="none" stroke="#c8ddd1" stroke-opacity=".55" stroke-width="1.7"/>
+      <animateTransform attributeName="patternTransform" type="translate" from="0 0" to="-184 0" dur="6s" repeatCount="indefinite"/>
+    </pattern>
+    <pattern id="road" width="235" height="60" patternUnits="userSpaceOnUse">
+      <path d="M8 27h32m8 0h4m95 16h23m37-36h13" fill="none" stroke="#e3c29f" stroke-width="2.8" stroke-linecap="round"/>
+      <animateTransform attributeName="patternTransform" type="translate" from="0 0" to="-235 0" dur="1s" repeatCount="indefinite"/>
+    </pattern>
+    <g id="wheel">
+      <circle r="75" fill="none" stroke="#203746" stroke-width="11"/>
+      <circle r="70" fill="none" stroke="#f4dfb7" stroke-width="5"/>
+      <g stroke="#435d64" stroke-width="1.8">
+        <path id="spokePair" d="M-68 0H68M0-68V68"/>
+        <use href="#spokePair" transform="rotate(22.5)"/><use href="#spokePair" transform="rotate(45)"/><use href="#spokePair" transform="rotate(67.5)"/>
+        <path d="M24-66q10 4 17 9" fill="none" stroke="#ffc965" stroke-width="5"/>
+        <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="2.15s" repeatCount="indefinite"/>
+      </g>
+      <circle r="8" fill="#e7be87" stroke="#253c47" stroke-width="3"/>
+    </g>
+    <path id="frame" d="M352 468 428 361 481 457 352 468 M428 361 587 348 481 457 M583 333 644 468"/>
+    <g id="foot">
+      <path d="M-8-12Q-2-8 4-7L21-4Q24-1 17 0L24 3Q23 6 15 5L-5 3Q-13 2-11-5Z"/>
+      <path d="m1-4 13 4" fill="none" stroke-width="1.3"/>
+    </g>
+  </defs>
+  <rect width="1000" height="405" fill="url(#sky)"/>
+  <rect width="1000" height="275" fill="url(#stars)"/>
+  <g fill="#ffedc7"><circle cx="168" cy="119" r="66" opacity=".055"/><circle cx="168" cy="119" r="56" opacity=".09"/><circle cx="168" cy="119" r="46"/></g>
+  <path d="M0 157h115q9-12 21-4 12-7 23 1 27-3 40 4H0Z" fill="#8aa1aa" opacity=".73"/>
+  <rect y="270" width="1000" height="120" fill="url(#islands)"/>
+  <rect y="390" width="1000" height="132" fill="url(#sea)"/><rect y="394" width="1000" height="129" fill="url(#ripples)"/>
+  <path d="M0 508h1000v92H0z" fill="#cfa888"/><path d="M0 509h1000" stroke="#f5d3b2" stroke-width="5"/>
+  <rect y="523" width="1000" height="77" fill="url(#road)"/>
+  <ellipse cx="498" cy="549" rx="223" ry="8" fill="#5b565a" opacity=".24"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <use href="#wheel" x="352" y="468"/><use href="#wheel" x="644" y="468"/>
+    <g fill="none" stroke="#293c48">
+      <path id="farLeg" stroke="#915943" stroke-width="11"/>
+      <path id="farCrank" stroke-width="7"/>
+    </g>
+    <g id="farPedal"><path d="M-13 4H16" stroke="#354953" stroke-width="6"/><use href="#foot" fill="#c58858" stroke="#8d5946" stroke-width="2"/></g>
+    <g fill="none">
+      <use href="#frame" stroke="#663f40" stroke-width="12"/><use href="#frame" stroke="#df634a" stroke-width="8"/>
+      <path d="m444 360 115-10" stroke="#ffba7f" stroke-width="2"/>
+      <path d="m352 459 128-17a15 15 0 1 1 2 30l-130 4a8 8 0 0 1 0-17z" stroke="#33444b" stroke-width="3.5"/>
+      <path d="m428 362-9-22m166-2-8-24q-3-13 11-13h16" stroke="#293f4a" stroke-width="8"/>
+      <path d="M594 301h14" stroke="#a86549" stroke-width="9"/>
+      <path d="M598 307q30 29 1 59" stroke="#3b525a" stroke-width="2"/>
+    </g>
+    <path d="M388 330q8-5 23-1 14 5 35 3 10 0 7 7-17 8-52 3-14-2-13-12z" fill="#64463f" stroke="#303d45" stroke-width="3"/>
+    <circle cx="481" cy="457" r="17" fill="#f0b464" stroke="#734d47" stroke-width="4"/>
+    <path id="nearCrank" stroke="#354651" stroke-width="8"/>
+    <path id="nearLegEdge" fill="none" stroke="#92583f" stroke-width="13"/>
+    <path id="nearLeg" fill="none" stroke="#e5a15e" stroke-width="9"/>
+    <g id="nearPedal"><path d="M-14 5H17" stroke="#293f49" stroke-width="7"/><use href="#foot" fill="#efa758" stroke="#975e42" stroke-width="2.2"/></g>
+    <circle cx="481" cy="457" r="5" fill="#fce2a2"/>
+    <g id="rider" stroke="#304754" stroke-width="3.4">
+      <!-- The tail, belly and curved neck share one silhouette. -->
+      <path d="M275 248Q301 256 329 253Q367 226 411 231Q447 237 459 216Q467 201 459 179Q448 144 468 121Q486 101 513 108Q539 113 541 138Q543 157 525 171Q505 187 514 214Q527 252 509 285Q490 324 454 334Q402 349 357 318Q339 306 321 285L276 272 294 268Z" fill="#f9edcd"/>
+      <path d="M291 258q30 9 50 5 37 39 77 40 46 8 76-16-15 29-48 40-54 15-92-21l-30-27-40-9 15-2z" fill="#c7d5cc" stroke="none"/>
+      <path d="M327 259q34-24 78-13 22 6 40 26-34 17-73 8-23-6-45-21z" fill="#dde4d6"/>
+      <path d="M337 260q29 18 56 17m-41-21q24 13 45 13" fill="none" stroke="#9eafa9" stroke-width="2"/>
+      <!-- Soft gular pouch and long upper bill with a hooked nail. -->
+      <path d="M516 148Q559 155 702 170Q674 191 631 205Q579 222 545 200Q524 186 516 148Z" fill="#edaa65"/>
+      <path d="M535 162q13 32 44 39m-26-36q13 24 38 31m-19-28q12 16 27 22" fill="none" stroke="#cb875d" stroke-width="2"/>
+      <path d="M520 143Q557 142 606 149L695 160Q715 163 711 172Q708 180 698 180L701 172Q637 169 576 160L520 155Z" fill="#ffcb78"/>
+      <path d="M542 147q21 0 31 3" fill="none" stroke="#ad744c" stroke-width="2"/>
+      <circle cx="512" cy="137" r="10" fill="#fff6da" stroke-width="2"/><circle cx="515" cy="138" r="5.2" fill="#263b48" stroke="none"/><circle cx="517" cy="136" r="1.5" fill="white" stroke="none"/>
+      <g transform="rotate(-9 487 112)">
+        <path d="M461 112q-16-18-9-25 9-9 27-5 11-10 24-4 11 5 8 21l-2 8Z" fill="#f7eaca"/>
+        <path d="M458 103q24 2 51-6l2 12q-25 8-51 6z" fill="#344e64"/>
+        <path d="M506 106q16-2 20 0-2 7-19 7z" fill="#263c50"/>
+      </g>
+      <path fill="#db6254" d="M465 218Q437 218 417 207T374 207L386 212 372 217Q398 212 417 222T466 229Z">
+        <animate attributeName="d" dur=".9s" repeatCount="indefinite" values="M465 218Q437 218 417 207T374 207L386 212 372 217Q398 212 417 222T466 229Z;M465 218Q439 210 417 216T374 200L383 211 369 212Q397 232 417 225T466 229Z;M465 218Q437 218 417 207T374 207L386 212 372 217Q398 212 417 222T466 229Z"/>
+      </path>
+      <path d="M459 208q22 15 52 5l3 12q-32 12-57-4z" fill="#e77559"/>
+      <!-- The near wing reaches all the way to the handlebar grip. -->
+      <path d="M422 250Q439 235 459 247Q487 262 521 276Q550 289 586 292Q600 293 606 300Q600 306 587 304Q591 310 577 308Q523 306 482 293Q447 282 425 269" fill="#e9e6cd"/>
+      <path d="M467 265q54 28 112 33m-91-24q38 15 67 18" fill="none" stroke="#aabbb4" stroke-width="2"/>
+    </g>
+  </g>
+</svg>
+<script>
+  const element = id => document.getElementById(id);
+  const rider = element('rider');
+  const legs = [
+    { paths: [element('nearLegEdge'), element('nearLeg')], crank: element('nearCrank'), pedal: element('nearPedal'), hip: 434, offset: 0 },
+    { paths: [element('farLeg')], crank: element('farCrank'), pedal: element('farPedal'), hip: 446, offset: Math.PI }
+  ];
+  function animate(time) {
+    const phase = time * 2 * Math.PI / 1600;
+    const bob = 2 * Math.cos(2 * phase);
+    rider.setAttribute('transform', 'rotate(' + bob * .19 + ' 594 301) translate(0 ' + bob * .52 + ')');
+    for (const leg of legs) {
+      const angle = phase + leg.offset;
+      const x = 481 + 29 * Math.cos(angle);
+      const y = 457 + 29 * Math.sin(angle);
+      const hipY = 320 + bob;
+      const ankleX = x - 6;
+      const ankleY = y - 9;
+      const dx = ankleX - leg.hip;
+      const dy = ankleY - hipY;
+      const length = Math.hypot(dx, dy);
+      const bend = Math.sqrt(Math.max(0, 89 * 89 - length * length / 4));
+      const jointX = (leg.hip + ankleX) / 2 + dy / length * bend;
+      const jointY = (hipY + ankleY) / 2 - dx / length * bend;
+      const shape = 'M' + leg.hip + ' ' + hipY + ' L' + jointX + ' ' + jointY + ' L' + ankleX + ' ' + ankleY;
+      for (const path of leg.paths) path.setAttribute('d', shape);
+      leg.crank.setAttribute('d', 'M481 457L' + x + ' ' + y);
+      leg.pedal.setAttribute('transform', 'translate(' + x + ' ' + y + ')');
+    }
+    requestAnimationFrame(animate);
+  }
+  animate(0);
+</script>
+</body>
+</html>

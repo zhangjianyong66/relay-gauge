@@ -1,0 +1,87 @@
+{
+  "browser-extension/manifest.json": {
+    "generic-api-key": [
+      "4f4d704d79b46a75fce9f149b569306330bdb7338ab0a94c43ad7d2f898d432a"
+    ]
+  },
+  "browser-extension/nexotoken.test.cjs": {
+    "authorization-header": [
+      "2159594d968096985803acfde57cfc9625c14dd2e27747faeec37391e4552383"
+    ],
+    "literal-api-token": [
+      "0007219c7db9aff10ef778f4b97f96b6cfc64483ea96a611605885a19a21bbd0",
+      "93a6233fdd29d92c7e5895f95500b7bed9d7fbdd6d2b06e9924813c96aa59842"
+    ]
+  },
+  "browser-extension/shuai.test.cjs": {
+    "authorization-header": [
+      "b8d65e12cfd2e8a116ce842d37b98969b0160658d9cf64de678cd5b4c1f85e87"
+    ]
+  },
+  "browser-extension/sub2api.test.cjs": {
+    "authorization-header": [
+      "090247ec234b2e3b0b926a63d80dce26c4f2cb4091b74354a992e945541e14c5"
+    ]
+  },
+  "internal/modelcheck/browser_relay_discovery_test.go": {
+    "credential-url": [
+      "5b16e3ceda83b64fd93a6c2bba7c9a60c9b8310e5eb52ec95b6dbc8c59886811"
+    ]
+  },
+  "internal/modelcheck/codex_chat_requests_integration_test.go": {
+    "generic-api-key": [
+      "445a89c70f730f20918e904330cdf49577eda4954e35124fcfdf0d0e0b7278bd"
+    ]
+  },
+  "internal/modelcheck/codex_request_cost_test.go": {
+    "authorization-header": [
+      "a58ced0f57afab1d2ca9b06156d1730971f147b260de96c3612638dc5a4f6010"
+    ]
+  },
+  "internal/modelcheck/detection_timeout_settings_test.go": {
+    "credential-url": [
+      "7eb68a1e9050e6fb03c605a1604b9db95f4b95a91d1ae40ca6f1ef7fc3bb3247"
+    ]
+  },
+  "internal/modelcheck/proxy_management_test.go": {
+    "credential-url": [
+      "339e7fc77d18a7b70fef7827824debe41ad19e954ef1c75ade7eb295002d8c2c"
+    ]
+  },
+  "internal/modelcheck/recent_codex_targets_test.go": {
+    "authorization-header": [
+      "da3edb65ec9394020bca3fe52b947709f706ce5b26e90775fab9a8016d4f97ab"
+    ]
+  },
+  "internal/modelcheck/upstream_proxy_settings_test.go": {
+    "credential-url": [
+      "ec5f59ac0a22ee4af72cf87c7d717a20347e39a1cf56f6fff39d5af7903474fd"
+    ]
+  },
+  "internal/openai/client_test.go": {
+    "credential-url": [
+      "8968a10a5baacdbccfe22e8a66591d19246cd0cad8323374c291d1a7f8eff1f5"
+    ]
+  },
+  "internal/proxysub/parse_test.go": {
+    "credential-url": [
+      "3bea2dcbb34b3d6aef8e8593a853ca9283e2639521bba0368bd39ac6929bfeef",
+      "499a8f69e58a70d46e7ffa6e7cb2553383ea6cdb8a44150d1b417c0ea8edb32d"
+    ]
+  },
+  "internal/relayprotocol/protocol_test.go": {
+    "credential-url": [
+      "22c2f14e79e58a2148aac7cb45eb04d15e7de9bef68419a0ef9a45f95aaf9b75"
+    ]
+  },
+  "internal/relaytransport/proxy_test.go": {
+    "credential-url": [
+      "ba761bc10f3fdf625fb1e4f7e32359a34f7e10d3b2f2c667d5ffa822a08e915e"
+    ]
+  },
+  "internal/relaytransport/transport_test.go": {
+    "credential-url": [
+      "bd92879aa7165a18f6dae5a8af00578da1177c4cd2d0f2947f396e275c66234e"
+    ]
+  }
+}

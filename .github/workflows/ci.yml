@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security:
+    name: Security checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source and commit range
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Gitleaks CLI
+        run: |
+          ./scripts/install-security-hooks.sh --tool-only
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Test scanner and local hooks
+        run: python3 -I scripts/test_check_sensitive.py
+
+      - name: Check incoming commits and current files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ./scripts/check-sensitive.sh range "$BASE_SHA" "$HEAD_SHA"
+          ./scripts/check-sensitive.sh working
+
+  quick:
+    needs: security
+    name: Quick checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.7'
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run quick suite
+        run: ./scripts/test.sh quick
+
+  full:
+    needs: security
+    name: Full suite with isolated MySQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MODELCHECK_TEST_ALLOW_NON_TMPFS: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.7'
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install MySQL server and client
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+
+      - name: Run full suite
+        run: ./scripts/test.sh full --parallel 4 --report "$RUNNER_TEMP/modelcheck-full.json"
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelcheck-full-${{ github.run_id }}
+          path: ${{ runner.temp }}/modelcheck-full.json
+          if-no-files-found: ignore
+          retention-days: 14

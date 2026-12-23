@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ModelCheck 扩展调试日志</title>
+  <style>
+    body { margin: 24px auto; max-width: 1400px; padding: 0 16px; color: #202124; font: 14px/1.5 system-ui, sans-serif; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    button { padding: 8px 12px; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    th, td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid #dadce0; }
+    td { overflow-wrap: anywhere; }
+    td.payload { min-width: 220px; max-width: 360px; white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; }
+    code { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><h1>扩展调试日志</h1><p id="status" role="status">正在读取…</p></div>
+    <div><button id="refresh">刷新</button> <button id="export">导出 JSON</button> <button id="clear">清空日志</button></div>
+  </header>
+  <table>
+    <thead><tr><th>时间</th><th>导入编号</th><th>站点</th><th>步骤</th><th>请求</th><th>入参摘要</th><th>出参摘要</th><th>耗时</th><th>状态</th><th>结果</th></tr></thead>
+    <tbody id="logs"></tbody>
+  </table>
+  <script src="debug-ui.js"></script>
+</body>
+</html>

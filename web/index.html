@@ -1,0 +1,581 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>ModelCheck · 中转概览</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/relay-overview.css">
+  <link rel="stylesheet" href="/workspace-theme.css">
+  <link rel="stylesheet" href="/notifications.css">
+  <script src="/app.js" defer></script>
+  <script src="/detection.js" defer></script>
+  <script src="/browser-relay.js" defer></script>
+  <script src="/relay-overview.js" defer></script>
+  <script src="/proxy-management.js" defer></script>
+  <link rel="stylesheet" href="/official-prices.css">
+  <script src="/official-prices.js" defer></script>
+  <script src="/workspace-settings.js" defer></script>
+  <script src="/relay-quotes.js" defer></script>
+  <script src="/notifications.js" defer></script>
+</head>
+<body>
+  <div class="shell" id="workspace-shell">
+    <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
+    <aside class="workspace-sidebar" id="workspace-sidebar">
+      <div class="sidebar-header">
+        <div class="brand"><span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 14h5l3-9 4 15 3-9h5"/></svg></span><span class="brand-name">ModelCheck</span></div>
+        <button type="button" class="sidebar-control" id="sidebar-toggle" aria-label="收起侧栏" aria-expanded="true" aria-controls="workspace-sidebar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-11-3 3 3 3"/></svg>
+        </button>
+        <button type="button" class="sidebar-control" id="sidebar-close" aria-label="关闭工作台导航">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <nav class="workspace-nav" id="workspace-nav" hidden aria-label="工作台导航">
+        <p class="nav-caption">中转管理</p>
+        <div class="side-nav">
+          <button type="button" data-page="overview" aria-labelledby="nav-overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10h-6v-6H9v6H3z"/></svg><span class="nav-label" id="nav-overview">中转概览</span></button>
+          <button type="button" data-page="groups" aria-labelledby="nav-groups"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span class="nav-label" id="nav-groups">全部分组</span></button>
+          <button type="button" data-page="models" aria-labelledby="nav-models"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h5a4 4 0 0 1 4 4v5M3 18h8m-3-3 3 3-3 3"/></svg><span class="nav-label" id="nav-models">模型与接入</span></button>
+          <button type="button" data-page="stations" aria-labelledby="nav-stations"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M6 7.5h2m-2 9h2"/></svg><span class="nav-label" id="nav-stations">中转站</span></button>
+          <button type="button" data-page="proxies" aria-labelledby="nav-proxies"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="m8.5 7.5 2.2 7.6m4.8-7.6-2.2 7.6m-4.3-9h6"/></svg><span class="nav-label" id="nav-proxies">代理管理</span></button>
+        </div>
+        <p class="nav-caption">分析</p>
+        <div class="side-nav">
+          <button type="button" data-page="requests" aria-labelledby="nav-requests"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M7 16v-4m5 4V6m5 10V9"/></svg><span class="nav-label" id="nav-requests">请求统计</span></button>
+          <button type="button" data-page="official-prices" aria-labelledby="nav-official-prices"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18H6zM9 7h6M9 12h6M9 17h3"/></svg><span class="nav-label" id="nav-official-prices">官方价目表</span></button>
+        </div>
+      </nav>
+    </aside>
+    <div class="content" id="workspace-content">
+      <header class="topbar">
+        <div class="crumb"><button type="button" class="mobile-menu button button-outline button-small" aria-label="打开工作台导航" aria-expanded="false" id="menu" aria-controls="workspace-sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><span>工作台　/</span><strong id="page-crumb">中转概览</strong></div>
+        <div id="notifications">
+          <button id="notification-bell" type="button" aria-label="站内通知" aria-expanded="false" aria-controls="notification-panel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10a7 7 0 0 1 14 0c0 5 2 5 2 7H3c0-2 2-2 2-7ZM10 20a2.5 2.5 0 0 0 4 0"/></svg>
+            <span id="notification-count" hidden></span>
+          </button>
+          <section id="notification-panel" aria-label="站内通知" hidden>
+            <div class="notification-heading">
+              <strong>站内通知</strong>
+              <button type="button" id="notification-read-all" disabled>全部已读</button>
+            </div>
+            <div id="notification-list"></div>
+            <p id="notification-status" role="status" hidden></p>
+            <button type="button" id="notification-more" hidden>加载更早的通知</button>
+          </section>
+        </div>
+        <details class="topbar-admin admin-menu" id="sidebar-profile">
+          <summary id="sidebar-admin-toggle" aria-label="管理员菜单"><span class="avatar" aria-hidden="true">管</span><span class="admin-name">管理员</span><span class="admin-chevron" aria-hidden="true">⌄</span></summary>
+          <div class="admin-actions">
+            <button class="button button-quiet button-small" id="workspace-password-open" type="button" aria-haspopup="dialog">修改访问密码</button>
+            <button class="button button-quiet button-small" id="logout" type="button">退出登录</button>
+          </div>
+        </details>
+      </header>
+  <div id="notification-toasts" aria-live="polite"></div>
+  <main class="page-width">
+    <p class="action-message" id="action-message" role="status" hidden></p>
+    <div class="notice" id="load-notice" hidden>
+      <span id="load-error" role="alert"></span>
+      <button class="button button-outline button-small" id="retry" type="button">重试</button>
+    </div>
+    <p class="sr-only" id="loading-status" role="status">正在读取工作台</p>
+
+    <section id="page-overview" hidden>
+      <header class="intro"><div><p class="page-description">查看实时运行状态、时段请求用量和估算费用。</p></div></header>
+      <div id="relay-overview"></div>
+    </section>
+    <section id="page-channels" hidden>
+      <header class="intro"><div><h1 tabindex="-1">渠道统计</h1><p class="page-description">按请求当时使用的站点和分组查看实际表现。</p></div></header>
+      <div id="relay-channels"></div>
+    </section>
+    <section id="page-channel-requests" hidden>
+      <header class="intro"><div><h1 tabindex="-1">渠道请求明细</h1><p class="page-description">查看所选渠道中的请求并追溯单笔详情。</p></div></header>
+      <div id="relay-channel-requests"></div>
+    </section>
+    <section id="page-requests" hidden>
+      <header class="intro"><div><h1 tabindex="-1">请求统计</h1><p class="page-description">查看最近的中转请求，按状态筛选并追溯单笔详情。</p></div></header>
+      <div id="relay-requests"></div>
+    </section>
+    <section id="page-official-prices" hidden>
+      <header class="intro">
+        <div><h1 tabindex="-1">官方价目表</h1><p class="page-description">核查官方标准价格，确认价格变更并追溯补算依据。</p></div>
+        <div class="official-price-actions">
+          <button class="button button-outline button-small" id="official-prices-proxy" type="button" disabled>代理配置</button>
+          <button class="button button-primary button-small" id="official-prices-sync" type="button" disabled>立即核查</button>
+        </div>
+      </header>
+      <p class="action-message" id="official-prices-message" role="status" hidden></p>
+      <div id="official-prices"></div>
+    </section>
+    <section id="page-proxies" hidden>
+      <header class="intro">
+        <div><h1 tabindex="-1">代理管理</h1><p class="page-description">通过 Cloudflare 测试节点，结果 5 分钟内有效。站点出口请前往「模型与接入」设置。</p></div>
+        <div class="px-row">
+          <button class="button button-outline button-small" id="proxy-management-refresh" type="button">刷新列表</button>
+          <button class="button button-primary button-small" id="proxy-add" type="button">＋ 添加代理</button>
+        </div>
+      </header>
+      <p class="action-message" id="proxy-management-message" role="status" hidden></p>
+      <div id="proxy-stats"></div>
+      <div id="proxy-panel" class="workspace-panel"></div>
+    </section>
+    <section id="page-models" hidden>
+      <header class="intro">
+        <div><h1 tabindex="-1">模型与接入</h1><p class="page-description">同站点的分组与模型共用当前实例的出口。站点管理同步使用直连。</p></div>
+        <button class="button button-outline button-small" id="return-to-request" type="button" hidden>返回请求详情</button>
+      </header>
+      <p class="action-message" id="codex-relay-message" role="status" hidden></p>
+      <button class="button button-outline button-small" id="codex-relay-retry" type="button" hidden>重新读取</button>
+      <p id="codex-relay-model-status" class="muted" role="status" hidden></p>
+      <section id="route-panel" class="workspace-panel" aria-labelledby="codex-relay-models-title" hidden>
+        <div class="route-heading">
+          <h2 id="codex-relay-models-title" tabindex="-1">模型路由</h2>
+          <span class="route-tag" id="route-count"></span>
+          <button class="button button-primary" id="route-add" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
+        </div>
+        <p id="egress-message" role="status" class="action-message" hidden></p>
+        <table class="route-table" id="route-table">
+          <thead><tr><th scope="col">模型</th><th scope="col">中转站</th><th scope="col">分组</th><th scope="col">状态</th><th scope="col">站点出口</th><th scope="col">操作</th></tr></thead>
+          <tbody id="codex-relay-models"></tbody>
+        </table>
+        <div id="route-blank" class="route-blank" hidden>
+          <span class="route-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h5a4 4 0 0 1 4 4v5M3 18h8m-3-3 3 3-3 3"/></svg></span>
+          <h3>还没有模型路由</h3>
+          <p>选择一个模型，为它绑定一个已过关的分组。</p>
+          <button class="button button-primary" id="route-add-empty" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
+        </div>
+      </section>
+      <div class="eg-footer"><details id="egress-extra" hidden><summary>未配置模型路由的站点</summary><div id="egress-others"></div></details>
+        <button class="button button-text" id="egress-refresh" type="button">刷新站点出口</button></div>
+      <details class="workspace-panel route-access" id="route-access">
+        <summary id="codex-key-title">
+          <span class="route-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="M12 11l8-8m-4 4 3 3m-1-5 3 3"/></svg></span>
+          <b>客户端接入配置</b><span class="route-tag" id="route-key-status"></span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        </summary>
+        <div class="relay-stack">
+          <div class="route-heading">
+            <strong>客户端 Key</strong><span id="codex-key-state"></span>
+            <button class="button button-outline" id="codex-key-toggle" type="button" aria-controls="codex-new-key" aria-expanded="false" hidden>查看 Key</button>
+            <button class="button button-outline" id="codex-key-issue" type="button" disabled>生成 Key</button>
+            <button class="button button-outline" id="codex-key-revoke" type="button" disabled>撤销 Key</button>
+          </div>
+          <small id="codex-key-legacy" hidden>旧版仅保存了 Key 的摘要，无法查看原文。当前 Key 仍可使用。轮换后可查看新 Key，所有客户端都需要更新。</small>
+          <div class="route-heading" id="codex-new-key" hidden>
+            <input id="codex-key-value" aria-label="当前客户端 Key" readonly spellcheck="false" autocomplete="off">
+            <button class="button button-outline" id="codex-key-copy" type="button">复制 Key</button>
+          </div>
+          <div class="route-heading"><strong>Base URL</strong><button class="button button-outline" id="codex-base-copy" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"/></svg>复制地址</button></div>
+          <input id="codex-base-url" aria-label="客户端接入地址" readonly spellcheck="false">
+          <div class="route-heading">
+            <strong>Codex 配置示例</strong>
+            <label id="codex-config-choice" hidden>模型 <select id="codex-config-model"></select></label>
+            <button class="button button-outline" id="codex-config-copy" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"/></svg>复制配置</button>
+          </div>
+          <pre id="codex-config-example" tabindex="0"></pre>
+          <small>将示例写入 ~/.codex/config.toml，在运行 Codex 的终端中设置环境变量 MODELCHECK_API_KEY。Chat Completions 客户端使用相同的 Base URL 和 Key。</small>
+          <div><button class="button button-outline" id="route-endpoints" type="button" aria-haspopup="dialog">查看接入接口 →</button></div>
+        </div>
+      </details>
+    </section>
+    <section id="page-stations" hidden>
+      <header class="intro">
+        <div><h1 tabindex="-1">中转站</h1><p class="page-description">管理上游站点、同步分组和配置连接方式。</p></div>
+        <div class="history-tools">
+          <span class="field-note" id="relay-extension-version" role="status">正在检测扩展…</span>
+          <a class="button button-outline" href="/browser-extension.zip">下载浏览器扩展</a>
+          <button class="button button-outline" id="relay-sync-start" type="button" disabled>立即更新</button>
+          <button class="button button-primary" id="relay-browser-connect" type="button" disabled>导入中转站</button>
+        </div>
+      </header>
+      <section class="workspace-panel relay-import-panel" id="browser-relay-panel" aria-labelledby="browser-relay-title" hidden>
+        <header class="station-list-heading relay-import-heading">
+          <div><h2 id="browser-relay-title">导入中转站</h2><p class="field-note">导入进度和结果显示在站点列表中。</p></div>
+          <button class="button button-quiet button-small" id="browser-relay-close" type="button">收起</button>
+        </header>
+        <p class="sr-only" id="browser-relay-message" role="status" aria-live="polite" hidden></p>
+        <div class="relay-stack" id="browser-relay-controls">
+          <form class="relay-stack" id="browser-relay-address-form">
+            <div class="relay-actions">
+              <label for="relay-import-method">接入方式</label>
+              <select id="relay-import-method">
+                <option value="browser">浏览器扩展</option>
+                <option value="personal">New API 访问令牌</option>
+                <option value="nexotoken">NexoToken 全局访问令牌</option>
+              </select>
+            </div>
+            <label for="browser-relay-address">站点地址</label>
+            <div class="relay-address-row">
+              <input id="browser-relay-address" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="官网、站内页面或网关地址">
+              <button class="button button-primary button-small" id="relay-browser-submit" type="submit">识别并导入</button>
+            </div>
+            <div class="relay-stack" id="relay-access-import" hidden>
+              <label id="relay-access-label" for="relay-access-token">个人访问令牌</label>
+              <div class="relay-address-row">
+                <input id="relay-access-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 New API 个人访问令牌">
+                <button class="button button-primary button-small" id="relay-access-submit" type="submit">验证并导入</button>
+              </div>
+              <p class="field-note" id="relay-access-help">请使用可信的 HTTPS 官网地址。需要个人资料查看、API 密钥查看、编辑和查看完整密钥、用量查看权限。保存后自动同步，只复用或创建工作台专用 Key。</p>
+              <p class="field-note" id="relay-nexo-help" hidden>在 NexoToken 官网「个人中心 → 管理令牌」生成全局访问令牌。保存后由服务端核价和同步，优先复用本地绑定，按需读取或创建工作台专用 Key。</p>
+              <label id="relay-access-reuse-label" class="relay-reuse-option" hidden><input id="relay-access-reuse-only" type="checkbox">仅复用本地专用 Key，不读取官网 Key 明文或创建 Key</label>
+              <p class="field-note" id="relay-access-feedback" role="status"></p>
+            </div>
+          </form>
+          <section class="relay-stack relay-section" id="browser-relay-saved" hidden>
+            <h3>已导入站点</h3>
+            <div class="relay-actions" id="browser-relay-shortcuts"></div>
+          </section>
+        </div>
+        <div class="relay-stack" id="relay-site-tools" hidden>
+          <section class="relay-stack" id="browser-relay-install" hidden>
+            <p class="field-note">下载并解压扩展。打开 Chrome 或 Edge 的扩展管理页，启用开发者模式，选择「加载已解压的扩展程序」，然后返回这里。</p>
+            <div class="relay-actions">
+              <a class="button button-outline button-small" href="/browser-extension.zip">下载浏览器扩展</a>
+              <button class="button button-outline button-small" id="browser-relay-detect" type="button">检测扩展</button>
+            </div>
+          </section>
+          <div class="relay-actions" id="browser-relay-connect-actions" hidden>
+            <button class="button button-outline button-small" id="browser-relay-open" type="button">打开官网登录</button>
+            <button class="button button-outline button-small" id="browser-relay-permission" type="button" hidden>重新打开授权页</button>
+            <button class="button button-outline button-small" id="browser-relay-read" type="button" hidden>重新读取分组</button>
+          </div>
+          <section class="relay-stack relay-section" id="browser-relay-import" hidden aria-hidden="true">
+            <div class="relay-stack" id="browser-relay-groups"></div>
+          </section>
+          <div class="relay-actions" id="browser-relay-group-actions" aria-live="polite"></div>
+          <button class="button button-primary" id="browser-relay-models" type="button" hidden>继续配置模型路由</button>
+        </div>
+      </section>
+      <section class="workspace-panel" aria-labelledby="station-list-title">
+        <div class="station-list-heading">
+          <div><h2 id="station-list-title">上游站点 <span id="station-count"></span></h2><p class="field-note">查看站点分组、出站方式和最近更新结果与时间。</p></div>
+          <div class="station-list-tools">
+            <div class="station-result-filters" id="station-result-filters" role="group" aria-label="筛选站点更新结果"></div>
+            <div class="station-list-filters">
+              <label class="sr-only" for="station-search">搜索站点名称或域名</label><input id="station-search" type="search" placeholder="搜索站点名称或域名" autocomplete="off">
+              <label class="sr-only" for="station-egress-filter">按出站方式筛选</label><select id="station-egress-filter"><option value="">全部出站方式</option><option value="direct">直连</option><option value="fixed">固定代理</option><option value="auto">线路探测</option></select>
+            </div>
+          </div>
+        </div>
+        <p class="action-message is-error" id="station-sync-error" role="alert" hidden></p>
+        <p class="field-note" id="station-list-empty">正在读取站点…</p>
+        <div class="station-table" id="station-table" hidden>
+          <table>
+            <thead><tr><th scope="col">站点</th><th scope="col">可用分组</th><th scope="col">出站方式</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
+            <tbody id="station-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+    <section id="page-groups" hidden>
+      <section class="history-panel" id="detection-groups" aria-labelledby="history-title">
+        <header class="intro groups-intro">
+          <div><h1 id="history-title" tabindex="-1">全部分组</h1><p class="page-description">以 80% 缓存命中率为基准折算计算倍率，越低越便宜。实际缓存率恰为 80% 时计算倍率等于标称倍率；暂无计算样本时按标称倍率排序。</p></div>
+          <div class="history-tools groups-actions">
+            <button class="button button-outline button-small" id="detection-timeout-open" type="button" aria-haspopup="dialog">鹈鹕测试设置</button>
+            <button class="button button-outline button-small" id="detection-prompt" type="button" aria-haspopup="dialog" disabled>查看固定题目</button>
+            <button class="button button-outline button-small" id="default-model-open" type="button" disabled>默认检测模型</button>
+            <button class="button button-outline button-small" id="detection-back" type="button" hidden>返回</button>
+          </div>
+          <p class="groups-detection-context" id="groups-detection-context" role="status" hidden></p>
+        </header>
+        <div class="detection-groups-heading">
+          <div class="history-heading"><span id="history-count" aria-live="polite"></span></div>
+          <div class="history-tools">
+            <label>统计时段
+              <select id="history-ranking-period">
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+                <option value="all">全部历史</option>
+              </select>
+            </label>
+            <label>模型
+              <select id="history-ranking-model"><option value="">全部模型</option></select>
+            </label>
+            <label class="history-passed-filter">
+              <input id="history-passed-only" type="checkbox" checked>隐藏最新判定不过关的分组
+            </label>
+          </div>
+        </div>
+        <div class="history-ranking-feedback">
+          <p class="action-message" id="history-ranking-status" role="status" hidden></p>
+          <button class="button button-outline button-small" id="history-ranking-retry" type="button" hidden>重新读取排名</button>
+        </div>
+        <div class="history-columns" aria-hidden="true">
+          <span>站点 / 分组</span><span title="按 80% 缓存率基准折算，缺少计算样本时使用标称倍率">计算倍率 ↑ · 标称倍率</span>
+          <span>成功率</span><span>首字耗时</span><span>完整耗时</span>
+          <span>输出速度</span><span>缓存命中率</span><span>检测结果</span><span>操作</span>
+        </div>
+        <details class="history-progress" id="history-progress" hidden>
+          <summary id="history-progress-summary" role="status"></summary>
+          <ul id="detection-job-list" class="detection-job-list"></ul>
+        </details>
+        <p class="empty-note" id="history-placeholder">正在读取历史…</p>
+        <ol class="history-list" id="history" aria-labelledby="history-title" hidden></ol>
+        <nav class="relay-pagination history-pagination" id="history-pagination" aria-label="分组列表分页" hidden>
+          <span class="field-note" id="history-pagination-count"></span>
+          <div class="history-tools relay-pagination-controls">
+            <label class="field-note relay-pagination-size">每页
+              <select class="input-small" id="history-page-size" aria-label="每页条数">
+                <option>10</option><option>20</option><option>50</option><option>100</option><option>200</option>
+              </select> 条
+            </label>
+            <button class="button button-outline button-small" id="history-page-first" type="button">首页</button>
+            <button class="button button-outline button-small" id="history-page-previous" type="button">上一页</button>
+            <span class="field-note" id="history-pagination-page"></span>
+            <button class="button button-outline button-small" id="history-page-next" type="button">下一页</button>
+            <button class="button button-outline button-small" id="history-page-last" type="button">尾页</button>
+            <label class="field-note relay-pagination-jump">跳到
+              <input class="input-small" id="history-page-input" type="number" min="1" inputmode="numeric" aria-label="跳转到页码" placeholder="页码">
+            </label>
+            <button class="button button-outline button-small" id="history-page-go" type="button">跳转</button>
+            <span class="field-note relay-pagination-error" id="history-page-error" role="alert" hidden>请输入有效页码</span>
+          </div>
+        </nav>
+      </section>
+    </section>
+  </main>
+    </div>
+  </div>
+
+  <dialog class="modal" id="route-endpoint-dialog" aria-labelledby="route-endpoint-title">
+    <div class="route-heading">
+      <h2 id="route-endpoint-title">接入配置示例</h2>
+      <button class="button button-outline" id="route-endpoint-close" type="button">关闭</button>
+    </div>
+    <div class="relay-stack">
+      <p>填入生成的客户端 Key，选择已保存路由的模型。</p>
+      <label>Base URL <input id="route-endpoint-url" readonly></label>
+      <label>模型目录 <input value="GET /v1/models" readonly></label>
+      <div class="station-table">
+        <table>
+          <thead><tr><th scope="col">客户端</th><th scope="col">请求接口</th></tr></thead>
+          <tbody>
+            <tr><td data-label="客户端">Codex CLI（Responses）</td><td data-label="请求接口">POST /v1/responses</td></tr>
+            <tr><td data-label="客户端">Chat Completions</td><td data-label="请求接口">POST /v1/chat/completions</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal" id="route-dialog" aria-labelledby="route-title">
+    <div class="route-heading">
+      <h2 id="route-title">添加路由</h2>
+      <button type="button" class="button button-outline" id="route-close" aria-label="关闭弹窗">关闭</button>
+    </div>
+    <div class="route-editor">
+      <div id="route-model-step">
+        <label id="route-model-label" for="route-model">选择模型</label>
+        <input id="route-model" type="search" placeholder="搜索未配置路由的模型" autocomplete="off" spellcheck="false">
+        <div id="route-model-results" class="model-results"></div>
+        <div class="route-empty" id="route-model-empty" hidden>
+          <p id="route-model-note"></p>
+          <button class="button button-outline" type="button" id="route-stations">前往中转站</button>
+        </div>
+      </div>
+      <div class="route-editor" id="route-target-step" hidden>
+        <div class="route-target">
+          <div><small>模型</small><b class="mono" id="route-target-model"></b><small id="route-current"></small></div>
+          <button class="button button-outline" id="route-reselect" type="button">重新选择</button>
+        </div>
+        <div>
+          <div class="route-heading"><h3>渠道顺序</h3><small>从上到下依次尝试，冻结渠道会自动跳过</small></div>
+          <div id="route-draft-list" class="route-draft-list"></div>
+          <button class="button button-outline button-small" id="route-add-channel" type="button">添加所选渠道</button>
+          <div class="route-heading"><h3>可添加分组</h3><small>全部历史 · 仅显示已过关分组</small></div>
+          <div id="route-results" hidden>
+            <input id="route-search" type="search" aria-label="搜索中转站或分组" placeholder="搜索中转站或分组" autocomplete="off">
+            <div class="route-choices">
+              <div class="route-choice route-legend" aria-hidden="true"><i></i>中转站 / 分组<span>计算倍率 · 80% 基准</span><span>标称倍率</span><span>首字耗时</span><span>输出速度</span></div>
+              <div id="route-candidates"></div>
+              <p class="route-empty" id="route-no-match" hidden>没有匹配的过关分组。</p>
+            </div>
+            <small class="rate-note">按最新报价重算该模型全部历史有效请求，估算费用合计除以官方标准费用合计，倍率越低越便宜。缺少报价或有效样本的分组排在末尾。</small>
+          </div>
+          <div class="route-empty" id="route-no-groups" hidden>
+            <h3 id="route-empty-title"></h3>
+            <p id="route-empty-note"></p>
+            <button class="button button-outline" id="route-detect" type="button">去检测</button>
+          </div>
+        </div>
+        <small id="route-change-note">保存后，新请求使用新分组，已开始的请求继续由原分组处理。</small>
+      </div>
+      <div id="route-delete" hidden>
+        <p>确认删除 <strong class="mono" id="route-delete-model"></strong> 到「<span id="route-delete-group"></span>」的路由？</p>
+        <p class="muted">该模型将从客户端模型目录移除。新请求将返回未配置路由，已开始的请求不受影响。</p>
+      </div>
+      <p class="action-message" id="route-feedback" role="status" hidden></p>
+      <footer>
+        <button class="button button-outline" id="route-retry" type="button" hidden>重新读取</button>
+        <button class="button button-outline" id="route-cancel" type="button">取消</button>
+        <button class="button button-primary" id="route-save" type="button" disabled>保存路由</button>
+        <button class="button button-primary" id="route-confirm" type="button" hidden>确认删除</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="modal" id="workspace-password-dialog" aria-labelledby="workspace-password-title">
+    <div class="modal-header">
+      <h2 id="workspace-password-title">修改访问密码</h2>
+      <button class="button button-quiet button-small" type="button" id="workspace-password-close">关闭</button>
+    </div>
+    <form id="workspace-password-form">
+      <label for="workspace-current-password">当前密码</label>
+      <input id="workspace-current-password" type="password" autocomplete="current-password" required>
+      <label for="workspace-new-password">新密码</label>
+      <input id="workspace-new-password" type="password" autocomplete="new-password" required>
+      <p class="action-message" id="workspace-password-message" role="status" hidden></p>
+      <div class="modal-actions">
+        <button class="button button-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="detection-timeout-dialog" aria-labelledby="detection-timeout-title">
+    <div class="modal-header">
+      <h2 id="detection-timeout-title">鹈鹕测试设置</h2>
+      <button class="button button-quiet button-small" type="button" id="detection-timeout-close">关闭</button>
+    </div>
+    <p class="settings-node-identity" id="workspace-node-identity"></p>
+    <form id="detection-timeout-form">
+      <section class="settings-section" aria-labelledby="detection-settings-title">
+        <div class="settings-section-heading">
+          <div><h3 id="detection-settings-title">检测生成时限</h3><p>仅影响保存后开始的检测生成任务。</p></div>
+          <span class="settings-section-icon" aria-hidden="true">◷</span>
+        </div>
+        <div class="settings-timeout-fields">
+          <label for="detection-total-timeout">总时限
+            <span class="settings-input-unit"><input id="detection-total-timeout" type="number" min="1" max="60" step="1" required><span>分钟</span></span>
+          </label>
+          <label for="detection-idle-timeout">连续无流时限
+            <span class="settings-input-unit"><input id="detection-idle-timeout" type="number" min="10" max="600" step="1" required><span>秒</span></span>
+          </label>
+        </div>
+        <small class="field-note">心跳会重置无流计时。范围分别为 1–60 分钟和 10–600 秒。</small>
+      </section>
+      <section class="settings-section" aria-labelledby="auto-pelican-title">
+        <div class="settings-section-heading">
+          <div><h3 id="auto-pelican-title">自动鹈鹕测试</h3><p>按最近一个间隔内成功的 Codex CLI 请求，为每个站点、分组和模型组合生成一张测试图，可能产生费用。</p></div>
+        </div>
+        <div class="settings-timeout-fields">
+          <label class="auto-pelican-toggle"><input id="auto-pelican-enabled" type="checkbox">全局启用</label>
+          <label for="auto-pelican-interval">检查间隔
+            <select id="auto-pelican-interval">
+              <option value="5">5 分钟</option>
+              <option value="10">10 分钟</option>
+              <option value="15">15 分钟</option>
+              <option value="30">30 分钟</option>
+              <option value="60">1 小时</option>
+              <option value="120">2 小时</option>
+              <option value="custom">自定义</option>
+            </select>
+            <input id="auto-pelican-custom-interval" type="number" min="5" max="1440" step="1" placeholder="5–1440 分钟" hidden>
+          </label>
+        </div>
+        <small class="field-note">自定义范围为 5–1440 分钟。开启、调整间隔或服务重启后，等待一个完整间隔再检查。关闭后取消排队中的自动任务，正在生成的任务继续完成。</small>
+      </section>
+      <p class="action-message" id="detection-timeout-message" role="status" hidden></p>
+      <div class="modal-actions">
+        <button class="button button-primary" id="detection-timeout-save" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="browser-relay-gateway-dialog" aria-labelledby="browser-relay-gateway-title" aria-describedby="browser-relay-gateway-note">
+    <form method="dialog" class="relay-stack">
+      <div class="modal-header">
+        <h2 id="browser-relay-gateway-title">确认跨域模型网关</h2>
+      </div>
+      <p class="field-note" id="browser-relay-gateway-note">请在官网核对模型网关。确认后，工作台将使用专用 Key 请求该网关，验证可用后保存绑定。</p>
+      <dl class="relay-gateway-hosts">
+        <dt>官网域名</dt>
+        <dd id="browser-relay-official-host"></dd>
+        <dt>模型网关域名</dt>
+        <dd id="browser-relay-gateway-host"></dd>
+      </dl>
+      <div class="modal-actions">
+        <button class="button button-outline button-small" value="cancel" autofocus>取消</button>
+        <button class="button button-primary button-small" value="confirm">确认网关</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="station-dialog" aria-labelledby="station-dialog-title">
+    <div class="modal-header">
+      <div><h2 id="station-dialog-title">站点设置</h2><a class="field-note" id="station-dialog-subtitle" target="_blank" rel="noopener noreferrer"></a></div>
+      <button class="button button-quiet button-small" type="button" data-close>关闭</button>
+    </div>
+    <section class="station-dialog-panel" id="station-panel-connection" aria-labelledby="station-connection-title">
+      <h3 id="station-connection-title">连接设置</h3>
+      <div class="relay-stack" id="station-access-editor" hidden></div>
+      <p class="field-note">站点出口在「模型与接入」按运行实例和站点/渠道设置，此处仅管理连接状态。</p>
+    </section>
+  </dialog>
+
+  <dialog class="modal" id="default-model-dialog" aria-labelledby="default-model-title">
+    <div class="modal-header">
+      <h2 id="default-model-title">默认检测模型</h2>
+      <button class="button button-quiet button-small" type="button" data-close>关闭</button>
+    </div>
+    <form id="default-model-form">
+      <label for="default-model">全局默认 GPT 模型</label>
+      <input id="default-model" list="default-model-options" type="text" required maxlength="255">
+      <datalist id="default-model-options"></datalist>
+      <p id="default-model-status" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button class="button button-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="modal prompt-modal" id="prompt-dialog" aria-labelledby="prompt-title">
+    <div class="modal-header">
+      <h2 id="prompt-title">固定提示词</h2>
+      <button class="button button-quiet button-small" type="button" data-close>关闭</button>
+    </div>
+    <pre id="prompt-text" tabindex="0"></pre>
+  </dialog>
+
+  <dialog class="modal official-price-dialog" id="official-price-dialog" aria-labelledby="official-price-dialog-title">
+    <div class="modal-header"><h2 id="official-price-dialog-title">价格详情</h2><button class="button button-quiet button-small" id="official-price-dialog-close" type="button">关闭</button></div>
+    <div id="official-price-dialog-content"></div>
+  </dialog>
+
+  <dialog class="modal run-detail-dialog" id="run-detail-dialog" aria-labelledby="run-detail-title">
+    <div class="modal-header"><h2 id="run-detail-title">鹈鹕测试请求详情</h2><button class="button button-quiet button-small" type="button" data-close>关闭</button></div>
+    <dl id="run-detail-content" class="run-detail-content"></dl>
+  </dialog>
+
+  <dialog class="modal preview-modal" id="preview-dialog" aria-labelledby="preview-title">
+    <div class="modal-header">
+      <div>
+        <h2 id="preview-title">作品预览</h2>
+        <p class="field-note" id="preview-detail"></p>
+      </div>
+      <div class="preview-navigation" aria-label="历史作品切换">
+        <button class="button button-outline button-small" id="preview-previous" type="button">上一个</button>
+        <button class="button button-outline button-small" id="preview-next" type="button">下一个</button>
+        <button class="button button-quiet button-small" type="button" data-close>关闭</button>
+      </div>
+    </div>
+    <iframe id="single-preview" title="作品预览" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+    <section class="preview-review" id="preview-review" aria-label="作品评审" hidden>
+      <div>
+        <strong id="preview-judgment"></strong>
+        <p class="field-note">检查画面是否正确、动画是否正常播放。</p>
+      </div>
+      <div class="relay-actions">
+        <button class="button button-outline button-small" id="preview-pass" type="button" aria-pressed="false">过关</button>
+        <button class="button button-outline button-small" id="preview-fail" type="button" aria-pressed="false">不过关</button>
+      </div>
+      <p class="action-message" id="preview-review-message" role="status" hidden></p>
+    </section>
+  </dialog>
+</body>
+</html>

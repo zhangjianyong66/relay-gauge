@@ -1,0 +1,459 @@
+package modelcheck
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"modelcheck/internal/logging"
+	"modelcheck/internal/responses"
+)
+
+func TestCodexOverviewMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	target := enrollTestDatabase(t, db, key)
+	open := func(node string) *store {
+		t.Helper()
+		s, err := startTestStore(t, db, target, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.close)
+		s.node = node
+		return s
+	}
+	a, b := open("node-a"), open("node-b")
+	now := time.Date(2026, 12, 10, 9, 15, 30, 123456000, time.UTC)
+	minute := now.Truncate(time.Minute)
+	first := minute.Add(-59 * time.Minute)
+	cutoff := now.Add(-time.Minute)
+	codexOverviewFixture(t, b, "before-trend", first.Add(-time.Second), first.Add(-time.Microsecond), "success", codexOverviewTokens(900))
+	codexOverviewFixture(t, a, "trend-start", first.Add(-time.Second), first, "success", codexOverviewTokens(7))
+	codexOverviewFixture(t, a, "cross-minute", minute.Add(-2*time.Minute), minute.Add(-25*time.Second), "success", codexOverviewTokens(20))
+	codexOverviewFixture(t, b, "before-rolling", cutoff.Add(-time.Second), cutoff.Add(-time.Microsecond), "success", codexOverviewTokens(130))
+	codexOverviewFixture(t, b, "rolling-start", cutoff.Add(-time.Second), cutoff, "success", codexOverviewTokens(11))
+	codexOverviewFixture(t, a, "at-minute", minute.Add(-time.Second), minute, "success", codexOverviewTokens(3))
+	codexOverviewFixture(t, a, "missing-usage", minute, minute.Add(12*time.Second), "success", nil)
+	codexOverviewFixture(t, b, "zero-usage", minute, minute.Add(14*time.Second), "success", codexOverviewTokens(0))
+	codexOverviewFixture(t, b, "rolling-end", minute, now, "success", codexOverviewTokens(5))
+	codexOverviewFixture(t, b, "future-finish", minute, now.Add(time.Microsecond), "success", codexOverviewTokens(900))
+	codexOverviewFixture(t, a, "failed", minute, minute.Add(24*time.Second), "error", codexOverviewTokens(900))
+	codexOverviewFixture(t, b, "cancelled", minute, minute.Add(25*time.Second), "disconnected", codexOverviewTokens(900))
+	codexOverviewFixture(t, a, "active-a", minute.Add(26*time.Second), time.Time{}, "running", nil)
+	codexOverviewFixture(t, b, "active-b", minute.Add(27*time.Second), time.Time{}, "running", nil)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests
+		(id, model, group_name, started_at, finished_at, status)
+		VALUES ('legacy-running', 'gpt-5', '', ?, NULL, 'running'),
+			('legacy-success', 'gpt-5', '', ?, ?, 'success')`,
+		minute, minute.Add(-time.Minute), minute.Add(-23*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	assertOverview := func(s *store, node string, total, active, rpm int64, tpm json.Number) codexOverview {
+		t.Helper()
+		data, err := s.codexOverview(t.Context(), node, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data.Total != total || data.Active != active || data.RPM != rpm || data.TPM != tpm {
+			t.Fatalf("概览 %q = total:%d active:%d rpm:%d tpm:%s，预期 %d %d %d %s",
+				node, data.Total, data.Active, data.RPM, data.TPM, total, active, rpm, tpm)
+		}
+		return data
+	}
+	all := assertOverview(a, "", 16, 2, 7, "39")
+	currentA := assertOverview(a, a.node, 6, 1, 3, "23")
+	assertOverview(b, b.node, 8, 1, 3, "16")
+	if len(all.Requests) != 16 || len(currentA.Requests) != 6 {
+		t.Fatalf("最近请求条数为 %d / %d，预期 16 / 6", len(all.Requests), len(currentA.Requests))
+	}
+	for _, item := range currentA.Requests {
+		if item.Node == nil || *item.Node != a.node {
+			t.Fatalf("当前节点列表含其他节点请求 %s", item.ID)
+		}
+	}
+	if all.Requests[0].ID != "active-b" {
+		t.Fatalf("最近请求首条 = %s，预期 active-b", all.Requests[0].ID)
+	}
+	recentFailures, err := a.codexOverviewWithRecent(t.Context(), "", now, 10, true)
+	if err != nil || len(recentFailures.Requests) != 1 || recentFailures.Requests[0].ID != "failed" || recentFailures.Requests[0].Status != "error" {
+		t.Fatalf("首页失败请求 = %+v，错误 %v", recentFailures.Requests, err)
+	}
+	recentCurrent, err := a.codexOverviewWithRecent(t.Context(), a.node, now, 10, false)
+	if err != nil || len(recentCurrent.Requests) != 6 {
+		t.Fatalf("当前节点首页请求条数 = %d，错误 %v", len(recentCurrent.Requests), err)
+	}
+	if len(all.Trend) != 60 {
+		t.Fatalf("趋势桶数量 = %d，预期 60", len(all.Trend))
+	}
+	for i, combined := range all.Trend {
+		want := codexOverviewMinute{Minute: first.Add(time.Duration(i) * time.Minute), TPM: "0"}
+		wantA := want
+		switch i {
+		case 0:
+			want.RPM, want.TPM = 1, "7"
+			wantA = want
+		case 58:
+			want.RPM, want.TPM = 4, "161"
+			wantA.RPM, wantA.TPM = 1, "20"
+		case 59:
+			want.RPM, want.TPM = 4, "8"
+			wantA.RPM, wantA.TPM = 2, "3"
+		}
+		if combined != want || currentA.Trend[i] != wantA {
+			t.Fatalf("分钟桶 %d = %+v / %+v，预期 %+v / %+v", i, combined, currentA.Trend[i], want, wantA)
+		}
+	}
+	b.close()
+	waitForRequestUnlock(t, db, "active-b")
+	assertOverview(a, "", 16, 1, 7, "39")
+}
+
+func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	s, db := openRelayTestStore(t)
+	minute := time.Date(2026, 12, 10, 9, 15, 0, 0, time.UTC)
+	codexOverviewFixture(t, s, "first", minute.Add(-time.Minute), minute, "success", codexOverviewTokens(20))
+	codexOverviewFixture(t, s, "last", minute, minute.Add(time.Minute-time.Microsecond), "success", nil)
+	codexOverviewFixture(t, s, "zero-usage", minute, minute.Add(50*time.Second), "success", codexOverviewTokens(0))
+	codexOverviewFixture(t, s, "next", minute, minute.Add(time.Minute), "success", codexOverviewTokens(900))
+	codexOverviewFixture(t, s, "previous", minute.Add(-time.Second), minute.Add(-time.Microsecond), "success", codexOverviewTokens(900))
+	codexOverviewFixture(t, s, "failed", minute, minute.Add(53*time.Second), "error", codexOverviewTokens(900))
+	codexOverviewFixture(t, s, "cancelled", minute, minute.Add(54*time.Second), "disconnected", codexOverviewTokens(900))
+	for i := range 103 {
+		codexOverviewFixture(t, s, fmt.Sprintf("extra-%03d", i), minute, minute.Add(time.Second), "success", nil)
+	}
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests
+		(id, model, group_name, started_at, finished_at, status)
+		VALUES ('different-node', 'gpt-5', '', ?, ?, 'success')`, minute, minute.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO codex_relay_request_details
+		(request_id, protocol, node, total_tokens)
+		VALUES ('different-node', 'chat_completions', ?, 10)`, s.node+"-other"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, node string
+		byTokens   bool
+		count      int
+		head, tail []string
+	}{
+		{"rpm", "", false, 107, []string{"last", "zero-usage", "extra-102"}, []string{"extra-000", "different-node", "first"}},
+		{"tpm", "", true, 107, []string{"first", "different-node", "zero-usage", "last"}, []string{"extra-001", "extra-000"}},
+		{"rpm-current", s.node, false, 106, []string{"last", "zero-usage", "extra-102"}, []string{"extra-001", "extra-000", "first"}},
+		{"tpm-current", s.node, true, 106, []string{"first", "zero-usage", "last"}, []string{"extra-001", "extra-000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, err := s.codexMinuteRequests(t.Context(), tc.node, minute, time.Time{}, tc.byTokens)
+			if err != nil || len(items) != tc.count {
+				t.Fatalf("分钟明细条数 = %d，预期 %d，错误 %v", len(items), tc.count, err)
+			}
+			ids := make([]string, 0, len(items))
+			for _, item := range items {
+				ids = append(ids, item.ID)
+			}
+			if !slices.Equal(ids[:len(tc.head)], tc.head) || !slices.Equal(ids[len(ids)-len(tc.tail):], tc.tail) {
+				t.Fatalf("分钟明细排序 = %v", ids)
+			}
+			for _, item := range items {
+				switch item.ID {
+				case "first":
+					if item.StationName == nil || *item.StationName != "测试站点" || item.DurationMS == nil || *item.DurationMS != 60000 {
+						t.Fatalf("单笔详情不完整：%+v", item)
+					}
+				case "last":
+					if item.TotalTokens != nil {
+						t.Fatal("未上报用量的记录丢失缺报状态")
+					}
+				case "zero-usage":
+					if item.TotalTokens == nil || *item.TotalTokens != 0 {
+						t.Fatal("明确的 0 用量丢失")
+					}
+				}
+			}
+		})
+	}
+
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	response := callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/overview", nil), cookie)
+	var overview codexOverview
+	if err := json.Unmarshal(response.Body.Bytes(), &overview); response.Code != http.StatusOK || err != nil ||
+		overview.AsOf.IsZero() || overview.AsOf.Nanosecond()%1000 != 0 ||
+		overview.Total != 111 || len(overview.Requests) != 10 || len(overview.Trend) != 60 {
+		t.Fatalf("概览响应状态 %d，截止时间 %s，总量 %d，最近请求 %d，趋势桶 %d，错误 %v",
+			response.Code, overview.AsOf, overview.Total, len(overview.Requests), len(overview.Trend), err)
+	}
+	response = callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/overview?status=error", nil), cookie)
+	if err := json.Unmarshal(response.Body.Bytes(), &overview); response.Code != http.StatusOK || err != nil || len(overview.Requests) > 10 {
+		t.Fatalf("失败请求概览状态 %d，请求 %d，错误 %v", response.Code, len(overview.Requests), err)
+	}
+	for _, item := range overview.Requests {
+		if item.Status != "error" {
+			t.Fatalf("失败筛选返回状态为 %q 的请求 %s", item.Status, item.ID)
+		}
+	}
+	response = callWeb(h, httptest.NewRequest(http.MethodGet,
+		"/api/codex/overview/minute?scope=current&minute=2026-12-10T17:15:00%2B08:00&metric=tpm", nil), cookie)
+	var drilldown struct {
+		Requests []codexRelayRequestView `json:"requests"`
+		Total    int64                   `json:"total"`
+		Page     int                     `json:"page"`
+		PageSize int                     `json:"page_size"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &drilldown); response.Code != http.StatusOK || err != nil ||
+		len(drilldown.Requests) != 10 || drilldown.Total != 106 || drilldown.Page != 1 || drilldown.PageSize != 10 || drilldown.Requests[0].ID != "first" {
+		t.Fatalf("分钟明细响应状态 %d，条数 %d / 总数 %d / 页码 %d / 每页 %d，错误 %v",
+			response.Code, len(drilldown.Requests), drilldown.Total, drilldown.Page, drilldown.PageSize, err)
+	}
+
+	t.Run("snapshot", func(t *testing.T) {
+		minute := minute.Add(time.Hour)
+		cutoff := minute.Add(30*time.Second + 123456*time.Microsecond)
+		codexOverviewFixture(t, s, "on-cutoff", minute, cutoff, "success", codexOverviewTokens(2))
+		codexOverviewFixture(t, s, "after-cutoff", minute, time.Time{}, "running", nil)
+		old, err := s.codexOverview(t.Context(), s.node, cutoff.Add(900*time.Nanosecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if point := old.Trend[len(old.Trend)-1]; old.AsOf != cutoff || point.Minute != minute || point.RPM != 1 || point.TPM != "2" {
+			t.Fatalf("上一张趋势图截止时间 %s，当前分钟 %+v", old.AsOf, point)
+		}
+
+		newCutoff := cutoff.Add(time.Microsecond)
+		codexOverviewFixture(t, s, "after-cutoff", minute, newCutoff, "success", codexOverviewTokens(3))
+		fresh, err := s.codexOverview(t.Context(), s.node, newCutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if point := fresh.Trend[len(fresh.Trend)-1]; fresh.AsOf != newCutoff || point.Minute != minute || point.RPM != 2 || point.TPM != "5" {
+			t.Fatalf("新趋势图截止时间 %s，当前分钟 %+v", fresh.AsOf, point)
+		}
+		codexOverviewFixture(t, s, "next-minute", minute, minute.Add(time.Minute), "success", codexOverviewTokens(10))
+
+		for _, tc := range []struct {
+			asOf time.Time
+			ids  []string
+		}{
+			{minute.Add(-time.Microsecond), nil},
+			{old.AsOf, []string{"on-cutoff"}},
+			{old.AsOf.Add(900 * time.Nanosecond).In(time.FixedZone("UTC+8", 8*60*60)), []string{"on-cutoff"}},
+			{fresh.AsOf, []string{"after-cutoff", "on-cutoff"}},
+			{minute.Add(time.Minute), []string{"after-cutoff", "on-cutoff"}},
+		} {
+			params := url.Values{
+				"scope": {"current"}, "metric": {"tpm"}, "minute": {minute.Format(time.RFC3339)},
+				"as_of": {tc.asOf.Format(time.RFC3339Nano)},
+			}
+			request := httptest.NewRequest(http.MethodGet, "/api/codex/overview/minute?"+params.Encode(), nil)
+			response := callWeb(h, request, cookie)
+			var detail struct {
+				Requests []codexRelayRequestView `json:"requests"`
+			}
+			err := json.Unmarshal(response.Body.Bytes(), &detail)
+			ids := make([]string, 0, len(detail.Requests))
+			for _, item := range detail.Requests {
+				ids = append(ids, item.ID)
+			}
+			if response.Code != http.StatusOK || err != nil || !slices.Equal(ids, tc.ids) {
+				t.Errorf("截止 %s 的分钟明细状态 %d，请求 %v，预期 %v，错误 %v", tc.asOf, response.Code, ids, tc.ids, err)
+			}
+		}
+	})
+}
+
+func TestCodexActiveRequestsMemoryHub(t *testing.T) {
+	started := time.Date(2026, 12, 15, 3, 0, 0, 0, time.UTC)
+	hub := newCodexActiveRequestHub("node-a")
+	first := responses.RequestRecord{ID: "active-a", Protocol: "responses", Model: "gpt-5.2",
+		StationID: 41, StationName: "请求时的站点", GroupID: 52, GroupName: "请求时的分组",
+		StartedAt: started, Status: "running"}
+	hub.update(first)
+	snapshot := hub.snapshot(started.Add(time.Second), false)
+	if len(snapshot.Requests) != 1 || snapshot.Requests[0].ID != first.ID || snapshot.Requests[0].Node == nil || *snapshot.Requests[0].Node != "node-a" {
+		t.Fatalf("node-a active snapshot = %+v", snapshot)
+	}
+	if snapshot.Requests[0].ReceivedBytes != 0 || snapshot.Requests[0].StationName == nil || *snapshot.Requests[0].StationName != first.StationName {
+		t.Fatalf("initial active request view = %+v", snapshot.Requests[0])
+	}
+	otherNode := newCodexActiveRequestHub("node-b")
+	otherNode.update(responses.RequestRecord{ID: "active-b", StartedAt: started, Status: "running"})
+	if got := hub.snapshot(started, false); len(got.Requests) != 1 || got.Requests[0].ID != first.ID {
+		t.Fatalf("another node's request appeared in node-a memory: %+v", got)
+	}
+	if got := otherNode.snapshot(started, false); len(got.Requests) != 1 || got.Requests[0].ID != "active-b" {
+		t.Fatalf("node-b in-memory state = %+v", got)
+	}
+
+	connectedSnapshot, subscription := hub.subscribe(false)
+	defer subscription.Cancel()
+	if len(connectedSnapshot.Requests) != 1 {
+		t.Fatalf("SSE initial snapshot = %+v", connectedSnapshot)
+	}
+	first.FirstByteAt = started.Add(250 * time.Millisecond)
+	first.ReceivedBytes = 12
+	first.LastOutputAt = started.Add(500 * time.Millisecond)
+	hub.update(first)
+	select {
+	case event := <-subscription.Events:
+		if event.Name != "upsert" || event.Request == nil || event.Request.ReceivedBytes != 12 || event.Request.FirstByteMS == nil || *event.Request.FirstByteMS != 250 {
+			t.Fatalf("progress event = %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-memory progress was not broadcast")
+	}
+	finished := first
+	finished.Status = "success"
+	finished.FinishedAt = started.Add(time.Second)
+	hub.update(finished)
+	select {
+	case event := <-subscription.Events:
+		if event.Name != "remove" || event.ID != first.ID {
+			t.Fatalf("terminal event = %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("terminal request was not removed from subscribers")
+	}
+	if got := hub.snapshot(started.Add(2*time.Second), false); len(got.Requests) != 0 {
+		t.Fatalf("finished request remained in memory: %+v", got)
+	}
+
+	orderedHub := newCodexActiveRequestHub("node-order")
+	for _, request := range []responses.RequestRecord{
+		{ID: "newest", StartedAt: started.Add(2 * time.Second), Status: "running"},
+		{ID: "tie-b", StartedAt: started.Add(time.Second), Status: "running"},
+		{ID: "oldest", StartedAt: started, Status: "running"},
+		{ID: "tie-a", StartedAt: started.Add(time.Second), Status: "running"},
+	} {
+		orderedHub.update(request)
+	}
+	ordered := orderedHub.snapshot(started.Add(3*time.Second), false)
+	orderedIDs := make([]string, 0, len(ordered.Requests))
+	for _, request := range ordered.Requests {
+		orderedIDs = append(orderedIDs, request.ID)
+	}
+	if want := []string{"oldest", "tie-a", "tie-b", "newest"}; !slices.Equal(orderedIDs, want) {
+		t.Fatalf("active request order = %v, want %v", orderedIDs, want)
+	}
+
+}
+
+func TestCodexActiveRequestsSSE(t *testing.T) {
+	h := newHandler(nil, false)
+	started := time.Now().UTC().Truncate(time.Microsecond)
+	h.activeRequests.update(responses.RequestRecord{ID: "active", Protocol: "responses", Model: "gpt-5.2",
+		StartedAt: started, Status: "running"})
+	server := httptest.NewServer(logging.HTTP(h, nil))
+	defer server.Close()
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	request, err := http.NewRequest(http.MethodGet, server.URL+"/api/codex/active-requests/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.AddCookie(cookie)
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" ||
+		response.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("SSE response status %d, headers %v", response.StatusCode, response.Header)
+	}
+	reader := bufio.NewReader(response.Body)
+	frame := readActiveRequestSSEFrame(t, reader)
+	if !strings.Contains(frame, "event: snapshot\n") || !strings.Contains(frame, `"id":"active"`) {
+		t.Fatalf("initial SSE frame = %q", frame)
+	}
+	h.activeRequests.update(responses.RequestRecord{ID: "active", Protocol: "responses", Model: "gpt-5.2",
+		StartedAt: started, FirstByteAt: started.Add(200 * time.Millisecond), ReceivedBytes: 5,
+		LastOutputAt: started.Add(300 * time.Millisecond), Status: "running"})
+	frame = readActiveRequestSSEFrame(t, reader)
+	if !strings.Contains(frame, "event: upsert\n") || !strings.Contains(frame, `"received_bytes":5`) {
+		t.Fatalf("progress SSE frame = %q", frame)
+	}
+	h.activeRequests.update(responses.RequestRecord{ID: "active", StartedAt: started, Status: "success", FinishedAt: started.Add(time.Second)})
+	frame = readActiveRequestSSEFrame(t, reader)
+	if !strings.Contains(frame, "event: remove\n") || !strings.Contains(frame, `"id":"active"`) {
+		t.Fatalf("terminal SSE frame = %q", frame)
+	}
+}
+
+func readActiveRequestSSEFrame(t *testing.T, reader *bufio.Reader) string {
+	t.Helper()
+	var frame strings.Builder
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE frame: %v", err)
+		}
+		if line == "\n" || line == "\r\n" {
+			return frame.String()
+		}
+		frame.WriteString(line)
+	}
+}
+
+func TestCodexOverviewHTTPValidation(t *testing.T) {
+	h := newHandler(nil, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	for _, path := range []string{
+		"/api/codex/overview?scope=bad",
+		"/api/codex/overview?scope=all&scope=current",
+		"/api/codex/overview?status=success",
+		"/api/codex/overview?status=error&status=error",
+		"/api/codex/active-requests?scope=bad",
+		"/api/codex/active-requests/events?scope=bad",
+		"/api/codex/active-requests/events?scope=current&scope=all",
+		"/api/codex/active-requests?scope=all&scope=current",
+		"/api/codex/overview/minute?metric=rpm",
+		"/api/codex/overview/minute?minute=2026-12-10T09:15:01Z&metric=rpm",
+		"/api/codex/overview/minute?minute=2026-12-10T09:15:00Z&metric=bad",
+		"/api/codex/overview/minute?minute=2026-12-10T09:15:00Z&metric=rpm&as_of=",
+		"/api/codex/overview/minute?minute=2026-12-10T09:15:00Z&metric=rpm&as_of=2026-12-10",
+		"/api/codex/overview/minute?minute=2026-12-10T09:15:00Z&metric=rpm&as_of=2026-12-10T09:15:00Z&as_of=2026-12-10T09:15:01Z",
+	} {
+		if response := callWeb(h, httptest.NewRequest(http.MethodGet, path, nil), cookie); response.Code != http.StatusBadRequest {
+			t.Errorf("%s 返回 %d，预期 400", path, response.Code)
+		}
+	}
+	response := callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/overview", nil), nil)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录请求返回 %d，预期 401", response.Code)
+	}
+	response = callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/active-requests", nil), nil)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录的在途请求 API 返回 %d，预期 401", response.Code)
+	}
+	response = callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/active-requests/events", nil), nil)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录的在途请求事件流返回 %d，预期 401", response.Code)
+	}
+}
+
+func codexOverviewFixture(t *testing.T, s *store, id string, started, finished time.Time, status string, tokens *int64) {
+	t.Helper()
+	record := responses.RequestRecord{
+		ID: id, Protocol: "responses", Model: "gpt-5", StartedAt: started, FinishedAt: finished,
+		Status: status, TotalTokens: tokens, StationID: 41, StationName: "测试站点",
+	}
+	if err := s.recordCodexRequest(record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func codexOverviewTokens(value int64) *int64 {
+	return &value
+}

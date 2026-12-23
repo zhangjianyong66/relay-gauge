@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>授权访问中转站官网</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+    main { max-width: 34rem; margin: 12vh auto; padding: 0 1rem; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.75rem; }
+    p { overflow-wrap: anywhere; }
+    button { font: inherit; padding: 0.4rem 0.85rem; margin: 0.25rem 0.4rem 0.25rem 0; }
+  </style>
+  <script src="authorize.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>授权访问中转站官网</h1>
+    <p id="origin" hidden></p>
+    <p id="status" role="status">正在核对工作台会话…</p>
+    <button id="allow" type="button" disabled>授权并打开官网</button>
+    <button id="cancel" type="button">取消</button>
+  </main>
+</body>
+</html>

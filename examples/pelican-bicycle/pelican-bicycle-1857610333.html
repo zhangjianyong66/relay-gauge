@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Le Pélican · Courrier du littoral</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:#213e3b}body{min-height:100vh;min-height:100svh;display:grid;place-items:center;padding:clamp(8px,2.4vw,36px)}main{width:min(1120px,100%,calc((100svh - 44px)*1.515));background:#f8ecd0;box-shadow:0 12px 40px #102e314a}svg{display:block;width:100%;height:auto}.ink{stroke:#243e3a;stroke-width:3.6;stroke-linejoin:round;stroke-linecap:round}.line{fill:none;stroke-linecap:round;stroke-linejoin:round}.type{font-family:Georgia,'Times New Roman',serif}.sans{font-family:Arial,Helvetica,sans-serif;font-weight:bold}.tide{animation:drift 18s linear infinite}.coast{animation:drift 72s linear infinite}.asphalt{animation:drift 2.15s linear infinite}@keyframes drift{to{transform:translateX(-300px)}}.breeze{animation:breeze 3.8s ease-in-out infinite}@keyframes breeze{0%,100%{opacity:.35;transform:translateX(6px)}50%{opacity:.85;transform:translateX(-7px)}} 
+</style>
+</head>
+<body><main>
+<svg viewBox="0 0 1000 660" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+<title id="title">Le Pélican, courrier du littoral</title>
+<desc id="desc">Un pélican coiffé d'une casquette de facteur pédale le long de la mer. Une petite sacoche de courrier est fixée au porte-bagages.</desc>
+<defs>
+<clipPath id="window"><rect x="28" y="106" width="944" height="461" rx="3"/></clipPath>
+<pattern id="sea" width="300" height="56" patternUnits="userSpaceOnUse"><path d="M7 17q16 4 34 0m18 19q27-5 53-1m60-23q10 3 21 0m34 28h39" class="line" stroke="#f8ebc9" stroke-width="2.8"/></pattern>
+<pattern id="road" width="300" height="28" patternUnits="userSpaceOnUse"><path d="M20 15h34m87-7h9m65 13h20" stroke="#a57e59" opacity=".66" stroke-width="2.2" stroke-linecap="round"/></pattern>
+<pattern id="shore" width="300" height="76" patternUnits="userSpaceOnUse"><path d="M0 68q26-16 51-16l19-9 10 1 4-5 16 1 9-10 6 2 7-6 22 3 9-4 19 5 18 2 29 13 34 6 47 17v8H0Z" fill="#90aa96"/></pattern>
+<pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse"><path d="m-2 2 4-4M0 7l7-7m-2 9 4-4" stroke="#27443e" stroke-width="1" opacity=".28"/></pattern>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="3" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
+<g id="wheel">
+<circle r="77" fill="none" stroke="#243e3a" stroke-width="12"/><circle r="72.5" fill="none" stroke="#f6e5bb" stroke-width="4"/><circle r="69.5" fill="none" stroke="#49665a" stroke-width="2"/>
+<g fill="none" stroke="#527167" stroke-width="1.5" id="spokes"></g><path d="M-1-69v5" stroke="#243e3a" stroke-width="3"/><circle r="7" fill="#c7a263" stroke="#243e3a" stroke-width="3"/>
+</g>
+<g id="gull"><path d="M0 4q8-8 16 0 7-10 17-11" class="line" stroke="#42635a" stroke-width="2.4"/></g>
+</defs>
+<rect width="1000" height="660" fill="#f7ebce"/>
+<g fill="#23423b"><text x="35" y="81" font-size="68" class="type" font-weight="bold" letter-spacing="-4">Le Pélican</text>
+<g transform="translate(686 53)" fill="none" stroke="#b85135" stroke-width="2"><path d="M0 1q14-6 28 0t28 0t28 0m-84 7q14-6 28 0t28 0t28 0m-84 7q14-6 28 0t28 0t28 0"/></g>
+<text x="965" y="56" text-anchor="end" class="sans" font-size="14" letter-spacing="3.3">PAR EXPRESS</text><text x="965" y="77" text-anchor="end" class="type" font-size="16" font-style="italic">Service maritime</text></g>
+<g clip-path="url(#window)">
+<rect x="28" y="106" width="944" height="461" fill="#d2dfc8"/>
+<circle cx="775" cy="210" r="63" fill="#ebaa70"/>
+<g fill="#f4e9cb"><path d="M62 202q18-11 38-9 17-20 43-12 15-12 33-4 10 8 25 8 15 1 27 9l-118 8Z"/><path d="M687 248q18-9 40-6 16-11 31-4 22-4 40 4l46 4Z"/></g>
+<g class="coast"><rect x="0" y="304" width="1350" height="75" fill="url(#shore)"/></g>
+<rect x="0" y="376" width="1000" height="126" fill="#84b2a1"/>
+<path d="M0 378h1000" stroke="#466f63" stroke-width="2"/>
+<g class="tide"><rect x="0" y="384" width="1350" height="115" fill="url(#sea)"/></g>
+<g transform="translate(870 382)" stroke="#486c5c" stroke-width="2" stroke-linejoin="round"><path d="M-24-3h40l-7 6h-24Z" fill="#486c5c"/><path d="M0-6v-42l-19 42Z" fill="#f7e8c7"/><path d="m4-38 12 32H4Z" fill="#d98b59"/></g>
+<g class="breeze"><use href="#gull" x="145" y="240"/><use href="#gull" transform="translate(181 226) scale(.66)"/><use href="#gull" transform="translate(852 173) scale(.8)"/></g>
+<path d="M0 495q135-7 241-3t239 1 244-1 276 2v75H0Z" fill="#dfc797"/><path d="M0 501q137-7 245-3t228 0 254-1 273 4" class="line" stroke="#c3a87d" stroke-width="2"/>
+<g class="asphalt"><rect x="0" y="515" width="1350" height="58" fill="url(#road)"/></g>
+<ellipse cx="505" cy="553" rx="221" ry="7" fill="#36584c" opacity=".16"/>
+<g transform="translate(352 470)"><g id="rear"><use href="#wheel"/></g></g><g transform="translate(657 470)"><g id="front"><use href="#wheel"/></g></g>
+<!-- Mudguards, luggage rack and fork -->
+<g class="line"><path d="M273 449a82 82 0 0 1 151-20m159 5a82 82 0 0 1 130-26" stroke="#243e3a" stroke-width="6"/><path d="M273 448a82 82 0 0 1 151-20m159 5a82 82 0 0 1 130-26" stroke="#f3d9a4" stroke-width="3"/>
+<path d="m351 468-52-77h91l-38 77m-61-78h111" stroke="#324d44" stroke-width="4"/></g>
+<g class="ink"><path d="M301 383q30-5 65-1l-4 45q-26 7-59-1Z" fill="#b55b3d"/><path d="m299 381 70-2-4 19-30 9-32-7Z" fill="#d77a4b"/><path d="m327 380 10-1 2 32-9 1Z" fill="#eed8a6"/><rect x="330" y="399" width="9" height="7" rx="1" fill="#b19b69" stroke-width="2"/></g>
+<!-- The rear foot passes behind the bicycle. -->
+<g id="farleg"></g>
+<g class="line"><path d="M352 470 447 379l44 86-139 5m95-91 151-8-107 94m-44-86-12-27m222 118-59-99-9-33" stroke="#213e39" stroke-width="10"/>
+<path d="M352 470 447 379l44 86-139 5m95-91 151-8-107 94m166 5-59-99-9-33" stroke="#25877b" stroke-width="6"/>
+<path d="m451 378 146-8m-99 86 83-73" stroke="#99c2a0" stroke-width="1.8"/>
+<path d="m440 367-7-17m157-10-4-13 22-8 13 5" stroke="#29463e" stroke-width="7"/><path d="m608 319 14 5" stroke="#985e3f" stroke-width="8"/>
+<path d="M608 325q26 26 19 71" stroke="#314c43" stroke-width="2"/></g>
+<path d="M411 347q8-6 23-2 10 4 26 3 3 7-13 10-20 3-34-4Z" fill="#8d513a" class="ink"/>
+<path d="m352 463 138-17a19 19 0 0 1 3 38l-141-7a7 7 0 0 1 0-14Z" fill="none" stroke="#33483f" stroke-width="3"/>
+<circle cx="491" cy="465" r="19" fill="#e1c691" class="ink"/><circle cx="491" cy="465" r="12" fill="none" stroke="#5d7967" stroke-width="3"/>
+<g id="nearleg"></g>
+<g id="bird">
+<!-- Tail, breast, and the long recurved pelican neck -->
+<path d="M386 282q-26 1-67-18 2 12 17 23l-24-5q10 18 48 30Z" fill="#33534b" class="ink"/>
+<path d="M349 274q35-15 80 2 26 9 44-5 15-12 3-38-11-25 0-47 10-22 35-23 27-1 38 21l-5 24q-20-4-28 1-7 7 4 25 27 45 4 78-18 25-53 34-42 12-77-7-36-20-45-65Z" fill="#fcf1d4" class="ink"/>
+<path d="M356 294q30 47 82 48 55 0 78-42-9 40-52 48-78 20-108-54Z" fill="#dfd8b8"/>
+<path d="M482 219q-3-18 9-25m1 42q11 17 11 31" class="line" stroke="#cbbea0" stroke-width="2.4"/>
+<!-- Far wing reaching the bars -->
+<path d="M489 282q18-3 35 9 29 19 68 23 14 0 23 6-7 8-24 5l7 6q-18 2-38-6-40-6-67-20" fill="#e9dec0" class="ink"/>
+<path d="M567 318q14 6 28 7" class="line" stroke="#847f69" stroke-width="2"/>
+<!-- Folded near wing with individually tipped flight feathers -->
+<path d="M466 289q-18-20-48-18-31 1-74-7 10 23 49 38l-21-3q28 25 61 24 31 0 40-17" fill="#eadfc2" class="ink"/>
+<path d="M346 266q25 4 46 5 10 11 32 19-29-2-53-15 19 19 53 27-38-3-63-22Z" fill="#37564b"/>
+<path d="M391 294q22 15 48 15m-34-32q18 11 40 12" class="line" stroke="#b2ac90" stroke-width="2.4"/>
+<!-- A wind-blown neckerchief -->
+<path id="scarf" d="M484 252q-34-13-61-8l-18-6 7 13-10 8q28-10 50-2l34 4Z" fill="#c4583e" class="ink"/>
+<path d="m478 247 37-11 5 10-39 14Z" fill="#d96d49" class="ink"/>
+<!-- Bill and throat pouch -->
+<path d="M531 184q33 0 71 8l83 17q9 2 12 7-7 4-18 3l-90 14q-35 5-48-9-11-11-10-40Z" fill="#df9560" class="ink"/>
+<path d="M541 202q6 19 23 24 27 5 74-8-35 18-68 17-23 0-29-14Z" fill="#ca7950"/>
+<path d="M532 181q34-1 79 11l75 16q13 2 13 8l-5 6-4-7q-60-6-104-12l-54-7Z" fill="#edb85e" class="ink"/>
+<path d="m552 187 15 2" class="line" stroke="#8a693e" stroke-width="2.5"/>
+<circle cx="520" cy="184" r="8" fill="#e8c57c"/><circle cx="521" cy="183" r="4.3" fill="#243e3a"/><circle cx="522" cy="181.5" r="1.3" fill="#fff5da"/>
+<!-- Postal cap -->
+<path d="M474 176q-11-9-5-19 8-13 29-17 23-5 36 7l-4 12-49 19Z" fill="#398678" class="ink"/>
+<path d="m477 171 51-18 5 9-54 19Z" fill="#304e45" class="ink"/><path d="M507 165q25-13 50-10-2 9-38 15Z" fill="#426b5b" class="ink"/>
+<circle cx="496" cy="157" r="5.2" fill="#e9ba68" stroke="#304e45" stroke-width="2"/>
+</g></g>
+<rect x="28" y="106" width="944" height="461" rx="3" fill="none" stroke="#26463d" stroke-width="2.5"/>
+<g transform="translate(38 597)" stroke="#b65339" fill="none" stroke-width="2.5" stroke-linejoin="round"><path d="M0 0h38v25H0Z"/><path d="m1 1 18 14L37 1M1 24l12-11m24 11L25 13"/></g>
+<text x="94" y="619" fill="#24443c" class="sans" font-size="20" letter-spacing="3">COURRIER DU LITTORAL</text>
+<path d="M417 610H698" stroke="#758575" stroke-width="1.2"/><text x="963" y="618" text-anchor="end" class="type" font-style="italic" font-size="22" fill="#3c584d">La tournée du matin</text>
+<rect width="1000" height="660" filter="url(#grain)" opacity=".055" pointer-events="none"/>
+</svg></main>
+<script>
+const ns='http://www.w3.org/2000/svg';
+function element(tag,attrs,parent){const node=document.createElementNS(ns,tag);for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);parent.appendChild(node);return node}
+const get=id=>document.getElementById(id);
+for(let i=0;i<28;i++){
+  const a=i*Math.PI/14,b=a+(i%2?1:-1)*.92;
+  element('line',{x1:6*Math.cos(b),y1:6*Math.sin(b),x2:69*Math.cos(a),y2:69*Math.sin(a)},get('spokes'));
+}
+function makeLeg(id,near){
+  const group=get(id);
+  const stroke=(color,width)=>element('path',{fill:'none',stroke:color,'stroke-width':width,'stroke-linecap':'round','stroke-linejoin':'round'},group);
+  const crank=stroke('#344e43',7),pedal=stroke('#243e3a',6);
+  const outline=stroke('#35473c',11),leg=stroke(near?'#cf8e47':'#a97b48',6.5);
+  const foot=element('path',{fill:near?'#e7ab58':'#c59459',stroke:'#35473c','stroke-width':2.7,'stroke-linejoin':'round'},group);
+  return function(a,lift){
+    const px=491+28*Math.cos(a),py=465+28*Math.sin(a);
+    const hx=near?446:454,hy=337+lift,ax=px-6,ay=py-7;
+    const dx=ax-hx,dy=ay-hy,d=Math.hypot(dx,dy);
+    const upper=72,lower=85,along=(upper*upper-lower*lower+d*d)/(2*d);
+    const offset=Math.sqrt(Math.max(0,upper*upper-along*along));
+    const kx=hx+(along*dx+offset*dy)/d,ky=hy+(along*dy-offset*dx)/d;
+    const path='M'+hx+' '+hy+' L'+kx+' '+ky+' '+ax+' '+ay;
+    crank.setAttribute('d','M491 465L'+px+' '+py);
+    pedal.setAttribute('d','M'+(px-11)+' '+(py+2)+'h22');
+    outline.setAttribute('d',path);leg.setAttribute('d',path);
+    foot.setAttribute('d','M'+(ax-3)+' '+(ay-3)+'q5 1 11 5l10 4-3 2-7-1-3 2-10-1q-4-3 2-11Z');
+  }
+}
+const far=makeLeg('farleg',false),near=makeLeg('nearleg',true);
+function animate(ms){
+  const t=ms/1000,a=t*4.25+.8,lift=2.1*Math.sin(2*a);
+  const spin='rotate('+((t*103)%360)+')';
+  get('rear').setAttribute('transform',spin);get('front').setAttribute('transform',spin);
+  get('bird').setAttribute('transform','translate(0 '+lift+')');
+  get('scarf').setAttribute('transform','rotate('+(3.5*Math.sin(t*7))+' 484 253)');
+  far(a+Math.PI,lift);near(a,lift);
+  requestAnimationFrame(animate);
+}
+animate(0);
+</script>
+</body></html>

@@ -1,0 +1,648 @@
+package responses
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"modelcheck/internal/gptmodel"
+	"modelcheck/internal/logging"
+	"modelcheck/internal/openai"
+	"modelcheck/internal/relaytransport"
+	"modelcheck/internal/validation"
+)
+
+const (
+	responsesTimeout    = 10 * time.Minute
+	upstreamIdleTimeout = 2 * time.Minute
+	maxRequestBytes     = 16 << 20
+	errorBodyTimeout    = 100 * time.Millisecond
+	maxErrorBodyBytes   = 64 << 10
+)
+
+var (
+	ErrServiceStopping = errors.New("中转服务停止，请求已中断。")
+	ErrUnauthorized    = errors.New("ModelCheck 客户端 Key 无效。")
+	ErrUnavailable     = errors.New("当前中转分组不可用或不支持该模型。")
+	ErrUnconfigured    = errors.New("模型未配置中转分组。")
+)
+
+type Upstream struct {
+	Observe         func(RequestRecord, bool) `json:"-"`
+	Health          func(HealthResult)        `json:"-"`
+	BaseURL         string
+	APIKey          string
+	Models          []string
+	StationID       int64
+	StationName     string
+	GroupID         int64
+	GroupName       string
+	RoutePosition   int
+	RouteSwitched   bool
+	RouteReason     string
+	EgressMode      string
+	ProxyNodeID     string
+	ProxyName       string
+	RequestIDHeader string
+	CostSnapshot    CostSnapshot
+	Transport       http.RoundTripper `json:"-"`
+}
+
+// HealthResult is emitted after a request has finished using one selected
+// channel. It deliberately excludes client cancellation from channel health.
+type HealthResult struct {
+	Outcome    string
+	Kind       string
+	HTTPStatus int
+	Reason     string
+}
+
+// CostSnapshot freezes the non-sensitive routing and pricing inputs for one request.
+type CostSnapshot struct {
+	StationID                                    int64
+	StationName                                  string
+	ConnectionID                                 int64
+	Provider                                     string
+	PanelURL                                     string
+	BaseURL                                      string
+	AccountIDHash                                string
+	RemoteGroupID                                string
+	RemoteKeyID                                  string
+	GroupMultiplier                              *string
+	CachedPrice, LongCachedPrice, QuoteUpdatedAt string
+	QuoteCapturedAt                              time.Time
+	Currency                                     string
+	PriceVersion                                 string
+	InputPricePerMillion                         string
+	OutputPricePerMillion                        string
+	LongContext                                  bool
+	LongContextThreshold                         int64
+	LongContextInputMultiplier                   string
+	LongContextOutputMultiplier                  string
+}
+
+type RequestRecord struct {
+	CodexCLI          bool
+	ID                string
+	HTTPRequestID     string
+	Protocol          string
+	Model             string
+	ReasoningEffort   *string
+	ReasoningCaptured bool
+	ReceivedBytes     int64
+	LastOutputAt      time.Time
+	StationID         int64
+	StationName       string
+	GroupID           int64
+	GroupName         string
+	RoutePosition     int
+	RouteSwitched     bool
+	RouteReason       string
+	EgressMode        string
+	ProxyNodeID       string
+	ProxyName         string
+	StartedAt         time.Time
+	FirstByteAt       time.Time
+	FinishedAt        time.Time
+	Status            string
+	Error             string
+	InputTokens       *int64
+	InputUsageStatus  *string
+	OutputTokens      *int64
+	TotalTokens       *int64
+	CachedTokens      *int64
+	CachedUsageStatus *string
+	CostAmount        *string
+	CostUnit          string
+	UpstreamRequest   UpstreamRequest
+	CostSnapshot      CostSnapshot
+}
+
+type Proxy struct {
+	authorize         func(string) error
+	lookup            func(string, string) (Upstream, error)
+	transport         http.RoundTripper
+	transportOverride http.RoundTripper
+	record            func(RequestRecord) error
+	liveObserver      func(RequestRecord)
+	idleTimeout       time.Duration
+}
+
+// NewProxy accepts a lookup that checks the client key and uses an empty model for the catalog.
+func NewProxy(authorize func(clientKey string) error, lookup func(clientKey, model string) (Upstream, error), transport http.RoundTripper) *Proxy {
+	return &Proxy{authorize: authorize, lookup: lookup, transport: transport, idleTimeout: upstreamIdleTimeout}
+}
+
+func (p *Proxy) SetRecorder(record func(RequestRecord) error) { p.record = record }
+
+// SetLiveObserver registers a process-local observer for in-flight request snapshots.
+func (p *Proxy) SetLiveObserver(observer func(RequestRecord)) { p.liveObserver = observer }
+
+// SetTransportOverride is intended for local integration tests. It routes all
+// selected upstreams through the supplied transport while leaving production
+// station-specific transport selection unchanged.
+func (p *Proxy) SetTransportOverride(transport http.RoundTripper) {
+	p.transportOverride = transport
+}
+
+func relayError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
+}
+
+func copyRequestHeaders(destination, source http.Header) {
+	hopByHop := map[string]bool{
+		"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+		"Proxy-Connection": true, "Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true,
+	}
+	for _, value := range source.Values("Connection") {
+		for _, name := range strings.Split(value, ",") {
+			hopByHop[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+		}
+	}
+	for name, values := range source {
+		canonical := http.CanonicalHeaderKey(name)
+		lower := strings.ToLower(canonical)
+		if canonical == "Authorization" || canonical == "Proxy-Authorization" || canonical == "X-Api-Key" || canonical == "Api-Key" ||
+			canonical == "X-Auth-Token" || canonical == "X-Access-Token" || canonical == "Cookie" ||
+			canonical == "Host" || canonical == "Content-Length" || canonical == "Content-Type" || canonical == "Accept" ||
+			hopByHop[canonical] ||
+			strings.HasPrefix(lower, "x-forwarded-") || lower == "forwarded" {
+			continue
+		}
+		destination[canonical] = append([]string(nil), values...)
+	}
+}
+
+// The CLI supplies both headers. They classify usage and grant no permissions.
+func isCodexCLI(r *http.Request) bool {
+	origin := r.Header.Get("Originator")
+	switch origin {
+	case "codex-tui", "codex_exec", "codex_cli_rs":
+		return strings.HasPrefix(r.UserAgent(), origin+"/")
+	}
+	return false
+}
+
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startedAt := time.Now().UTC()
+	path := r.URL.EscapedPath()
+	catalog := path == "/v1/models"
+	method := http.MethodPost
+	if catalog {
+		method = http.MethodGet
+	}
+	if r.Method != method {
+		w.Header().Set("Allow", method)
+		relayError(w, http.StatusMethodNotAllowed, "method_not_allowed", "请使用 "+method+"。")
+		return
+	}
+	if p == nil {
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "Codex 中转尚未启用。")
+		return
+	}
+	scheme, key, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || len(r.Header.Values("Authorization")) != 1 || key == "" || !validation.APIKey(key) {
+		rejectResponsesKey(w)
+		return
+	}
+	if catalog {
+		upstream, err := p.lookup(key, "")
+		if err != nil {
+			writeRelayLookupError(w, err, "")
+			return
+		}
+		writeResponsesModels(w, upstream.Models)
+		return
+	}
+	if err := p.authorize(key); err != nil {
+		writeRelayLookupError(w, err, "")
+		return
+	}
+	chat := path == "/v1/chat/completions"
+	protocol := "responses"
+	if chat {
+		protocol = chatProtocol
+	}
+	entry := RequestRecord{Protocol: protocol, CodexCLI: !chat && isCodexCLI(r), StartedAt: startedAt, Status: "running", EgressMode: "pending",
+		HTTPRequestID: logging.RequestID(r.Context())}
+	result, reason := "error", "中转请求处理失败。"
+	healthKind, healthStatus := "", 0
+	track := p.record != nil
+	if track {
+		entry.ID = rand.Text()
+		entry.UpstreamRequest = UpstreamRequest{Forwarding: "not_forwarded", IDStatus: "not_observed"}
+		if err := p.record(entry); err != nil {
+			logRequestRecordWriteFailure(entry, "accepted", err)
+			relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "无法记录中转请求。")
+			return
+		}
+		p.publishLive(entry)
+		defer func() {
+			if entry.EgressMode == "pending" {
+				entry.EgressMode = "unselected"
+			}
+			if result == "disconnected" && errors.Is(context.Cause(r.Context()), ErrServiceStopping) {
+				result, reason = "interrupted", ErrServiceStopping.Error()
+			}
+			entry.Status, entry.Error, entry.FinishedAt = result, reason, time.Now().UTC()
+			p.publishRecord(entry)
+			attrs := []any{"event", "codex.request_completed", "request_id", entry.ID,
+				"protocol", entry.Protocol, "model", entry.Model, "status", entry.Status,
+				"duration_ms", float64(entry.FinishedAt.Sub(entry.StartedAt)) / float64(time.Millisecond)}
+			if entry.HTTPRequestID != "" {
+				attrs = append(attrs, "http_request_id", entry.HTTPRequestID)
+			}
+			slog.Info("codex.request_completed", attrs...)
+		}()
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	if r.Context().Err() != nil {
+		result, reason = "disconnected", "客户端在发送请求时断开。"
+		return
+	}
+	if err != nil {
+		var limitErr *http.MaxBytesError
+		if errors.As(err, &limitErr) {
+			reason = "请求体超过大小限制。"
+			relayError(w, http.StatusRequestEntityTooLarge, "request_too_large", reason)
+		} else {
+			reason = "读取请求体失败。"
+			relayError(w, http.StatusBadRequest, "invalid_request", reason)
+		}
+		return
+	}
+	entry.ReasoningCaptured = true
+	var input struct {
+		Model     string `json:"model"`
+		Stream    bool   `json:"stream"`
+		Reasoning struct {
+			Effort *string `json:"effort"`
+		} `json:"reasoning"`
+		ReasoningEffort *string `json:"reasoning_effort"`
+	}
+	decodeErr := json.Unmarshal(body, &input)
+	if chat {
+		entry.ReasoningEffort = input.ReasoningEffort
+	} else {
+		entry.ReasoningEffort = input.Reasoning.Effort
+	}
+	if decodeErr != nil || strings.TrimSpace(input.Model) == "" {
+		reason = "请指定有效的 model。"
+		relayError(w, http.StatusBadRequest, "invalid_request", reason)
+		return
+	}
+	if err := validation.GroupText("模型", input.Model); err != nil {
+		reason = err.Error()
+		relayError(w, http.StatusBadRequest, "invalid_request", reason)
+		return
+	}
+
+	entry.Model = input.Model
+	upstream, err := p.lookup(key, input.Model)
+	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
+	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
+	entry.RoutePosition, entry.RouteSwitched, entry.RouteReason = upstream.RoutePosition, upstream.RouteSwitched, upstream.RouteReason
+	entry.EgressMode, entry.ProxyNodeID, entry.ProxyName = upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName
+	if entry.EgressMode == "" {
+		entry.EgressMode = "unselected"
+	}
+	entry.CostSnapshot = upstream.CostSnapshot
+	if r.Context().Err() != nil {
+		result, reason = "disconnected", "客户端在上游响应前断开。"
+		return
+	}
+	if err != nil {
+		reason = relayFailureReason(err)
+		writeRelayLookupError(w, err, input.Model)
+		return
+	}
+	if upstream.Health != nil {
+		defer func() {
+			upstream.Health(HealthResult{Outcome: result, Kind: healthKind, HTTPStatus: healthStatus, Reason: reason})
+		}()
+	}
+	if track {
+		p.publishRecord(entry)
+	}
+	endpoint, err := openai.ChatEndpoint(upstream.BaseURL)
+	if err != nil {
+		reason = "上游地址无效。"
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "上游分组地址无效。")
+		return
+	}
+	if !chat {
+		endpoint = strings.TrimSuffix(endpoint, "/chat/completions") + "/responses"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), responsesTimeout)
+	defer cancel()
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	idleTimeout := p.idleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = upstreamIdleTimeout
+	}
+	idleWatch := newUpstreamIdleWatch(idleTimeout, cancelRequest)
+	defer idleWatch.stop()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		reason = "无法建立上游请求。"
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "上游分组地址无效。")
+		return
+	}
+	request.Header.Set("Authorization", "Bearer "+upstream.APIKey)
+	copyRequestHeaders(request.Header, r.Header)
+	request.Header.Set("Authorization", "Bearer "+upstream.APIKey)
+	accept := "application/json"
+	if input.Stream {
+		accept = "text/event-stream"
+	}
+	request.Header.Set("Accept", accept)
+	request.Header.Set("Content-Type", "application/json")
+	request.URL.RawQuery = r.URL.RawQuery
+	// The workbench has a shorter write deadline. Bound the entire relay request separately.
+	writer := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	if err := writer.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		reason = "无法建立中转响应。"
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", reason)
+		return
+	}
+	transport := p.transportOverride
+	if transport == nil {
+		transport = upstream.Transport
+		if transport == nil {
+			transport = p.transport
+		}
+	}
+	idleWatch.start()
+	response, err := transport.RoundTrip(request)
+	if upstream.Observe != nil {
+		defer func() {
+			if result != "disconnected" {
+				entry.Status = result
+				upstream.Observe(entry, input.Stream)
+			}
+		}()
+	}
+	if err != nil {
+		if track {
+			switch {
+			case errors.Is(err, relaytransport.ErrAddress), errors.Is(err, relaytransport.ErrProxyAddress), errors.Is(err, relaytransport.ErrProxyNotConfigured):
+			default:
+				entry.UpstreamRequest.Forwarding = "unknown"
+			}
+		}
+		if r.Context().Err() != nil {
+			result, reason = "disconnected", "客户端在上游响应前断开。"
+			return
+		}
+		if idleWatch.expiredState() {
+			healthKind = idleWatch.timeoutCode()
+			reason = upstreamIdleTimeoutMessage
+			relayError(w, http.StatusGatewayTimeout, "upstream_idle_timeout", reason)
+			return
+		}
+		if errors.Is(err, relaytransport.ErrProxyUnavailable) || errors.Is(err, relaytransport.ErrProxyAddress) || errors.Is(err, relaytransport.ErrProxyNotConfigured) {
+			healthKind = "proxy"
+			reason = "上游代理连接阶段失败。"
+			relayError(w, http.StatusBadGateway, "upstream_proxy_error", "上游代理连接失败或拒绝请求。")
+			return
+		}
+		var networkError net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkError) && networkError.Timeout() {
+			healthKind = "timeout"
+			reason = "上游请求超过 10 分钟总时限。"
+			relayError(w, http.StatusGatewayTimeout, "upstream_timeout", reason)
+			return
+		}
+		reason = "无法连接上游服务。"
+		healthKind = "connect"
+		relayError(w, http.StatusBadGateway, "upstream_error", "无法读取上游响应。")
+		return
+	}
+	defer response.Body.Close()
+	bodyReader := io.Reader(&upstreamActivityReader{Reader: response.Body, activity: idleWatch.reset})
+	var observedBody *observedResponseBody
+	if track {
+		entry.UpstreamRequest = captureUpstreamRequest(response, upstream.RequestIDHeader, key, upstream.APIKey)
+		observedBody = &observedResponseBody{Reader: bodyReader, record: &entry, publishEachRead: input.Stream}
+		bodyReader = observedBody
+	}
+	contentType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		healthKind, healthStatus = "http", response.StatusCode
+		status := response.StatusCode
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		relayError(w, status, "upstream_error", "上游请求失败。")
+		if track {
+			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
+		}
+		reason = fmt.Sprintf("上游返回 HTTP %d。", response.StatusCode)
+		return
+	}
+	if contentType != accept {
+		healthKind = "format"
+		relayError(w, http.StatusBadGateway, "upstream_error", "上游响应格式与请求不符。")
+		if track {
+			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
+		}
+		reason = "上游响应格式与请求不符。"
+		return
+	}
+	if track {
+		observedBody.publish = p.publishLive
+	}
+	if !input.Stream {
+		result, reason = writeRelayJSON(w, response.StatusCode, bodyReader, requestCtx, &entry)
+		if result == "error" && healthKind == "" {
+			if strings.Contains(reason, "完整有效") {
+				healthKind = "format"
+			} else {
+				healthKind = "business"
+			}
+		}
+		if r.Context().Err() == nil && requestCtx.Err() != nil {
+			healthKind = idleWatch.timeoutCode()
+			result, reason = "error", idleWatch.timeoutMessage()
+			relayError(w, http.StatusGatewayTimeout, idleWatch.timeoutCode(), reason)
+		}
+		if track {
+			p.publishLive(entry)
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if err := writer.Flush(); err != nil {
+		result, reason = "disconnected", "客户端在接收事件流时断开。"
+		return
+	}
+	// Forward the original bytes. Responses ends at its terminal event, while
+	// Chat Completions continues forwarding through the end of the upstream body.
+	var buf [32 << 10]byte
+	var events responseEvents
+	var terminal, terminalReason string
+	for {
+		n, readErr := bodyReader.Read(buf[:])
+		var observedTerminal, observedReason string
+		if terminal == "" && (track || !chat) {
+			observedTerminal, observedReason = events.read(buf[:n], &entry, readErr != nil)
+		}
+		if n > 0 {
+			_, writeErr := w.Write(buf[:n])
+			if writeErr == nil {
+				writeErr = writer.Flush()
+			}
+			if writeErr != nil {
+				if terminal == "" {
+					terminal, terminalReason = "disconnected", "客户端在接收事件流时断开。"
+				}
+				break
+			}
+		}
+		if observedTerminal != "" {
+			// Only acknowledge a terminal event once its bytes have been flushed.
+			terminal, terminalReason = observedTerminal, observedReason
+			events = responseEvents{chatError: events.chatError}
+		}
+		if readErr != nil || !chat && terminal != "" {
+			if terminal == "" {
+				if r.Context().Err() != nil {
+					terminal, terminalReason = "disconnected", "客户端在成功终态前断开。"
+				} else if requestCtx.Err() != nil {
+					healthKind = idleWatch.timeoutCode()
+					terminal, terminalReason = "error", idleWatch.timeoutMessage()
+				} else {
+					healthKind = "stream"
+					terminal, terminalReason = "error", "上游在成功终态前结束事件流。"
+				}
+			}
+			break
+		}
+	}
+	result, reason = terminal, terminalReason
+	if events.chatError != "" {
+		healthKind = "business"
+		result, reason = "error", events.chatError
+	}
+}
+
+func (p *Proxy) publishRecord(record RequestRecord) {
+	p.publishLive(record)
+	if err := p.record(record); err != nil {
+		logRequestRecordWriteFailure(record, codexRecordPhase(record), err)
+	}
+}
+
+func (p *Proxy) publishLive(record RequestRecord) {
+	if p.liveObserver != nil {
+		p.liveObserver(record)
+	}
+}
+
+func logRequestRecordWriteFailure(record RequestRecord, phase string, err error) {
+	attrs := []any{"event", "codex.request_record_write_failed", "request_id", record.ID,
+		"phase", phase, "status", record.Status}
+	if record.HTTPRequestID != "" {
+		attrs = append(attrs, "http_request_id", record.HTTPRequestID)
+	}
+	if marker := "phase="; strings.Contains(err.Error(), marker) {
+		phaseIndex := strings.LastIndex(err.Error(), marker)
+		value := err.Error()[phaseIndex+len(marker):]
+		if separator := strings.IndexByte(value, ':'); separator >= 0 {
+			attrs = append(attrs, "storage_phase", value[:separator])
+		}
+	}
+	attrs = append(attrs, logging.ErrorAttrs(err)...)
+	slog.Error("codex.request_record_write_failed", attrs...)
+}
+
+func codexRecordPhase(record RequestRecord) string {
+	if record.Status != "running" {
+		return "terminal"
+	}
+	if !record.FirstByteAt.IsZero() {
+		return "live_metrics"
+	}
+	if record.Model != "" {
+		return "route_snapshot"
+	}
+	return "accepted"
+}
+
+func relayFailureReason(err error) string {
+	switch {
+	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
+		return err.Error()
+	case errors.Is(err, ErrUnauthorized):
+		return ErrUnauthorized.Error()
+	case errors.Is(err, ErrUnconfigured):
+		return "模型未配置中转分组。"
+	case errors.Is(err, ErrUnavailable):
+		return "配置的中转分组不可用或不支持该模型。"
+	default:
+		return "读取中转分组失败。"
+	}
+}
+
+func writeRelayLookupError(w http.ResponseWriter, err error, model string) {
+	switch {
+	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
+		relayError(w, 503, "egress_unavailable", err.Error())
+	case errors.Is(err, ErrUnauthorized):
+		rejectResponsesKey(w)
+	case errors.Is(err, ErrUnconfigured):
+		relayError(w, http.StatusServiceUnavailable, "model_not_configured", "模型 "+model+" 尚未配置上游渠道和分组。")
+	case errors.Is(err, ErrUnavailable):
+		relayError(w, http.StatusServiceUnavailable, "model_route_unavailable", "模型 "+model+" 配置的中转分组不可用或不支持该模型。")
+	default:
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "读取中转分组失败。")
+	}
+}
+
+func rejectResponsesKey(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="modelcheck"`)
+	relayError(w, http.StatusUnauthorized, "invalid_api_key", ErrUnauthorized.Error())
+}
+
+func writeResponsesModels(w http.ResponseWriter, models []string) {
+	catalog := make([]map[string]any, 0, len(models))
+	for _, model := range models {
+		if !gptmodel.IsText(model) {
+			continue
+		}
+		entry, ok := modelCatalogEntry(model, len(catalog))
+		if !ok {
+			relayError(w, http.StatusServiceUnavailable, "model_catalog_metadata_missing",
+				"模型 "+model+" 没有匹配的 Codex CLI 目录元数据，请更新模型目录映射后重试。")
+			return
+		}
+		catalog = append(catalog, entry)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": catalog})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	body, err := json.Marshal(data)
+	if err != nil {
+		status = http.StatusInternalServerError
+		body = []byte(`{"error":"响应暂时无法生成。"}`)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}

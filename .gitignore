@@ -1,0 +1,57 @@
+.pelican/
+/.scratch/
+__pycache__/
+.venv/
+/modelcheck
+*.out
+*.tmp
+*.cache
+*.pid
+*.seed
+.pytest_cache/
+coverage/
+
+# Private deployment settings
+.modelcheck/
+mysql.json
+access-password
+database-password
+master-key
+node-id
+
+# Downloaded bundles carry private workbench origins.
+modelcheck-browser-extension*.zip
+browser-extension.zip
+
+# Local deployment secrets, credentials and diagnostics
+.env
+.env.*
+!.env.example
+!.env.sample
+*.env
+!deploy/config.example.env
+*.pem
+*.p12
+*.pfx
+*.key
+id_rsa
+id_ed25519
+.netrc
+credentials.json
+*.sqlite*
+*.db
+*.dump
+*.sql.gz
+*.backup.sql
+*.log
+*.har
+/debug-output/
+/backups/
+sensitive-patterns.json
+.gitleaks.local.toml
+gitleaks-report.*
+/sensitive-reports/
+
+# Public workspace template only; existing tracked journals remain tracked.
+/.trellis/workspace/*
+!/.trellis/workspace/index.md

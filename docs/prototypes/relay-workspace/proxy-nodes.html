@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>代理节点 · 模拟数据</title>
+<link rel="stylesheet" href="../../../web/app.css">
+<link rel="stylesheet" href="../../../web/workspace-theme.css">
+<section id="page-proxies">
+<header class="intro"><div><h1>代理管理</h1><p class="page-description">Cloudflare 测速 · 模拟数据，操作不联网。</p></div>
+<div class="px-row"><button class="button button-outline" id="proxy-management-refresh">刷新列表</button>
+<button class="button button-primary" id="proxy-add">＋ 添加代理</button></div></header>
+<p id="proxy-management-message"></p><div id="proxy-stats"></div><div id="proxy-panel"></div>
+</section>
+<script>
+const byId=id=>document.getElementById(id)
+function element(tag,cls="",text=""){const node=document.createElement(tag);node.className=cls;node.textContent=text;return node}
+const sample=i=>({successes:3,samples:3,tested_at:new Date().toISOString(),median_ms:42+i*13,bytes_per_second:18600000-i*12000})
+const demo={
+ subscriptions:[{name:"主订阅",id:1,status:"ready",node_count:199,url:"https://example.org/•••",last_refresh_at:new Date().toISOString()},{name:"备用订阅",id:2,status:"error",node_count:0,url:"https://example.net/•••",last_error:"连接超时"}],
+ nodes:Array.from({length:199},(_,i)=>({id:String(i),name:["香港","东京","新加坡","洛杉矶"][i%4]+" · "+(i+1),type:"vless",security:i%3?"reality":"tls",unencrypted:i%12===11,server:"node"+i+".example.org",port:443,available:true,subscription_id:1,latency:i<9?sample(i):null,download:i<6?sample(i):null})),results:[],bindings:[]
+}
+async function request(path,data,{signal}={}){
+ if(path==="/api/proxy-management")return demo
+ if(!path.startsWith("/api/proxy/probe/"))throw Error("原型仅演示节点测速，未保存修改。")
+ await new Promise(r=>setTimeout(r,600))
+ if(signal.aborted)throw Error("停止")
+ return sample(Number(data.proxy_node_id))
+}
+</script>
+<script src="../../../web/proxy-management.js"></script>
+<script>proxyUI.open()</script>
+</html>

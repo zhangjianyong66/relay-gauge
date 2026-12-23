@@ -1,0 +1,30 @@
+# 项目知识索引
+
+- README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
+- docs/test-environment.md — 所有分支默认使用 ECS2 独立服务和测试库，普通验收入口为 scripts/accept-ecs2.sh。
+- docs/test-framework.md — 查看自动化测试分层、编排器职责、隔离模型和后续 CI 设计方向。
+- docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
+- docs/browser-extension-import-acceptance.md — 使用 ECS2 隔离工作台执行浏览器扩展真实站点验收、接口故障注入和 Key 清理。
+- docs/browser-extension-import-acceptance-report.md — 查看 ECS2 隔离工作台实测结果、官网 Key 清理记录和未完成事项。
+- docs/request-billing.md — 核对官方价格同步、调价确认、历史补算、全站单笔费用记录、账单适配器接口、匹配条件与实施验收场景。
+- docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
+- .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
+- .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及待实现的模型指纹旁证规格。
+- docs/model-fingerprint-design.md — 查看模型指纹旁证的首期设计、采样与评分流程、特征库准入、回退和验收条件（未实现）。
+- .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
+- .trellis/spec/guides/batch-generation.md — 查看自动批量生成鹈鹕测试图的触发条件与调度规则。
+- .trellis/spec/guides/go-project-layout.md — 查看已确认的 Go 目录规划、迁移范围和兼容边界。
+- .trellis/spec/guides/go-package-boundaries.md — 核对渐进拆包的范围、构建入口和待决包边界。
+- .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
+- docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
+- docs/mysql-test-environment.md — 查询本机测试入口、临时 MySQL 并行回归、磁盘对照、ECS2 只读验收及隔离边界。
+- docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
+- docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。
+- docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
+- docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
+- .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
+- .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。
+- .trellis/research/new-api-request-cost.md — 核对 New API 模型响应、消费日志与单笔请求记账金额的关系。
+- .trellis/research/sub2api-request-cost.md — 核对 Sub2API 请求编号、用户逐笔用量接口及浏览器授权查账方案。
+- .trellis/research/github-existing-projects.md — 对照 GitHub 现有项目对中转站导入、检测、路由、倍率和 Codex 接入的覆盖情况。
+- .trellis/research/go-native-proxy-library-evaluation.md — 判断首期 Go 原生代理协议方案、HTTP transport 适配与依赖许可证边界。

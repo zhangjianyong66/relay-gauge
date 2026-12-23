@@ -1,0 +1,1395 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
+<title>ModelCheck · 中转概览</title>
+<style>
+:root{--ink:#182d2a;--muted:#60736c;--paper:#f4f6f1;--line:#dce3db;--teal:#177762;--lime:#daf490;--bad:#a14639;--mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Consolas,monospace;font-family:Inter,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper);font-size:14px}
+*{box-sizing:border-box}body{margin:0}button,select,input{font:inherit}button,select{cursor:pointer}button{color:inherit}button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #508bff;outline-offset:3px}button{border:0;background:none}a{color:var(--teal)}h1,h2,h3,p{margin:0}h1{font-size:clamp(30px,3vw,42px);line-height:1.2;letter-spacing:-.055em}h2{font-size:18px;letter-spacing:-.035em}h3{font-size:15px}.shell{min-height:100vh;display:grid;grid-template-columns:214px minmax(0,1fr)}aside{position:sticky;top:0;height:100vh;background:#142f2b;color:#c2d2cb;padding:32px 16px 22px;display:flex;flex-direction:column}.brand{display:flex;align-items:center;gap:10px;color:#f5f8ec;font-size:23px;font-weight:750;letter-spacing:-.07em;padding:0 10px}.mark{display:inline-flex;width:32px;height:32px;background:var(--lime);color:#16342a;border-radius:9px;align-items:center;justify-content:center}.mark svg{width:23px;height:23px}.nav-caption,.eyebrow{font-size:11px;font-weight:650;color:var(--muted);letter-spacing:.12em}.nav-caption{color:#9cafaa;margin:40px 12px 10px}.side-nav,.navgroup{display:grid;gap:5px}.navitem{width:100%;display:flex;align-items:center;gap:13px;text-align:left;padding:11px 13px;border-radius:7px;color:#cdDBd4;font-size:14px}.navitem:hover{background:#22423a}.navitem.active{background:var(--lime);color:#17372d;font-weight:700}.ico{height:17px;width:17px;vertical-align:middle;display:inline-block;flex-shrink:0}.profile{margin-top:auto;border-top:1px solid #355049;padding:20px 8px 0;display:flex;gap:11px;align-items:center;color:white;font-size:13px}.avatar{background:#335448;border-radius:50%;width:35px;height:35px;display:grid;place-items:center;color:#d8f397}.profile small{display:block;color:#b5c6bc;margin-top:3px}.content{min-width:0}.topbar{height:61px;padding:0 clamp(18px,3.5vw,56px);display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);color:var(--muted);font-size:12px}.crumb{display:flex;align-items:center;gap:10px}.crumb strong{color:var(--ink)}.scenario{display:flex;align-items:center;gap:8px}.scenario:before,.dot{content:"";display:inline-block;width:7px;height:7px;background:var(--teal);border-radius:50%}.scenario select{border:1px solid var(--line);color:var(--ink);font-size:12px;background:#fff;border-radius:6px;padding:5px}.mobile-menu.btn{display:none}main{max-width:1570px;margin:auto;padding:clamp(22px,3vw,44px) clamp(18px,3.5vw,56px) 40px}.page-head{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;margin-bottom:24px}.page-head .eyebrow{font-family:var(--mono);margin-bottom:9px;color:#51726a}.page-head p{color:var(--muted);margin-top:9px}.stack{display:grid;gap:16px}.grid2{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(240px,1fr);gap:16px;align-items:stretch}.panel,.kpi{background:#fff;border:1px solid var(--line);border-radius:13px;min-width:0}.panel{padding:20px}.panel-head,.toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.panel-head{margin-bottom:16px}.panel-head p{margin-top:4px}.toolbar{justify-content:flex-start}.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 12px;background:#fff;border:1px solid #cdd7ce;border-radius:7px;font-size:13px;line-height:1.4;font-weight:550}.btn:hover{background:#f0f5ee}.btn.primary,.primary.btn{background:var(--ink);color:white;border-color:var(--ink)}.btn.primary:hover{background:#2a4b42}.linkbtn{display:inline-flex;align-items:center;gap:6px;color:var(--teal);font-weight:650;font-size:12px;padding:4px}.muted,small{color:var(--muted)}small{font-size:12px}.mono,.num{font-family:var(--mono);font-variant-numeric:tabular-nums}.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.kpi{padding:17px 18px;position:relative}.kpi:first-child{background:#e8f4d2;border-color:#cddfb8}.kpi-title{font-weight:600;color:#466055;font-size:13px;display:flex;align-items:center;gap:8px}.kpi .num{font-size:clamp(23px,2.8vw,39px);font-weight:600;line-height:1.45;letter-spacing:-.06em}.kpi small{display:block}.seg{display:inline-flex;border:1px solid var(--line);padding:2px;border-radius:7px;background:var(--paper)}.seg button{font:600 11px var(--mono);padding:5px 8px;color:var(--muted);border-radius:4px}.seg button[aria-pressed=true]{background:#fff;color:var(--ink);box-shadow:0 1px 3px #17332a24}.chart{display:block;width:100%;height:180px}.chart text{font:10px var(--mono);fill:#64766e}.chart-foot,.panel-foot{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:12px}.legend{display:inline-flex;align-items:center;gap:6px}.legend:before{content:"";width:15px;height:3px;background:var(--teal);border-radius:4px}.route-line{padding:11px 0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px}.route-line:last-child{border:0}.route-line small{display:block;margin-top:4px}.glyph{width:31px;height:31px;display:grid;place-items:center;background:#eef3ea;color:#4f6d5d;border-radius:8px}.row-id{display:flex;align-items:center;gap:10px}.tag{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:5px;background:#eef2eb;color:#516258;font-size:11px;white-space:nowrap}.tag.good,.good{color:#28654b;background:#e6f3df}.tag.warn,.warn{color:#964330;background:#faeae4}.tag.live{color:#285a80;background:#e7f2fb}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid #e6ebe4;white-space:nowrap}th{font-size:11px;color:var(--muted);font-weight:600;background:#f6f8f3}tbody tr:last-child td{border-bottom:0}tr[data-request]{cursor:pointer}tr[data-request]:hover{background:#f7faf4}.field{display:grid;gap:6px;margin:6px 0 12px}.field input,.field select,.toolbar select,dialog input,dialog select,main select,main input{max-width:100%;border:1px solid #cad4cb;border-radius:6px;padding:7px 9px;color:var(--ink);background:white}.empty{padding:30px 14px;text-align:center;color:var(--muted);line-height:1.8}.empty .btn{margin:12px 4px 0}.coverage{line-height:1.6;margin-top:12px;font-size:12px;color:var(--muted)}.detail-grid{display:grid;grid-template-columns:auto 1fr;gap:12px 18px;margin:15px 0 22px}.detail-grid dt{color:var(--muted)}.detail-grid dd{margin:0;overflow-wrap:anywhere}.issue-hint{display:flex;align-items:center;gap:10px;border:1px solid #e8c9bd;background:#fff4ed;border-radius:8px;padding:11px}.issue-hint button{margin-left:auto}.btn:disabled{opacity:.5;cursor:default}dialog{width:min(760px,94vw);max-height:90vh;padding:22px;border:1px solid var(--line);border-radius:14px;color:var(--ink);box-shadow:0 18px 90px #132e2a3b}dialog::backdrop{background:#142f2b66}#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);padding:10px 18px;background:#203d35;color:white;border-radius:9px;z-index:5}#toast:empty{display:none}
+@media(max-width:1020px){.shell{grid-template-columns:170px minmax(0,1fr)}aside{padding:25px 10px}.brand{font-size:20px}.grid2{grid-template-columns:minmax(0,1.5fr) minmax(200px,1fr)}main{padding:23px 18px}.kpi{padding:12px}.panel{padding:15px}}
+@media(max-width:760px){.shell{display:block}aside{display:none;height:auto}.shell.open aside{position:fixed;display:flex;left:0;top:54px;bottom:0;width:210px;z-index:4;box-shadow:12px 8px 40px #132e2a35}.mobile-menu.btn{display:inline-flex}.topbar{height:54px;padding:0 12px}.crumb{gap:5px}.scenario{gap:4px}.grid2{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.page-head{align-items:flex-start;flex-wrap:wrap;gap:10px}.page-head p{font-size:13px}.crumb-home{display:none}.panel{padding:14px}main{padding:20px 12px}.chart{height:158px}}
+
+.topbar-tools{display:flex;align-items:center;gap:12px}
+.admin-menu{position:relative;flex:none;color:var(--ink);font-size:13px}
+.admin-menu>summary{display:flex;align-items:center;gap:8px;min-height:38px;padding:3px 8px 3px 4px;border:1px solid transparent;border-radius:9px;white-space:nowrap;cursor:pointer;list-style:none}
+.admin-menu>summary::-webkit-details-marker{display:none}
+.admin-menu[open]>summary,.admin-menu>summary:hover{border-color:var(--line);background:#fff}
+.admin-menu .avatar{width:32px;height:32px;flex:none}
+.admin-name{font-weight:650;color:var(--ink)}
+.admin-chevron{color:var(--muted);font-size:17px}
+.admin-menu[open] .admin-chevron{transform:rotate(180deg)}
+.admin-actions{position:absolute;z-index:7;top:calc(100% + 8px);right:0;display:grid;min-width:190px;padding:6px;border:1px solid var(--line);border-radius:11px;background:#fff;box-shadow:0 12px 32px #132e2a24}
+.admin-menu:not([open])>.admin-actions{display:none}
+.admin-actions .btn{justify-content:flex-start;min-height:38px;text-align:left}
+#dialog:has(.workspace-settings-preview){width:min(680px,94vw);max-height:calc(100dvh - 24px);overflow-y:auto;padding:clamp(16px,3vw,28px);border-radius:18px}
+.workspace-settings-preview{display:grid;gap:14px}
+.workspace-settings-preview .node-id{color:var(--muted);font-size:13px;margin-bottom:2px}
+.settings-card{display:grid;gap:12px;padding:16px;border:1px solid var(--line);border-radius:12px;background:#fbfcf9}
+.settings-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.settings-card-head p{margin-top:4px;color:var(--muted);font-size:12px;line-height:1.55}
+.settings-card .field{margin:0}
+.settings-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(110px,.34fr);gap:12px}
+.settings-fields.timeouts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.settings-fields label{display:grid;gap:6px;font-size:13px;font-weight:620}
+.settings-fields input{width:100%;min-width:0;min-height:42px}
+.settings-help{color:var(--muted);font-size:12px;line-height:1.6}
+.request-index-table{overflow-x:hidden}
+.request-index-table table{table-layout:fixed}
+.request-index-table th,.request-index-table td{white-space:normal;overflow-wrap:anywhere}
+.request-index-table td:last-child{text-align:right}
+@media(max-width:760px){.topbar-tools{gap:6px}.admin-name,.admin-chevron{display:none}.admin-menu>summary{padding:2px}.settings-fields,.settings-fields.timeouts{grid-template-columns:minmax(0,1fr);gap:10px}.settings-card{padding:14px}#dialog:has(.workspace-settings-preview){width:calc(100vw - 24px);padding:16px}}
+@media(max-width:760px){
+ .request-index-table table,.request-index-table thead,.request-index-table tbody,.request-index-table tr,.request-index-table td{display:block;width:100%}
+ .request-index-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+ .request-index-table tbody{display:grid;gap:9px}
+ .request-index-table tr{padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:#fff}
+ .request-index-table td{display:grid;grid-template-columns:minmax(88px,auto) minmax(0,1fr);gap:8px;padding:5px 0;border:0;text-align:left;overflow-wrap:anywhere}
+ .request-index-table td:before{content:attr(data-label);color:var(--muted);font-size:11px;font-weight:600}
+ .request-index-table td:last-child{display:flex;justify-content:flex-end;padding-top:6px}
+ .request-index-table td:last-child:before{content:none}
+}
+
+.cache-panel-head{align-items:flex-start}
+.cache-periods{flex-wrap:wrap}
+.cache-periods .seg button{font-size:12px}
+.cache-filters{display:grid;grid-template-columns:repeat(4,minmax(120px,1fr));gap:10px;padding:12px 0;border-block:1px solid var(--line)}
+.cache-filters label{display:grid;gap:5px;color:var(--muted);font-size:12px}
+.cache-filters select{width:100%;min-width:0}
+.cache-overview{display:grid;grid-template-columns:minmax(210px,.7fr) minmax(0,2fr);gap:16px;padding:16px 0}
+.cache-summary{display:grid;align-content:center;gap:9px;padding:16px;border:1px solid #cddfb8;border-radius:10px;background:#e8f4d2}
+.cache-summary strong{font:600 clamp(30px,4vw,44px) var(--mono);letter-spacing:-.06em}
+.cache-summary-details{display:grid;gap:5px;color:var(--muted);font-size:12px}
+.cache-graph-wrap{position:relative;padding-left:42px}
+.cache-chart{position:relative;height:148px;margin:8px 0 23px;border-bottom:1px solid var(--line);background:repeating-linear-gradient(to bottom,transparent 0,transparent 48px,#e7ece5 49px,#e7ece5 50px)}
+.cache-chart svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.cache-chart polyline{fill:none;stroke:var(--teal);stroke-width:3;vector-effect:non-scaling-stroke}
+.cache-points{position:absolute;inset:0;display:grid;grid-template-columns:repeat(var(--cache-points),minmax(0,1fr))}
+.cache-point{position:relative;min-width:0;padding:0;background:transparent}
+.cache-point:after{position:absolute;left:50%;bottom:var(--cache-rate,0%);width:7px;height:7px;border:2px solid white;border-radius:50%;background:var(--teal);box-shadow:0 0 0 1px var(--teal);content:"";transform:translate(-50%,50%)}
+.cache-point:not(.has-data):after{display:none}
+.cache-point:hover:after,.cache-point:focus-visible:after{width:11px;height:11px}
+.cache-axis{position:absolute;top:8px;left:0;height:148px;display:flex;flex-direction:column;justify-content:space-between;color:var(--muted);font:10px var(--mono)}
+.cache-ticks{position:absolute;top:calc(100% + 7px);left:0;right:0;display:flex;justify-content:space-between;color:var(--muted);font:10px var(--mono)}
+.cache-notes{margin:0 0 13px;line-height:1.6}
+.cache-table{overflow:hidden}
+.cache-table table{table-layout:fixed;white-space:normal}
+.cache-table th,.cache-table td{white-space:normal;overflow-wrap:anywhere}
+.cache-table th:nth-child(1){width:14%}.cache-table th:nth-child(2){width:18%}.cache-table th:nth-child(3){width:9%}.cache-table th:nth-child(4){width:8%}.cache-table th:nth-child(5){width:17%}.cache-table th:nth-child(6){width:34%}
+.cache-table tr[data-cache-row]{cursor:pointer}
+.cache-table tr[data-cache-row]:hover{background:#f7faf4}
+.cache-table td:last-child{font-size:11px;color:var(--muted);line-height:1.5}
+.cache-dialog-table{max-height:54vh;overflow:auto}
+.cache-dialog-table table{min-width:720px}
+.cache-dialog-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;color:var(--muted);font-size:12px}
+.cache-dialog-actions select{width:auto}
+@media(max-width:760px){.cache-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.cache-overview{grid-template-columns:1fr}.cache-table table,.cache-table thead,.cache-table tbody,.cache-table td{display:block;width:100%}.cache-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}.cache-table tbody{display:grid;gap:8px}.cache-table tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:10px;border:1px solid var(--line);border-radius:9px}.cache-table tbody td{padding:0;border:0}.cache-table tbody td:before{display:block;margin-bottom:2px;color:var(--muted);font-size:10px;font-weight:600;content:attr(data-label)}.cache-table tbody td:last-child{grid-column:1/-1}}
+
+.group-art{position:relative;display:block;width:108px;height:66px;overflow:hidden;border-radius:6px;background:var(--paper)}
+.group-art iframe{width:100%;height:100%;display:block;border:0;pointer-events:none}
+.group-art button{position:absolute;inset:0;width:100%;height:100%;border-radius:6px}
+.group-art:focus-within{outline:2px solid var(--teal)}
+.group-art-meta{display:block;margin-top:3px}
+#dialog-body>.detection-preview{display:block;width:100%;aspect-ratio:4/3;border:0;margin:12px 0}
+
+/* 模型路由 */
+.routes-stack{grid-template-columns:minmax(0,1fr)}
+.route-table td{padding:17px 10px}
+.route-table th:last-child,.route-table td:last-child{text-align:right}
+.route-table .mono{font-size:14px;font-weight:600}
+.route-table tr[aria-current]{background:#f1f8ed}
+.route-actions{display:flex;justify-content:flex-end;gap:12px}
+.route-actions .btn{color:var(--teal);padding:6px 4px;background:none;border:0}
+.route-actions .btn:hover{text-decoration:underline}
+.route-actions [data-management=confirm-remove-route]{color:var(--bad)}
+.route-table .tag{font-size:12px;border-radius:20px;padding:4px 10px}
+.route-table .tag:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.route-table .pending{background:#fff3d8;color:#885613}
+.route-table small{display:block;margin-top:4px}
+.route-blank{display:grid;justify-items:center;gap:8px;padding:44px 0}
+.route-blank .glyph{width:48px;height:48px;border-radius:14px;margin-bottom:6px}
+.route-blank .ico{width:23px;height:23px}
+.route-blank h3{color:var(--ink);font-size:17px}
+.route-access summary{display:flex;align-items:center;cursor:pointer;gap:12px}
+.route-access summary::-webkit-details-marker{display:none}
+.route-access summary b{font-size:16px}
+.route-access summary>.ico{margin-left:auto;transition:transform .15s}
+.route-access[open] summary>.ico{transform:rotate(90deg)}
+.route-access[open] summary{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:18px}
+.route-access .field{min-width:0;margin:0}
+.route-access pre{margin:0;background:#f4f7f3;white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;border-radius:9px;font:13px/1.65 var(--mono)}
+.route-access .panel-head{margin:0}
+.route-editor{display:grid;gap:18px;font-size:14px}
+.route-editor input[type=search]{width:100%;padding:10px 12px}
+.route-editor .model-results{display:grid;max-height:245px;overflow:auto;margin-top:10px}
+.model-results .btn{border:0;font:14px var(--mono);justify-content:space-between;padding:12px}
+.model-results .btn:hover,.route-choice:hover{background:#f3f7f1}
+.route-target{background:#f4f7f2;border-radius:9px;padding:14px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.route-target .mono{display:block;margin:3px 0;font-size:16px;overflow-wrap:anywhere}
+.route-editor footer,.route-delete footer{display:flex;border-top:1px solid var(--line);padding-top:16px;gap:10px;justify-content:flex-end}
+.route-editor .panel-head{margin-bottom:10px}
+.route-choices{border:1px solid var(--line);border-radius:9px;margin-top:12px;max-height:320px;overflow:auto}
+.route-choice{display:grid;grid-template-columns:18px minmax(0,1fr) repeat(2,100px) 80px 110px;gap:10px;align-items:center;padding:13px;font-size:13px;cursor:pointer}
+.route-choice[hidden],.route-editor [hidden]{display:none}
+.route-choice:first-child{background:#f6f8f4;font-size:12px;color:var(--muted);cursor:default;padding-block:10px}
+.route-choice:not(:first-child){border-top:1px solid var(--line)}
+.route-choice:has(:checked){background:#eef8e5;box-shadow:inset 3px 0 var(--teal)}
+.route-choice input{margin:0;accent-color:var(--teal);width:16px;height:16px}
+.route-choice span{text-align:right;font-variant-numeric:tabular-nums}
+.route-choice b{overflow-wrap:anywhere}
+.route-choice small{display:block;color:var(--muted);margin-top:3px}
+.route-editor .rate-note{display:block;margin-top:9px;line-height:1.6;color:var(--muted)}
+.route-delete p{line-height:1.75}
+dialog:has(.route-delete){width:min(460px,94vw)}
+.route-delete .btn.primary{background:var(--bad);border-color:var(--bad)}
+@media(max-width:760px){
+ .route-table,.route-table tbody{display:block}
+ .route-table thead{display:none}
+ .route-table tr{border-top:1px solid var(--line);display:grid;grid-template-columns:auto 1fr auto;row-gap:6px;padding:14px 0}
+ .route-table tr:last-child{padding-bottom:0}
+ .route-table tr td{border:0;padding:0;white-space:normal;overflow-wrap:anywhere;align-self:center}
+ .route-table td:first-child{grid-column:1/3}
+ .route-table td:nth-child(4){grid-area:1/3;text-align:right}
+ .route-table td:nth-child(2),.route-table td:nth-child(3){color:var(--muted)}
+ .route-table td:nth-child(3):before{content:" / ";white-space:pre}
+ .route-table td:last-child{grid-column:1/-1}
+ .route-actions{justify-content:flex-start;gap:16px}
+ .route-access summary{gap:8px}
+ .route-access summary b{font-size:15px}
+ .route-choice{grid-template-columns:18px repeat(2,minmax(0,1fr));font-size:13px;gap:10px 4px;padding:12px 8px}
+ .route-choice:first-child{display:none}
+ .route-choice b{grid-column:2/-1;font-size:13px}
+ .route-choice span:nth-child(odd){grid-column:2}
+ .route-choice span{align-self:start;text-align:left}
+ .route-choice span:before{display:block;content:attr(data-caption);color:var(--muted);font-size:11px;margin-bottom:4px}
+ .route-choice span:nth-child(even){text-align:right}
+ .route-choice small{font-size:10px}
+ .route-editor{gap:14px}
+ dialog:has(.route-editor){padding:16px}
+}
+
+#dialog:has(.station-preview){margin:0 0 0 auto;width:min(640px,100vw);height:100dvh;max-height:none;border-radius:0}
+.preview-stations td{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:900px){.preview-stations thead{display:none}.preview-stations tr{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid var(--line)}.preview-stations td{border:0}.preview-stations td:first-child,.preview-stations td:last-child{grid-column:1/-1}.preview-stations td[data-label]::before{content:attr(data-label) " ";color:var(--muted)}}
+</style>
+</head><body><div class="shell"><aside><div class="brand"><span class="mark" id="mark"></span>ModelCheck</div><nav id="navigation" aria-label="工作台导航"></nav></aside><div class="content"><header class="topbar"><div class="crumb"><button type="button" class="mobile-menu btn" aria-label="展开导航" aria-expanded="false" id="menu">☰</button><span class="crumb-home">工作台　/</span><strong id="crumb"></strong></div><div class="topbar-tools"><label class="scenario">演示场景<select id="scenario"><option value="future">统计就绪 · 示例</option><option value="current">当前能力 · 示例</option><option value="failure">请求失败 · 示例</option><option value="empty">初次使用 · 示例</option></select></label><details class="admin-menu" id="admin-menu"><summary id="admin-menu-toggle" aria-label="管理员菜单"><span class="avatar">管</span><span class="admin-name">管理员</span><span class="admin-chevron" aria-hidden="true">⌄</span></summary><div class="admin-actions"><button class="btn" type="button" data-management="workspace-settings">工作台设置</button><button class="btn" type="button" data-management="password">修改访问密码</button><button class="btn" type="button" data-management="logout">退出登录</button></div></details></div></header><main id="main"></main></div></div>
+<dialog id="dialog" aria-labelledby="dialog-title"><div class="panel-head"><h2 id="dialog-title"></h2><button class="btn" onclick="closeDialog()" aria-label="关闭弹窗">关闭</button></div><div id="dialog-body"></div></dialog><div id="toast" role="status"></div>
+<script>
+"use strict";
+const paths={
+ overview:'<path d="M3 10 12 3l9 7v10h-6v-6H9v6H3z"/>',
+ route:'<rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h5a4 4 0 0 1 4 4v5M3 18h8m-3-3 3 3-3 3"/>',
+ server:'<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M6 7.5h2m-2 9h2"/>',
+ detect:'<path d="M9 3h6m-5 0v7l-6 9a1.2 1.2 0 0 0 1 2h14a1.2 1.2 0 0 0 1-2l-6-9V3M7 15h10"/>',
+ stats:'<path d="M3 3v18h18M7 16v-4m5 4V6m5 10V9"/>',
+ pulse:'<path d="M2 14h5l3-9 4 15 3-9h5"/>', arrow:'<path d="M4 12h15m-6-6 6 6-6 6"/>', chevron:'<path d="m9 5 7 7-7 7"/>', plus:'<path d="M12 4v16M4 12h16"/>', key:'<circle cx="8" cy="9" r="4"/><path d="m11 12 8 8 3-3-3-3-2 2"/>', check:'<path d="m4 12 5 5L20 6"/>',copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V3H3v12h5"/>', clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>'
+};
+function icon(name){return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(paths[name]||paths.route)+'</svg>'}
+function escapeHTML(v){return String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]))}
+function showDialog(title,html){document.getElementById('dialog-title').textContent=title;document.getElementById('dialog-body').innerHTML=html;const d=document.getElementById('dialog');if(!d.open)d.showModal()}
+function closeDialog(){document.getElementById('dialog').close()}
+let toastTimer;
+function notify(message){const t=document.getElementById('toast');t.textContent=message;clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.textContent='',3000)}
+const pageInfo={
+ overview:['中转概览','OVERVIEW','查看模型去向、请求状态与中转负载。','overview'],
+ routes:['模型与接入','MODEL ROUTING','管理模型路由和客户端接入凭证。','route'],
+ groups:['全部分组','ALL GROUPS','按倍率从低到高排序。有历史费用时，1× 代表同样用量按模型官方原价计算的费用；没有可用费用样本时取站点标价。','stats'],
+ stations:['中转站','UPSTREAM STATIONS','维护上游站点及其可用分组。','server'],
+ stats:['请求统计','REQUEST ANALYTICS','按时段、模型和协议查看中转流量。','stats'],
+ channels:['渠道统计','CHANNEL ANALYTICS','按请求实际使用的站点和分组查看性能。','stats'],
+ 'channel-requests':['渠道请求明细','CHANNEL REQUESTS','查看所选渠道中的请求并追溯单笔详情。','stats']
+};
+const unmatchedStation='未匹配站点';
+const models=['gpt-5.4','gpt-5.3-codex','gpt-5.2'];
+const cutoff=new Date('2026-12-11T14:30:00+08:00').getTime();
+const fmt=n=>n.toLocaleString('en-US');
+const rateFormat=new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:1});
+const durationFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:1,maximumFractionDigits:1});
+const time=t=>new Date(t+8*3600000).toISOString().slice(11,19);
+const absoluteTime=t=>{const value=new Date(t+8*3600000).toISOString();return value.slice(0,10).replace(/-/g,'/')+' '+value.slice(11,19)};
+const durationLabel=milliseconds=>durationFormat.format(milliseconds/1000)+' 秒';
+function makeDemo(scenario){
+ const stations=[{name:'北辰 AI',official_url:'https://beichen.example.com',base_url:'https://api.beichen.example.com/v1',imported:true,use_upstream_proxy:false,groups:['标准组','优先组']},{name:'云帆 API',official_url:'https://yunfan.example.com',base_url:'https://api.yunfan.example.com/v1',imported:true,use_upstream_proxy:true,groups:['通用组','低倍率组']}];
+ stations[0].rates={
+  '标准组':{listed:0.8,history:[{daysAgo:1,model:'gpt-5.1',total:5,usable:2,reported:0.035,standard:0.05},{daysAgo:2,model:'gpt-5.4',total:8,usable:1,reported:0.072,standard:0.10}]},
+  '优先组':{listed:1.6,history:[{daysAgo:14,model:'gpt-5.4',total:5,usable:2,reported:0.05,standard:0.10}]}
+ };
+ stations[1].rates={
+  '通用组':{listed:1.2,history:[
+   {daysAgo:3,model:'gpt-5.1',total:3,usable:1,reported:0.045,standard:0.05},
+   {daysAgo:1,model:'gpt-5.4',total:4,usable:1,reported:0.04,standard:0.05},
+   {daysAgo:3,model:'gpt-5.3-codex',total:6,usable:2,reported:0.02,standard:0.05},
+   {daysAgo:45,model:'gpt-5.4',total:8,usable:4,reported:0.06,standard:0.20}
+  ]},
+  '低倍率组':{listed:0.65,history:[{daysAgo:2,model:'gpt-5.4',total:4,usable:0,reported:0,standard:0}]}
+ };
+ const routes=models.map((model,i)=>({model,station:stations[i%2].name,group:stations[i%2].groups[i===2?1:0]}));
+ const requests=[];
+ if(scenario!=='empty'){
+  for(let m=0;m<60;m++){
+   const count=8+Math.round(4*Math.sin(m*.31)+3*Math.cos(m*.73))+Math.floor(m/9)+(m>36&&m<45?9:0);
+   for(let j=0;j<count;j++){
+    const seq=requests.length, r=routes[(seq+(j%2))%3], start=cutoff-(60-m)*60000+Math.floor(j*59000/count);
+    const duration=640+(seq*1597)%22000, failed=seq%49===0, end=start+duration;
+    const cancelled=scenario==='future' && !failed && end<=cutoff && seq%31===6;
+    const firstChar=start+Math.min(duration,180+seq*151%2100);
+    const firstCharAt=scenario==='future' && !failed && firstChar<=cutoff?firstChar:null;
+    const outputTokens=scenario==='future' && !failed && !cancelled && end<=cutoff?40+seq%175:null;
+    const tokens=outputTokens===null?null:220+(seq*137)%2500;
+    const inputTokens=tokens===null?null:tokens-outputTokens;
+    const cachedTokens=inputTokens===null || seq%9===0?null:Math.floor(inputTokens*(seq%10)/10);
+    // Illustrative upstream response values, independent of the token counts and rate estimates.
+    const reportedCost=outputTokens!==null && seq%3===0?{amount:seq%12===0?'0':'0.00245',unit:'USD'}:null;
+    requests.push({...r,reportedCost,tokens,inputTokens,cachedTokens,outputTokens,firstCharAt,cancelled,node:seq%3===0?'node-b':'node-a',id:'req_'+(18400+seq).toString(16),start,end:end>cutoff?null:end,fail:failed,protocol:seq%4===0?'Chat Completions':'Responses',reasoningCaptured:scenario==='future',reasoningEffort:scenario==='future'?['low','medium','xhigh',null][seq%4]:null});
+   }
+  }
+ }
+ let rows=requests.reverse();
+ if(scenario==='future'){
+  const unrouted=rows.find(r=>r.fail && r.end!==null);
+  if(unrouted)Object.assign(unrouted,{station:null,group:null,reason:'请求的模型尚未配置可用路由'});
+  const missingUsage=rows.find(r=>!r.fail && !r.cancelled && r.end!==null && cutoff-r.end<60000);
+  if(missingUsage)Object.assign(missingUsage,{tokens:null,inputTokens:null,outputTokens:null,cachedTokens:null});
+  const missingUnit=rows.find(r=>r.outputTokens!=null && !r.reportedCost);
+  if(missingUnit)missingUnit.reportedCost={amount:'0.60'};
+  const crossCurrency=rows.find(r=>r.outputTokens!=null && !r.reportedCost);
+  if(crossCurrency)Object.assign(crossCurrency,{reportedCost:{amount:'0.60',unit:'CNY'},officialPriceCurrency:'USD'});
+ }
+ if(scenario==='current'||scenario==='failure')rows=rows.filter(r=>r.protocol==='Responses').slice(0,100);
+ if(scenario==='failure'&&rows.length){
+  // The request keeps its original destination after the administrator changes the route.
+  Object.assign(rows[0],{fail:true,end:rows[0].start+240,station:'北辰 AI',group:'标准组'});
+  Object.assign(routes.find(route=>route.model===rows[0].model),{station:'云帆 API',group:'通用组'});
+ }
+ return {scenario,currentNode:'node-a',stations:scenario==='empty'?[]:stations,routes:scenario==='empty'?[]:routes,requests:rows};
+}
+window.demo=makeDemo('future');
+let nodeScope='all',directoryModel='',directoryDays=7,passedOnly=false;
+let currentPage='overview',chartMetric='RPM',statsModel='',statsProtocol='',statsStation='',statsGroup='',statsMinutes=60,listLimit=12,requestFilter='all';
+let cacheMinutes=15,cacheModel='',cacheStation='',cacheGroup='',cacheProtocol='',cacheDialogState=null,cacheCombinationSnapshot=[];
+const future=()=>demo.scenario==='future';
+function scopedRequests(){
+ return nodeScope==='current'?demo.requests.filter(r=>r.node===demo.currentNode):demo.requests;
+}
+function nodeSelector(){
+ return '<label>统计范围 <select id="node-scope"><option value="all"'+(nodeScope==='all'?' selected':'')+'>所有节点</option><option value="current"'+(nodeScope==='current'?' selected':'')+'>当前节点 · '+escapeHTML(demo.currentNode)+'</option></select></label>';
+}
+function goButton(page,label){return '<button class="linkbtn" data-go="'+page+'">'+label+' '+icon('arrow')+'</button>'}
+function header(page){
+ const [name,,desc]=pageInfo[page];
+ const stamp=['overview','stats'].includes(page)?'<div class="eyebrow">示例快照 · '+absoluteTime(cutoff)+'</div>':'';
+ const action=page==='overview'&&demo.routes.length?'<button class="btn primary" data-go="routes">'+icon('route')+' 管理模型路由</button>':'';
+ return '<div class="page-head"><div>'+stamp+'<h1>'+name+'</h1><p>'+desc+'</p></div>'+action+'</div>';
+}
+function status(r){if(r.end===null)return ['处理中','live'];if(r.cancelled)return ['用户取消',''];return r.fail?['失败','warn']:['成功','good']}
+function kpi(title,num,meta,ic){return '<div class="kpi"><div class="kpi-title">'+icon(ic)+' '+title+'</div><div class="num">'+num+'</div>'+(meta?'<small>'+meta+'</small>':'')+'</div>'}
+function completedMinutes(rows, minutes, endAt=cutoff){
+ const buckets=Array.from({length:minutes},()=>({requests:0,tokens:0,unknown:0,records:[]}));
+ for(const r of rows){
+  if(r.fail || r.cancelled || r.end===null)continue;
+  const age=endAt-r.end;
+  if(age<0 || age>=minutes*60000)continue;
+  const bucket=buckets[minutes-1-Math.floor(age/60000)];
+  bucket.requests++;
+  bucket.records.push(r);
+  if(r.tokens==null)bucket.unknown++;
+  else bucket.tokens+=r.tokens;
+ }
+ return buckets;
+}
+function kpis(rows,minutes,total=rows.length){
+ const live=rows.filter(r=>r.end===null).length;
+ const [recent]=completedMinutes(rows,1);
+ return '<div class="kpis">'+kpi('请求总量',fmt(total),'近 '+minutes+' 分钟 · 次','stats')+kpi('当前并发',fmt(live),'采样时刻 · 在途请求','pulse')+kpi('RPM',fmt(recent.requests),'近 60 秒 · 成功完成数','clock')+kpi('TPM',fmt(recent.tokens),'','stats')+'</div>';
+}
+function cacheScopedRows(omit=''){
+ const from=cutoff-cacheMinutes*60000;
+ return scopedRequests().filter(r=>r.end!==null&&!r.fail&&!r.cancelled&&r.end>=from&&r.end<=cutoff&&
+  (omit==='model'||!cacheModel||r.model===cacheModel)&&
+  (omit==='station'||!cacheStation||(r.station||unmatchedStation)===cacheStation)&&
+  (omit==='group'||!cacheGroup||(r.group||'')===cacheGroup)&&
+  (omit==='protocol'||!cacheProtocol||r.protocol===cacheProtocol));
+}
+function cacheTokenValid(value){return Number.isSafeInteger(value)&&value>=0}
+function cacheMetrics(records){
+ const inputMissing=records.filter(r=>r.inputTokens==null).length;
+ const cacheMissing=records.filter(r=>r.cachedTokens==null).length;
+ const invalid=records.filter(r=>(r.inputTokens!=null&&!cacheTokenValid(r.inputTokens))||(r.cachedTokens!=null&&!cacheTokenValid(r.cachedTokens))).length;
+ const samples=records.filter(r=>cacheTokenValid(r.inputTokens)&&r.inputTokens>0&&(r.cachedTokens==null||cacheTokenValid(r.cachedTokens)));
+ const input=samples.reduce((sum,r)=>sum+r.inputTokens,0),cached=samples.reduce((sum,r)=>sum+(r.cachedTokens??0),0);
+ return {requests:records.length,samples:samples.length,input,cached,inputMissing,cacheMissing,
+  assumedZero:samples.filter(r=>r.cachedTokens==null).length,invalid,
+  exceeds:records.filter(r=>cacheTokenValid(r.inputTokens)&&cacheTokenValid(r.cachedTokens)&&r.cachedTokens>r.inputTokens).length,
+  rate:input>0?cached/input:null};
+}
+function cacheCombinations(records){
+ const grouped=new Map();
+ for(const r of records){
+  const station=r.station||unmatchedStation,group=r.group||'',key=JSON.stringify([r.model,station,group]);
+  if(!grouped.has(key))grouped.set(key,{model:r.model,station,group,records:[]});
+  grouped.get(key).records.push(r);
+ }
+ return [...grouped.values()].map(item=>({...item,...cacheMetrics(item.records)})).sort((a,b)=>b.requests-a.requests||a.model.localeCompare(b.model,'zh')||a.station.localeCompare(b.station,'zh')||a.group.localeCompare(b.group,'zh'));
+}
+function cacheOptionList(key){
+ const values=cacheScopedRows(key).map(r=>key==='model'?r.model:key==='station'?(r.station||unmatchedStation):key==='group'?(r.group||''):r.protocol).filter(Boolean);
+ return [...new Set(values)].sort((a,b)=>a.localeCompare(b,'zh'));
+}
+function cacheFilterHTML(key,label,allLabel){
+ const selected={model:cacheModel,station:cacheStation,group:cacheGroup,protocol:cacheProtocol}[key],options=cacheOptionList(key);
+ if(selected&&!options.includes(selected))options.push(selected);
+ return '<label>'+label+' <select data-cache-filter="'+key+'"><option value="">'+allLabel+'</option>'+options.map(value=>'<option value="'+escapeHTML(value)+'"'+(value===selected?' selected':'')+'>'+escapeHTML(value)+'</option>').join('')+'</select></label>';
+}
+function cacheTooltip(metrics){return '缓存率 '+(metrics.rate===null?'—':formatRate(metrics.rate))+' · 输入 Token '+fmt(metrics.input)+' · 缓存命中 Token '+fmt(metrics.cached)+' · 可计算 '+fmt(metrics.samples)+' / '+fmt(metrics.requests)+' 笔 · 输入缺报 '+fmt(metrics.inputMissing)+' 笔 · 缓存命中缺报 '+fmt(metrics.cacheMissing)+' 笔，其中 '+fmt(metrics.assumedZero)+' 笔按 0 计入 · 异常用量 '+fmt(metrics.invalid)+' 笔 · 缓存命中超过输入 '+fmt(metrics.exceeds)+' 笔'}
+function cacheTrendPoints(records){
+ const from=cutoff-cacheMinutes*60000,start=Math.floor(from/60000)*60000,end=Math.floor(cutoff/60000)*60000,points=[];
+ for(let minute=start;minute<=end;minute+=60000){
+  const minuteRows=records.filter(r=>r.end>=minute&&r.end<minute+60000);
+  points.push({minute,...cacheMetrics(minuteRows)});
+ }
+ return points;
+}
+function cachePanel(){
+ const records=cacheScopedRows(),summary=cacheMetrics(records),points=cacheTrendPoints(records);
+ cacheCombinationSnapshot=cacheCombinations(records);
+ const maxRate=Math.max(1,...points.map(p=>p.rate??0)),ceiling=Math.max(1,Math.ceil(maxRate*10)/10);
+ const segments=[];let segment=[];
+ points.forEach((point,index)=>{if(point.rate===null){if(segment.length)segments.push(segment);segment=[];return}segment.push(((index+.5)*1000/points.length).toFixed(2)+','+(150*(1-point.rate/ceiling)).toFixed(2))});
+ if(segment.length)segments.push(segment);
+ const polylines=segments.map(coords=>'<polyline points="'+coords.join(' ')+'"/>').join('');
+ const pointButtons=points.map(point=>'<button class="cache-point'+(point.rate===null?'':' has-data')+'" type="button" data-cache-minute="'+point.minute+'" style="--cache-rate:'+(((point.rate??0)/ceiling)*100).toFixed(2)+'%" title="'+escapeHTML(absoluteTime(point.minute)+' · '+cacheTooltip(point))+'" aria-label="'+escapeHTML(absoluteTime(point.minute)+' · '+cacheTooltip(point))+'"></button>').join('');
+ const tickIndexes=[0,Math.round((points.length-1)/2),points.length-1],ticks=[...new Set(tickIndexes)].map(i=>'<span>'+time(points[i].minute).slice(0,5)+'</span>').join('');
+ const combinations=cacheCombinationSnapshot.slice(0,3).map((item,index)=>'<tr data-cache-row="'+index+'"><td data-label="模型"><button class="linkbtn" data-cache-combination="'+index+'">'+escapeHTML(item.model)+'</button></td><td data-label="渠道">'+escapeHTML(item.station+' / '+(item.group||'未匹配分组'))+'</td><td class="mono" data-label="缓存率">'+(item.rate===null?'—':formatRate(item.rate))+'</td><td class="mono" data-label="请求数">'+fmt(item.requests)+'</td><td class="mono" data-label="缓存命中 / 输入 Token">'+fmt(item.cached)+' / '+fmt(item.input)+'</td><td data-label="覆盖与数据状态">'+fmt(item.samples)+' / '+fmt(item.requests)+' 笔可计算 · 缓存缺报 '+fmt(item.cacheMissing)+' 笔，其中 '+fmt(item.assumedZero)+' 笔按 0 计入 · 输入缺报 '+fmt(item.inputMissing)+' 笔 · 异常 '+fmt(item.invalid)+' 笔 · 命中超过输入 '+fmt(item.exceeds)+' 笔</td></tr>').join('');
+ const notices='输入缺报 '+fmt(summary.inputMissing)+' 笔 · 缓存命中缺报 '+fmt(summary.cacheMissing)+' 笔，其中 '+fmt(summary.assumedZero)+' 笔按 0 计入 · 两类缺报可能重叠 · 异常用量 '+fmt(summary.invalid)+' 笔 · 缓存命中超过输入 '+fmt(summary.exceeds)+' 笔';
+ return '<section class="panel cache-panel"><div class="panel-head cache-panel-head"><div><h2>缓存命中率</h2><p class="muted">按成功完成时间滚动统计 · '+cacheMinutes+' 分钟</p></div><div><div class="seg cache-periods">'+[5,15,30,60].map(n=>'<button type="button" data-cache-minutes="'+n+'" aria-pressed="'+(cacheMinutes===n)+'">'+n+' 分钟</button>').join('')+'</div></div></div>'+
+  '<div class="cache-filters">'+cacheFilterHTML('model','模型','全部模型')+cacheFilterHTML('station','站点','全部站点')+cacheFilterHTML('group','分组','全部分组')+cacheFilterHTML('protocol','协议','全部协议')+'</div>'+
+  '<div class="cache-overview"><div class="cache-summary"><span class="muted">总体缓存命中率</span><strong>'+(summary.rate===null?'—':formatRate(summary.rate))+'</strong><div class="cache-summary-details"><span>输入 Token '+fmt(summary.input)+'</span><span>缓存命中 Token '+fmt(summary.cached)+'</span><span>'+fmt(summary.samples)+' / '+fmt(summary.requests)+' 笔可计算</span></div></div>'+
+  '<div class="cache-graph-wrap"><div class="cache-axis"><span>'+formatRate(ceiling)+'</span><span>'+formatRate(ceiling/2)+'</span><span>0%</span></div><div class="cache-chart"><svg viewBox="0 0 1000 150" preserveAspectRatio="none" aria-hidden="true">'+polylines+'</svg><div class="cache-points" style="--cache-points:'+points.length+'">'+pointButtons+'</div><div class="cache-ticks">'+ticks+'</div></div><p class="muted">每分钟缓存率 · 点击分钟查看成功请求</p></div></div>'+
+  '<p class="coverage cache-notes">'+notices+'</p><div class="panel-head"><h3>模型 × 渠道表现</h3><button type="button" class="linkbtn" data-cache-all '+(cacheCombinationSnapshot.length<=3?'hidden':'')+'>查看全部组合 '+icon('arrow')+'</button></div>'+
+  (combinations?'<div class="cache-table"><table><thead><tr><th>模型</th><th>渠道</th><th>缓存率</th><th>请求数</th><th>缓存命中 / 输入 Token</th><th>覆盖与数据状态</th></tr></thead><tbody>'+combinations+'</tbody></table></div>':'<div class="empty">所选范围内暂无成功请求。</div>')+'</section>';
+}
+function cachePagerHTML(total,state){
+ const pages=Math.max(1,Math.ceil(total/state.pageSize)),first=total?(state.page-1)*state.pageSize+1:0,last=Math.min(total,state.page*state.pageSize);
+ return '<div class="cache-dialog-actions"><span>'+fmt(first)+'–'+fmt(last)+' / 共 '+fmt(total)+' 条 · 第 '+state.page+' / '+pages+' 页</span><div class="toolbar"><label>每页 <select data-cache-page-size>'+[10,20,50,100,200].map(n=>'<option value="'+n+'"'+(n===state.pageSize?' selected':'')+'>'+n+'</option>').join('')+'</select> 条</label><button class="btn" data-cache-page="'+Math.max(1,state.page-1)+'" '+(state.page<=1?'disabled':'')+'>上一页</button><button class="btn" data-cache-page="'+Math.min(pages,state.page+1)+'" '+(state.page>=pages?'disabled':'')+'>下一页</button></div></div>';
+}
+function cacheCombinationRows(){return cacheCombinations(cacheScopedRows())}
+function openCacheDialog(state){cacheDialogState={page:1,pageSize:10,...state};renderCacheDialog()}
+function renderCacheDialog(){
+ const state=cacheDialogState;if(!state)return;
+ if(state.kind==='combinations'){
+  const combinations=cacheCombinationRows(),pages=Math.max(1,Math.ceil(combinations.length/state.pageSize));
+  state.page=Math.min(state.page,pages);
+  const body=combinations.slice((state.page-1)*state.pageSize,state.page*state.pageSize).map(item=>'<tr><td><button class="linkbtn" data-cache-modal-combination="'+escapeHTML(JSON.stringify([item.model,item.station,item.group]))+'">'+escapeHTML(item.model)+'</button></td><td>'+escapeHTML(item.station+' / '+(item.group||'未匹配分组'))+'</td><td class="mono">'+(item.rate===null?'—':formatRate(item.rate))+'</td><td class="mono">'+fmt(item.requests)+'</td><td class="mono">'+fmt(item.cached)+' / '+fmt(item.input)+'</td><td>'+fmt(item.samples)+' / '+fmt(item.requests)+' 可计算 · 输入缺报 '+fmt(item.inputMissing)+' · 缓存缺报 '+fmt(item.cacheMissing)+'（其中 '+fmt(item.assumedZero)+' 按 0 计入）· 异常 '+fmt(item.invalid)+' · 命中超过输入 '+fmt(item.exceeds)+'</td></tr>').join('');
+  showDialog('模型 × 渠道缓存汇总','<p class="coverage">最近 '+cacheMinutes+' 分钟 · '+(cacheModel||'全部模型')+' · '+(cacheStation||'全部站点')+' · '+(cacheGroup||'全部分组')+' · '+(cacheProtocol||'全部协议')+' · 点击模型打开缓存请求明细</p><div class="cache-dialog-table"><table><thead><tr><th>模型</th><th>渠道</th><th>缓存率</th><th>请求数</th><th>缓存命中 / 输入 Token</th><th>覆盖与数据状态</th></tr></thead><tbody>'+body+'</tbody></table></div>'+cachePagerHTML(combinations.length,state));
+ }else{
+  let records=cacheScopedRows();
+  if(state.minute!==undefined)records=records.filter(r=>Math.floor(r.end/60000)*60000===state.minute);
+  if(state.combination)records=records.filter(r=>r.model===state.combination.model&&(r.station||unmatchedStation)===state.combination.station&&(r.group||'')===state.combination.group);
+  records.sort((a,b)=>b.end-a.end||b.id.localeCompare(a.id));
+  state.records=records;
+  const pages=Math.max(1,Math.ceil(records.length/state.pageSize));state.page=Math.min(state.page,pages);
+  const visible=records.slice((state.page-1)*state.pageSize,state.page*state.pageSize);
+  const rows=visible.map(r=>{
+   const usage=(r.inputTokens!=null&&!cacheTokenValid(r.inputTokens))||(r.cachedTokens!=null&&!cacheTokenValid(r.cachedTokens))?'异常用量':r.inputTokens==null?'输入缺报':r.inputTokens===0?'输入为 0，未计算':r.cachedTokens==null?'缓存命中缺报，按 0 计入':r.cachedTokens>r.inputTokens?'命中超过输入':'用量完整';
+   return '<tr data-request="'+escapeHTML(r.id)+'" data-cache-request="'+escapeHTML(r.id)+'"><td>'+absoluteTime(r.end)+'</td><td>'+escapeHTML(r.model)+'</td><td>'+escapeHTML((r.station||unmatchedStation)+' / '+(r.group||'未匹配分组'))+'</td><td class="mono">'+(r.inputTokens==null?'—':fmt(r.inputTokens))+'</td><td class="mono">'+(r.cachedTokens==null?'0（缺报）':fmt(r.cachedTokens))+'</td><td class="mono">'+requestCacheRate(r)+'</td><td>'+usage+'</td><td><button class="linkbtn">查看详情</button></td></tr>';
+  }).join('');
+  const scope=state.minute===undefined?(state.combination?state.combination.model+' · '+state.combination.station+' / '+(state.combination.group||'未匹配分组'):'全部模型与渠道'):absoluteTime(state.minute).slice(0,16)+' 分钟';
+  showDialog(scope+' · 缓存请求明细','<p class="coverage">最近 '+cacheMinutes+' 分钟 · '+(cacheStation||'全部站点')+' · '+(cacheGroup||'全部分组')+' · '+(cacheProtocol||'全部协议')+' · 点击行尾查看请求详情</p><div class="cache-dialog-table"><table><thead><tr><th>完成时间</th><th>模型</th><th>站点 / 分组</th><th>输入 Token</th><th>缓存命中 Token</th><th>单笔缓存率</th><th>用量状态</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>'+(rows?'': '<div class="empty">所选范围内没有成功请求。</div>')+cachePagerHTML(records.length,state));
+ }
+ if(state.scrollTop)document.getElementById('dialog-body').scrollTop=state.scrollTop;
+}
+let trendBuckets=[],openTrendMinute=null;
+function chart(rows,minutes=60){
+ const buckets=completedMinutes(rows,minutes,cutoff-1);
+ trendBuckets=buckets;
+ const bins=buckets.map(bucket=>chartMetric==='RPM'?bucket.requests:bucket.tokens);
+ const legend=chartMetric==='RPM'?'每分钟成功完成的请求数':'每分钟成功请求 Token 数';
+ const W=580,H=174,l=48,right=W-8,top=10,bottom=145,unit=chartMetric==='RPM'?5:5000;
+ const max=Math.max(unit*3,Math.ceil(Math.max(...bins)/(unit*3))*unit*3);
+ const x=i=>l+i*(right-l)/(bins.length-1),y=v=>bottom-(bottom-top)*v/max;
+ const points=bins.map((v,i)=>x(i).toFixed(1)+','+y(v).toFixed(1)).join(' ');
+ const plot='<polygon points="'+l+','+bottom+' '+points+' '+right+','+bottom+'" fill="#d7ecdf" opacity=".8"/><polyline points="'+points+'" fill="none" stroke="#18775e" stroke-width="2.6" stroke-linejoin="round"/>';
+ let lines='';
+ for(let i=0;i<4;i++){const n=max*i/3;lines+='<line x1="'+l+'" x2="'+right+'" y1="'+y(n)+'" y2="'+y(n)+'" stroke="#dce5dc" stroke-dasharray="3 5"/><text x="'+(l-7)+'" y="'+(y(n)+4)+'" text-anchor="end">'+fmt(n)+'</text>'}
+ for(let i=0;i<=3;i++){const idx=Math.min(minutes-1,Math.round(minutes*i/3));lines+='<text x="'+x(idx)+'" y="168" text-anchor="'+(i===0?'start':i===3?'end':'middle')+'">'+time(cutoff-(minutes-idx)*60000).slice(0,5)+'</text>'}
+ const step=(right-l)/(bins.length-1);
+ const targets=buckets.map((bucket,i)=>{
+  const label=time(cutoff-(minutes-i)*60000).slice(0,5)+' · '+bucket.requests+' 笔成功请求';
+  const left=Math.max(l,x(i)-step/2);
+  const width=Math.min(right,x(i)+step/2)-left;
+  return `<a href="#minute-${i}" data-minute="${i}" aria-label="${label}"><title>${label}</title><rect x="${left}" y="${top}" width="${width}" height="${bottom-top}" fill="transparent"/></a>`;
+ }).join('');
+ return '<section class="panel"><div class="panel-head"><h2>请求趋势</h2><div class="seg">'+['RPM','TPM'].map(k=>'<button data-metric="'+k+'" aria-pressed="'+(chartMetric===k)+'">'+k+'</button>').join('')+'</div></div><svg class="chart" viewBox="0 0 '+W+' '+H+'" role="group" aria-label="近 '+minutes+' 分钟 '+chartMetric+' 趋势">'+lines+plot+targets+'</svg><div class="chart-foot"><span class="legend">'+legend+'</span><span>点选分钟查看请求</span></div></section>';
+}
+function routesPanel(){
+ const setup=window.firstAccessNeeded()?'<button class="linkbtn" data-management="first-access">生成客户端 Key '+icon('arrow')+'</button>':'';
+ return setup+'<section class="panel"><div class="panel-head"><h2>模型路由</h2>'+goButton('routes','管理')+'</div>'+(demo.routes.length?demo.routes.map(r=>'<div class="route-line"><div class="row-id"><span class="glyph">'+icon('route')+'</span><div><b class="mono">'+escapeHTML(r.model)+'</b><small>'+escapeHTML(r.station)+' / '+escapeHTML(r.group)+'</small></div></div><button class="linkbtn" data-model="'+escapeHTML(r.model)+'" aria-label="查看 '+escapeHTML(r.model)+' 路由">'+icon('chevron')+'</button></div>').join(''):'<div class="empty">尚未配置模型路由。<br>'+goButton('routes','配置路由')+'</div>')+'</section>';
+}
+function requestRoute(r){
+ const station=r.station||'',group=r.group||'';
+ if(station||group){
+  const missing=r.protocol?(station?'分组未记录':'站点未记录'):'历史记录未采集';
+  return [station||missing,group||missing];
+ }
+ if(!r.protocol)return ['历史记录未采集','历史记录未采集'];
+ const state=r.end===null?'等待匹配':'未匹配';
+ return [state+'站点',state+'分组'];
+}
+function routeLabel(r){return requestRoute(r).join(' / ')}
+const firstCharDefinition='从 ModelCheck 收到本次请求，到收到上游首个响应字符。上游先返回“请求已创建”时取该时刻。';
+function firstCharMilliseconds(r){
+ if(!Number.isFinite(r.start) || !Number.isFinite(r.firstCharAt) || r.firstCharAt<r.start)return null;
+ return r.firstCharAt-r.start;
+}
+function firstCharDuration(r){
+ const elapsed=firstCharMilliseconds(r);
+ return elapsed===null?'—':durationLabel(elapsed);
+}
+function firstCharSummary(rows){
+ const samples=rows.map(firstCharMilliseconds).filter(value=>value!==null);
+ const mean=samples.length?durationLabel(samples.reduce((sum,value)=>sum+value,0)/samples.length):'—';
+ return {mean,count:samples.length};
+}
+function formatRate(value){return rateFormat.format(value)}
+function reasoningEffortLabel(r){
+ if(!r.reasoningCaptured)return '历史记录未采集';
+ return r.reasoningEffort||'未指定';
+}
+function requestCacheRate(r){
+ if(!cacheTokenValid(r.inputTokens)||r.inputTokens<=0||r.cachedTokens!=null&&!cacheTokenValid(r.cachedTokens))return '—';
+ return formatRate((r.cachedTokens??0)/r.inputTokens);
+}
+function fullDuration(r){
+ return r.end===null?'进行中':durationLabel(r.end-r.start);
+}
+function groupFirstCharCell(rows){
+ const {mean,count}=firstCharSummary(rows);
+ return `<td class="mono">${mean}<br><small>${count} 次请求</small></td>`;
+}
+function speedSummary(rows){
+ let samples=0,tokens=0,milliseconds=0;
+ for(const r of rows){
+  const elapsed=r.end-r.start;
+  if(!Number.isFinite(r.start) || !Number.isFinite(r.end) || !Number.isFinite(elapsed) || elapsed<=0 || !Number.isFinite(r.outputTokens) || r.outputTokens<0)continue;
+  tokens+=r.outputTokens;
+  milliseconds+=elapsed;
+  samples++;
+ }
+ return {samples,label:samples?(tokens*1000/milliseconds).toFixed(1)+' Token/秒':'—'};
+}
+function outputSpeed(r){return speedSummary([r]).label}
+function groupSpeedCell(rows){
+ const speed=speedSummary(rows);
+ return `<td class="mono">${speed.label}<br><small>${speed.samples} 次请求</small></td>`;
+}
+function cacheRateCell(rows){
+ let input=0,cached=0,known=0,expected=0;
+ for(const r of rows){
+  if(r.end==null || !r.station)continue;
+  expected++;
+  if(r.inputTokens==null || r.cachedTokens==null)continue;
+  known++;
+  input+=r.inputTokens;
+  cached+=r.cachedTokens;
+ }
+ const rate=input>0?formatRate(cached/input):'—';
+ return `<td class="mono">${rate}<br><small>有数据 ${known}/${expected} 次</small></td>`;
+}
+function requestTable(rows,limit){
+ const labels=['开始时间','模型','请求时的线路','思考强度','首字耗时','完整耗时','缓存率','状态','输出速度','操作'];
+ if(!rows.length)return '<div class="empty">暂无符合条件的请求记录</div>';
+ const headers=labels.map(label=>'<th>'+label+'</th>').join('');
+ const body=rows.slice(0,limit).map(r=>{
+  const [state,kind]=status(r);
+  const values=[absoluteTime(r.start),escapeHTML(r.model),escapeHTML(routeLabel(r)),escapeHTML(reasoningEffortLabel(r)),firstCharDuration(r),fullDuration(r),requestCacheRate(r),'<span class="tag '+kind+'">'+state+'</span>',outputSpeed(r)];
+  values.push('<button class="linkbtn" aria-label="查看请求 '+r.id+'">'+icon('chevron')+'</button>');
+  return '<tr data-request="'+escapeHTML(r.id)+'">'+values.map((value,index)=>'<td class="'+(['开始时间','模型','首字耗时','完整耗时','缓存率','输出速度'].includes(labels[index])?'mono':'')+'" data-label="'+labels[index]+'">'+value+'</td>').join('')+'</tr>';
+ }).join('');
+ return '<div class="table-wrap request-index-table"><table><thead><tr>'+headers+'</tr></thead><tbody>'+body+'</tbody></table></div>';
+}
+function table(rows,limit){
+ const stamp=t=>absoluteTime(t);
+ if(!rows.length)return '<div class="empty">暂无符合条件的请求记录</div>';
+ return '<div class="table-wrap"><table><thead><tr><th>开始时间</th><th>请求模型</th><th>实际分组</th><th>协议</th><th>状态</th><th title="'+firstCharDefinition+'">首字耗时</th><th title="输出 Token 数 ÷ 整次请求耗时（含等待首字）">输出速度</th><th></th></tr></thead><tbody>'+rows.slice(0,limit).map(r=>{const [s,c]=status(r);return '<tr data-request="'+r.id+'"><td class="mono">'+stamp(r.start)+'</td><td class="mono">'+escapeHTML(r.model)+'</td><td>'+escapeHTML(routeLabel(r))+'</td><td>'+r.protocol+'</td><td><span class="tag '+c+'">'+s+'</span></td><td class="mono">'+firstCharDuration(r)+'</td><td class="mono">'+outputSpeed(r)+'</td><td><button class="linkbtn" aria-label="查看请求 '+r.id+'">'+icon('chevron')+'</button></td></tr>'}).join('')+'</tbody></table></div>';
+}
+function recentPanel(){
+ const rows=scopedRequests().filter(r=>requestFilter==='all'||(r.fail&&r.end!==null));
+ return '<section class="panel"><div class="panel-head"><h2>最近请求</h2><div class="seg">'+[['all','全部'],['failure','失败']].map(([k,s])=>'<button data-req-filter="'+k+'" aria-pressed="'+(requestFilter===k)+'">'+s+'</button>').join('')+'</div></div>'+requestTable(rows,6)+'<div class="panel-foot"><small>'+(future()?'示例覆盖 Responses 和 Chat Completions':'当前记录范围为最近 100 条 Responses 请求')+'</small>'+goButton('stats','查看请求明细')+'</div></section>';
+}
+function overview(){
+ if(demo.scenario==='empty'&&demo.stations.length===0)return '<div class="stack"><section class="panel"><div class="empty"><h2>接入第一个中转站</h2><p>导入上游站点，选择模型和分组，再生成客户端 Key。</p><button class="btn primary" data-go="stations">'+icon('plus')+' 导入中转站</button></div></section>'+cachePanel()+routesPanel()+recentPanel()+'</div>';
+ let top='';
+ if(future()){
+  const rows=scopedRequests();
+  return '<div class="stack"><div class="toolbar">'+nodeSelector()+'</div>'+kpis(rows,60)+cachePanel()+chart(rows)+recentPanel()+routesPanel()+'<section class="panel"><div class="panel-head"><div><h2>渠道统计</h2><p class="muted">按请求当时使用的站点和分组查看实际表现。</p></div>'+goButton('channels','查看渠道统计')+'</div><p class="coverage">可查看每个渠道的成功率、平均耗时、首字耗时、输出速度和缓存命中率。</p></section></div>';
+ }
+ else{
+ const problems=demo.requests.filter(r=>r.end!==null&&r.fail);
+ top='<div class="grid2">'+routesPanel()+'<section class="panel"><div class="panel-head"><h2>中转运行情况</h2><span class="tag">当前能力</span></div><div class="route-line"><span>已配置模型路由</span><b class="mono">'+demo.routes.length+'</b></div><div class="route-line"><span>最近记录中的失败请求</span><b class="mono">'+problems.length+'</b></div><p class="coverage">当前可查看最近 100 条 Responses 记录。每分钟用量与实时并发的设计可在「统计就绪」场景预览。</p></section></div>';
+ if(demo.scenario==='failure'&&problems.length)top='<div class="issue-hint"><span class="tag warn">失败</span><span>'+escapeHTML(problems[0].model)+' 的上游请求被限流</span><button class="linkbtn" data-request="'+problems[0].id+'">排查请求 '+icon('arrow')+'</button></div>'+top;
+ }
+ return '<div class="stack">'+top+cachePanel()+recentPanel()+'<section class="panel"><div class="panel-head"><div><h2>渠道统计</h2><p class="muted">按请求当时使用的站点和分组查看实际表现。</p></div>'+goButton('channels','查看渠道统计')+'</div><p class="coverage">可查看每个渠道的成功率、平均耗时、首字耗时、输出速度和缓存命中率。</p></section></div>';
+}
+function options(values,current,all){return (all?'<option value="">'+all+'</option>':'')+values.map(v=>'<option'+(String(current)===String(v)?' selected':'')+'>'+escapeHTML(v)+'</option>').join('')}
+function requestSummary(rows){
+ const complete=rows.filter(r=>r.end!==null);
+ const outcomes=complete.filter(r=>!r.cancelled);
+ const successful=outcomes.filter(r=>!r.fail);
+ const avg=successful.length?durationLabel(successful.reduce((sum,r)=>sum+(r.end-r.start),0)/successful.length):'—';
+ return {
+  total:rows.length, success:successful.length, failed:outcomes.length-successful.length,
+  cancelled:complete.length-outcomes.length, average:avg,
+  rate:outcomes.length?formatRate(successful.length/outcomes.length):'—'
+ };
+}
+function directoryGroups(modelFilter=directoryModel, days=directoryDays, onlyPassed=passedOnly, scope=nodeScope){
+ const validRate=value=>Number.isFinite(value) && value>=0;
+ const judgments=[...detectionReviews().values()];
+ return demo.stations.flatMap((station,stationIndex)=>station.groups.map((group,groupIndex)=>{
+  const rates=station.rates?.[group];
+  const listed=validRate(rates?.listed)?rates.listed:null;
+  const samples=future()?(rates?.history??[]):[];
+  const reviews=judgments.filter(j=>j.station===station.name && j.group===group &&
+   (!modelFilter || j.model===modelFilter) && (!onlyPassed || j.verdict==='过关'));
+  const includeModel=model=>(!modelFilter || model===modelFilter) && (!onlyPassed || reviews.some(j=>j.model===model));
+  const records=[];
+  const history={total:0,usable:0,reported:0,standard:0};
+  for(const sample of samples){
+   if(!includeModel(sample.model) || sample.daysAgo>=days)continue;
+   // Build the directory's illustrative request rows from the same dated samples as its prices.
+   for(let i=0;i<sample.total;i++){
+    if(scope==='current' && i%3===2)continue;
+    const start=cutoff-sample.daysAgo*86400000-i*10000;
+    const fail=i===5, cancelled=i===7;
+    records.push({station:station.name,group,model:sample.model,protocol:'Responses',
+     id:['hist',stationIndex,groupIndex,sample.model,sample.daysAgo,i].join('_'),
+     node:i%3===2?'node-b':'node-a',tokens:fail||cancelled?null:1060+i*20,
+     reportedCost:i<sample.usable?{amount:String(sample.reported/sample.usable),unit:'USD'}:null,
+     start,end:start+1500+sample.daysAgo*40+i*150,
+     firstCharAt:fail?null:start+180+sample.daysAgo*12+i*40,fail,cancelled,
+     outputTokens:fail||cancelled?null:60+i*20,inputTokens:fail||cancelled?null:1000,
+     cachedTokens:fail||cancelled?null:Math.min(1000,sample.daysAgo*10+i*25)});
+    history.total++;
+    if(i>=sample.usable)continue;
+    history.usable++;
+    history.reported+=sample.reported/sample.usable;
+    history.standard+=sample.standard/sample.usable;
+   }
+  }
+  if(!future())records.push(...demo.requests.filter(r=>(scope!=='current' || r.node===demo.currentNode) && r.station===station.name && r.group===group &&
+   includeModel(r.model) && r.end!=null && cutoff-r.end<days*86400000));
+  const actual=history.usable>0 && history.standard>0?history.reported/history.standard:null;
+  return {station:station.name,group,listed,actual,history,records,reviews,models:samples.map(s=>s.model),rankRate:actual??listed};
+ }));
+}
+function groupDirectory(){
+ const groups=directoryGroups();
+ groups.sort((a,b)=>{
+  if(a.rankRate===null && b.rankRate!==null)return 1;
+  if(b.rankRate===null && a.rankRate!==null)return -1;
+  return (a.rankRate??0)-(b.rankRate??0) || a.station.localeCompare(b.station,'zh') || a.group.localeCompare(b.group,'zh');
+ });
+ if(!groups.length)return window.detectionToolbar()+'<section class="panel empty">还没有分组。导入中转站后，可以在这里比较倍率。<br>'+goButton('stations','导入中转站')+'</section>';
+ const rate=value=>value===null?'—':value.toLocaleString('zh-CN',{maximumFractionDigits:8})+'×';
+ const history=window.detectionHistory();
+ const candidates=[...new Set([...demo.routes.map(r=>r.model),...history.map(r=>r.model),...groups.flatMap(r=>r.models),...(directoryModel?[directoryModel]:[])])].sort();
+ const routeChoiceModel=window.detectionRouteChoiceModel();
+ const filters=`<div class="toolbar"><label>模型 <select id="directory-model"${routeChoiceModel?' disabled':''}>${options(candidates,directoryModel,'全部模型')}</select></label>
+  <label>统计时段 <select id="directory-days">${[7,30,Infinity].map(days=>`<option value="${days}" ${directoryDays===days?'selected':''}>${Number.isFinite(days)?'最近 '+days+' 天':'全部历史'}</option>`).join('')}</select></label>
+  <label><input type="checkbox" id="passed-only" ${passedOnly?'checked':''}> 只看我判定过关的分组</label></div>`;
+ const visible=groups.filter(r=>(!passedOnly || r.reviews.length) && (!routeChoiceModel || window.supportsModelGroup(r.station,r.group,routeChoiceModel)));
+  const rows=visible.map(r=>{
+  const source=r.actual!==null?'历史实际':r.listed!==null?'站点标价':'暂无倍率';
+  const coverage=r.history.total?`<br><small>${r.history.total} 次中有 ${r.history.usable} 次可计算</small>`: '<br><small>暂无费用样本</small>';
+  const labels=r.reviews.map(j=>`<div><span class="tag ${j.verdict==='过关'?'good':j.verdict?'warn':''}">${reviewLabel(j)}</span> <span class="mono">${escapeHTML(j.model)}</span></div>`).join('');
+  const attempts=history.filter(w=>w.station===r.station && w.group===r.group &&
+   (!directoryModel || w.model===directoryModel) && (!passedOnly || r.reviews.some(j=>j.model===w.model)));
+  const work=attempts.find(w=>w.status==='complete');
+  const latestByModel=new Map();
+  for(const attempt of attempts){
+   if(!latestByModel.has(attempt.model))latestByModel.set(attempt.model,attempt);
+  }
+  const updates=[...latestByModel.values()].filter(a=>a.status!=='complete').map(a=>{
+   const message=a.status==='failed'?(a.error||'失败'):detectionProgress(a);
+   const retry=a.status==='failed'?`<button type="button" class="linkbtn" data-detection-action="retry" data-record="${a.id}" ${activeDetection(history,r)?'disabled':''}>重试</button>`:'';
+   return `<div><small>${escapeHTML(a.model)}</small> <span class="tag ${a.status==='failed'?'warn':'live'}">本次复测：${escapeHTML(message)}</span> ${retry}</div>`;
+  }).join('');
+  const model=directoryModel || work?.model || r.reviews[0]?.model || '';
+  const records=r.records;
+  const summary=requestSummary(records);
+  const thumbnail=work?`<div class="group-art"><iframe loading="lazy" tabindex="-1" inert aria-hidden="true" title="作品缩略图" sandbox="" srcdoc="${escapeHTML(window.artworkExamples[work.artwork])}"></iframe>
+    <button type="button" aria-label="放大 ${escapeHTML(r.station)} ${escapeHTML(r.group)} ${escapeHTML(work.model)} 的作品" data-detection-action="view" data-record="${work.id}"></button></div>
+    <small class="group-art-meta">${escapeHTML(work.model)}<br>${escapeHTML(work.time)}</small><button class="linkbtn" data-detection-action="history" data-record="${work.id}">查看历史</button>`:'<span class="muted">暂无作品</span>';
+  const expanded=window.detectionGroupPanel(r);
+  const detectionModel=routeChoiceModel || model;
+  return `<tr class="${routeChoiceModel?'detection-route-choice':''}"><td>${escapeHTML(r.station)}</td><td><button class="linkbtn" data-toggle-group="${escapeHTML(r.station)}" data-group-name="${escapeHTML(r.group)}" data-target-model="${escapeHTML(detectionModel)}" aria-expanded="${window.detectionGroupOpen(r.station,r.group)}"><strong>${escapeHTML(r.group)}</strong></button></td>
+   <td class="mono"><b>${rate(r.rankRate)}</b></td><td><span class="tag ${r.actual!==null?'good':''}">${source}</span>${coverage}</td>${groupSpeedCell(records)}${groupFirstCharCell(records)}<td class="mono">${summary.average}</td><td class="mono">${summary.rate}</td>${cacheRateCell(records)}
+   <td class="mono">${rate(r.listed)}</td><td>${labels || '<span class="muted">待判断</span>'}${updates}</td><td>${thumbnail}</td><td><button class="linkbtn" data-directory-group="${escapeHTML(r.group)}" data-station="${escapeHTML(r.station)}">查看请求</button><button class="linkbtn" data-open-group="${escapeHTML(r.station)}" data-group-name="${escapeHTML(r.group)}" data-target-model="${escapeHTML(detectionModel)}">${routeChoiceModel?'选择并检测':'检测'} ${icon('arrow')}</button></td></tr>${expanded?`<tr class="detection-expanded"><td colspan="13" class="detection-expanded-cell">${expanded}</td></tr>`:''}`;
+ }).join('');
+ return `${window.detectionToolbar()}<section class="panel"><div class="panel-head"><h2>${routeChoiceModel?'可检测分组 · '+escapeHTML(routeChoiceModel):'分组倍率'}</h2><small>${visible.length} / ${groups.length} 个分组 · 示例数据</small></div>${filters}
+  <div class="table-wrap"><table id="group-rates"><thead><tr><th>站点</th><th>分组</th><th aria-sort="ascending">排序倍率 ↑</th><th>取值来源</th><th>平均输出速度</th><th>平均首字耗时</th><th>成功请求平均耗时</th><th>成功率</th><th>缓存命中率</th><th>站点标价</th><th>最近人工判断</th><th>最近作品</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="13" class="empty">此范围内还没有你判定过关的分组。</td></tr>'}</tbody></table></div></section>`;
+}
+
+function channelsPanel(rows){
+ const channels=new Map();
+ for(const r of rows){
+  const key=JSON.stringify([r.station,r.group]);
+  if(!channels.has(key))channels.set(key,[]);
+  channels.get(key).push(r);
+ }
+ const ordered=[...channels.values()].sort((a,b)=>(a[0].station||'￿').localeCompare(b[0].station||'￿','zh') || (a[0].group||'').localeCompare(b[0].group||'','zh'));
+ const lines=ordered.map(records=>{
+  const {station,group}=records[0], m=requestSummary(records);
+  const target = demo.stations.find(item => item.name===station && item.groups.includes(group));
+  const testModel = statsModel || demo.routes.find(route => route.station===station && route.group===group)?.model || '';
+  const detect = target ? ` <button class="linkbtn" data-test-group="${escapeHTML(group)}" data-station="${escapeHTML(station)}" data-target-model="${escapeHTML(testModel)}">检测此分组</button>` : '';
+  return '<tr><td>'+escapeHTML(station||unmatchedStation)+'</td><td>'+escapeHTML(group||'—')+'</td>'+
+   [fmt(m.total),fmt(m.success),fmt(m.failed),fmt(m.cancelled),m.rate,m.average].map(v=>'<td class="mono">'+v+'</td>').join('')+groupFirstCharCell(records)+groupSpeedCell(records)+cacheRateCell(records)+
+   '<td><button class="linkbtn" data-channel="'+escapeHTML(station||unmatchedStation)+'" data-group="'+escapeHTML(group||'')+'">查看请求 '+icon('arrow')+'</button>'+detect+'</td></tr>';
+ }).join('');
+ return '<section class="panel"><div class="panel-head"><div><h2>上游渠道统计</h2><p class="muted">按请求当时实际使用的站点和分组统计。</p></div>'+goButton('groups','查看分组倍率排名')+'</div>'+
+  (lines?'<div class="table-wrap"><table><thead><tr>'+['站点','分组','请求数','成功','失败','用户取消','成功率','成功请求平均耗时','平均首字耗时','平均输出速度','缓存命中率',''].map(v=>'<th>'+v+'</th>').join('')+'</tr></thead><tbody>'+lines+'</tbody></table></div>':'<div class="empty">此范围内暂无渠道请求</div>')+'</section>';
+}
+function analytics(){
+ const source=scopedRequests();
+ const all=source.filter(r=>(!statsModel||r.model===statsModel)&&(!statsProtocol||r.protocol===statsProtocol)&&(!statsStation||(r.station||unmatchedStation)===statsStation)&&(!statsGroup||r.group===statsGroup));
+ const rows=all.filter(r=>!future()||r.start>=cutoff-statsMinutes*60000);
+ const summary=requestSummary(rows);
+ const scopeFilters=future()?nodeSelector()+'<label>站点 <select id="station-filter">'+options([...new Set(demo.requests.map(r=>r.station||unmatchedStation))],statsStation,'全部站点')+'</select></label><label>分组 <select id="group-filter">'+options([...new Set(demo.requests.filter(r=>!statsStation||(r.station||unmatchedStation)===statsStation).map(r=>r.group).filter(Boolean))],statsGroup,'全部分组')+'</select></label>':'';
+ const filters='<div class="toolbar">'+scopeFilters+(future()?'<label>时段 <select id="time-filter">'+[15,30,60].map(n=>'<option value="'+n+'"'+(statsMinutes===n?' selected':'')+'>近 '+n+' 分钟</option>').join('')+'</select></label>':'')+'<label>模型 <select id="model-filter">'+options([...new Set(demo.requests.map(r=>r.model))],statsModel,'全部模型')+'</select></label>'+(future()?'<label>协议 <select id="protocol-filter">'+options(['Responses','Chat Completions'],statsProtocol,'全部协议')+'</select></label>':'')+'</div>';
+
+ const terms='<section class="panel"><div class="panel-head"><h2>统计口径</h2><span class="tag">演示</span></div><p class="coverage">RPM 统计最近 60 秒内成功结束的请求数，TPM 汇总这些请求的 Token 数，缺报用量按 0 计。当前并发是此刻正在处理的中转请求数。开始处理时加 1，成功、失败或断开并结束处理时减 1。成功率按成功数除以成功与失败数之和计算，用户取消单独统计。示例涵盖两种转发协议，检测任务单独计量。</p><div class="route-line"><span>成功率</span><b class="mono">'+summary.rate+'</b></div><div class="route-line"><span>用户取消</span><b class="mono">'+fmt(summary.cancelled)+' 次</b></div><div class="route-line"><span>成功请求平均耗时</span><b class="mono">'+summary.average+'</b></div></section>';
+ return '<div class="stack">'+filters+(future()?kpis(all,statsMinutes,rows.length)+'<div class="grid2">'+chart(all,statsMinutes)+terms+'</div>'+channelsPanel(rows)+'<div class="panel-foot">'+goButton('channels','打开完整渠道统计列表')+'</div>':'<p class="coverage">当前仅覆盖最近 100 条 Responses 记录。选择「统计就绪」可体验未来统计视图。</p>')+'<section class="panel" id="request-details"><div class="panel-head"><h2>请求明细</h2><small>'+fmt(rows.length)+' 条记录</small></div>'+requestTable(rows,listLimit)+(rows.length>listLimit?'<button class="btn" id="more">显示更多</button>':'')+'</section></div>';
+}
+
+function channelRows(){
+ const records=scopedRequests().filter(r=>(!statsModel||r.model===statsModel)&&(!statsProtocol||r.protocol===statsProtocol)&&(!statsStation||(r.station||unmatchedStation)===statsStation)&&(!statsGroup||r.group===statsGroup)&&(!future()||r.start>=cutoff-statsMinutes*60000));
+ const grouped=new Map();
+ for(const record of records){
+  const key=JSON.stringify([record.station||unmatchedStation,record.group||'']);
+  if(!grouped.has(key))grouped.set(key,[]);
+  grouped.get(key).push(record);
+ }
+ return [...grouped.values()].map(items=>({station:items[0].station||unmatchedStation,group:items[0].group||'',records:items,summary:requestSummary(items)}));
+}
+function channelsPage(){
+ const stations=[...new Set(demo.requests.map(r=>r.station||unmatchedStation))];
+ const groups=[...new Set(demo.requests.filter(r=>!statsStation||(r.station||unmatchedStation)===statsStation).map(r=>r.group).filter(Boolean))];
+ const filters='<div class="toolbar">'+nodeSelector()+'<label>时段 <select id="time-filter">'+[15,30,60].map(n=>'<option value="'+n+'"'+(statsMinutes===n?' selected':'')+'>近 '+n+' 分钟</option>').join('')+'</select></label><label>模型 <select id="model-filter">'+options([...new Set(demo.requests.map(r=>r.model))],statsModel,'全部模型')+'</select></label><label>协议 <select id="protocol-filter">'+options(['Responses','Chat Completions'],statsProtocol,'全部协议')+'</select></label><label>站点 <select id="station-filter">'+options(stations,statsStation,'全部站点')+'</select></label><label>分组 <select id="group-filter">'+options(groups,statsGroup,'全部分组')+'</select></label></div>';
+ const rows=channelRows().sort((a,b)=>a.station.localeCompare(b.station,'zh')||a.group.localeCompare(b.group,'zh'));
+ const body=rows.map(item=>{
+  const m=item.summary;
+  const firstChars=item.records.map(firstCharMilliseconds).filter(Number.isFinite);
+ const firstChar=firstChars.length?durationLabel(firstChars.reduce((sum,value)=>sum+value,0)/firstChars.length):'—';
+  const speed=speedSummary(item.records);
+  const cache=cacheSummary(item.records);
+  const metrics=[fmt(m.total),fmt(m.success),fmt(m.failed),fmt(m.cancelled),fmt(item.records.filter(r=>r.end===null).length),m.rate,m.average,firstChar,speed.samples?speed.label:'—',cache.label];
+  return '<tr><td>'+escapeHTML(item.station)+'</td><td>'+escapeHTML(item.group||'—')+'</td>'+metrics.map(value=>'<td class="mono">'+value+'</td>').join('')+'<td><button class="linkbtn" data-channel="'+escapeHTML(item.station)+'" data-group="'+escapeHTML(item.group)+'">查看请求 '+icon('arrow')+'</button></td></tr>';
+ }).join('');
+ return '<div class="stack"><section class="panel"><div class="panel-head"><div><h2>渠道表现</h2><p class="muted">指标按请求当时使用的站点和分组归属。</p></div><button class="btn" data-go="overview">返回中转概览</button></div>'+filters+'<div class="table-wrap"><table><thead><tr><th>站点</th><th>分组</th><th>请求数</th><th>成功</th><th>失败</th><th>用户取消</th><th>处理中</th><th>成功率</th><th>成功请求平均耗时</th><th>平均首字耗时</th><th>平均输出速度</th><th>缓存命中率</th><th></th></tr></thead><tbody>'+body+'</tbody></table></div>'+(body?'':'<div class="empty">此范围内暂无渠道请求。</div>')+'<p class="coverage">各指标按当前筛选范围分别取有效样本；缓存命中率显示可比较请求覆盖数。</p></section></div>';
+}
+function cacheSummary(records){const eligible=records.filter(r=>r.end!==null&&!r.fail&&!r.cancelled&&r.station),metrics=cacheMetrics(eligible);return {label:(metrics.rate===null?'—':formatRate(metrics.rate))+' ('+metrics.samples+'/'+eligible.length+')'}}
+function channelRequestsPage(){
+ if(!selectedChannel)return '<section class="panel"><div class="empty">请先从渠道统计选择站点和分组。<br><button class="btn" data-go="channels">返回渠道统计</button></div></section>';
+ const {station,group}=selectedChannel;
+ const records=(channelRows().find(item=>item.station===station&&item.group===group)?.records??[]).slice().sort((a,b)=>b.start-a.start);
+ return '<div class="stack"><section class="panel"><div class="panel-head"><div><h2>'+escapeHTML(station)+' / '+escapeHTML(group||'未匹配分组')+'</h2><p class="muted">'+(statsModel||'全部模型')+' · '+statsMinutes+' 分钟 · '+(statsProtocol||'全部协议')+' · '+(nodeScope==='all'?'所有节点':'当前节点')+'</p></div><button class="btn" data-go="channels">返回渠道统计</button></div><div class="panel-head"><h3>渠道请求</h3><small>'+fmt(records.length)+' 笔请求</small></div>'+table(records,channelRequestLimit)+(records.length>channelRequestLimit?'<div class="panel-foot"><span>已显示 '+fmt(Math.min(channelRequestLimit,records.length))+' 笔</span><button class="btn" id="more-channel-requests">加载更多请求</button></div>':'')+'</section></div>';
+}
+function showTrendMinute(index){
+ const bucket=trendBuckets[index];
+ if(!bucket)return;
+ openTrendMinute=index;
+ const records=bucket.records.slice().sort((a,b)=>{
+  if(chartMetric==='TPM'){
+   if((a.tokens==null)!==(b.tokens==null))return a.tokens==null?1:-1;
+   if(a.tokens!==b.tokens && a.tokens!=null)return b.tokens-a.tokens;
+  }
+  return b.end-a.end;
+ });
+ const minute=absoluteTime(cutoff-(trendBuckets.length-index)*60000);
+ const rows=records.map(r=>`<tr data-request="${escapeHTML(r.id)}"><td>${absoluteTime(r.end)}</td><td>${escapeHTML(r.model)}</td><td>${escapeHTML(routeLabel(r))}</td><td>${r.tokens==null?'未知':fmt(r.tokens)}</td><td><button class="linkbtn">查看详情</button></td></tr>`).join('');
+ showDialog(minute+' · '+chartMetric+' 请求明细',
+  `<p>${records.length} 笔成功请求 · 已知 ${fmt(bucket.tokens)} Token${bucket.unknown?' · '+bucket.unknown+' 笔用量未知':''}</p>`+
+  (rows?'<div class="table-wrap"><table><thead><tr><th>完成时间</th><th>模型</th><th>实际分组</th><th>总 Token</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<div class="empty">这一分钟没有成功完成的请求。</div>'));
+}
+let openDirectoryGroup=null;
+let requestReturn=null;
+let selectedChannel=null,channelRequestLimit=12;
+function showGroupRequests(group){
+ openDirectoryGroup=group;
+ const period=Number.isFinite(directoryDays)?'最近 '+directoryDays+' 天':'全部历史';
+ const records=group.records.slice().sort((a,b)=>b.start-a.start);
+ showDialog(group.station+' / '+group.group+' · 请求明细',
+  '<p>'+escapeHTML(directoryModel||'全部模型')+' · '+period+' · '+records.length+' 笔请求</p>'+
+  table(records,records.length)+'<button class="btn" onclick="closeDialog()">返回分组列表</button>');
+}
+document.getElementById('dialog').addEventListener('close',()=>{openDirectoryGroup=null;openTrendMinute=null;cacheDialogState=null});
+function detail(id){
+ const r=openDirectoryGroup?.records.find(item=>item.id===id)??demo.requests.find(item=>item.id===id);if(!r)return;
+ const [station,group]=requestRoute(r);
+ const data=[['请求 ID',r.id],['协议',r.protocol||'历史记录未采集'],['模型',r.model],['请求时的站点',station],['请求时的分组',group],['状态',status(r)[0]],['思考强度',reasoningEffortLabel(r)],['开始时间',absoluteTime(r.start)],['首字时间',r.firstCharAt==null?'—':absoluteTime(r.firstCharAt)],['首字耗时',firstCharDuration(r)],['结束时间',r.end===null?'—':absoluteTime(r.end)],['完整耗时',fullDuration(r)]];
+ data.push(['首字计时口径',firstCharDefinition]);
+ if(r.fail && r.end!==null)data.push(['失败原因',r.reason||'上游返回 HTTP 429，请求受限']);
+ if(future()){
+  data.push(['处理节点',r.node],['输出速度',outputSpeed(r)]);
+  data.push(['缓存率',requestCacheRate(r)]);
+  const fields=[['输入 Token',r.inputTokens],['输出 Token',r.outputTokens],['缓存命中 Token',r.cachedTokens],['总 Token',r.tokens]];
+  let missing='上游未返回';
+  if(!r.station)missing='未转发至上游';
+  else if(r.end==null)missing='等待响应完成';
+  else if(r.cancelled)missing='请求已取消，未收到此字段';
+  for(const [label,value] of fields)data.push([label,value==null?missing:fmt(value)]);
+  const charge=r.reportedCost;
+  const unit=charge?.unit?.trim();
+  const suffix=unit?' '+unit:'（单位未知）';
+  data.push(['本笔消费（上游返回）',charge?.amount==null?'':charge.amount+suffix]);
+  if(charge?.amount==null)data.push(['消费字段说明',missing]);
+  else if(!unit)data.push(['消费字段说明','上游未注明单位，本笔仅计入请求笔数，计算分组实际倍率时跳过。']);
+  else if(r.officialPriceCurrency && unit!==r.officialPriceCurrency)data.push(['消费字段说明',`上游金额以 ${unit} 计价，模型官方价以 ${r.officialPriceCurrency} 计价。币种不同，本笔跳过倍率计算。`]);
+ }else{
+  data.push(['缓存率','—']);
+  data.push(['Token 用量与缓存明细','历史记录未采集']);
+ }
+ const historicalGroup=r.station && r.group && r.fail && r.end!==null
+  ? '<button class="btn" data-actual-group="'+escapeHTML(r.id)+'">查看请求当时的分组</button> ' : '';
+ showDialog('请求详情','<dl class="detail-grid">'+data.map(([k,v])=>'<dt>'+k+'</dt><dd>'+escapeHTML(v)+'</dd>').join('')+'</dl>'+historicalGroup+(cacheDialogState?'<button class="btn" id="back-to-cache">返回缓存明细</button> ':'')+(openTrendMinute!=null?'<button class="btn" id="back-to-minute">返回这一分钟</button> ':'')+(openDirectoryGroup?'<button class="btn" id="back-to-group-requests">返回该组请求</button> ':'')+(currentPage==='channel-requests'?'<button class="btn" id="back-to-channel-requests">返回渠道请求</button> ':'')+'<button class="btn primary" data-model="'+escapeHTML(r.model)+'" data-origin-request="'+escapeHTML(id)+'">查看模型当前路由 '+icon('arrow')+'</button>');
+}
+function showActualGroup(id){
+ const request=demo.requests.find(r=>r.id===id)??openDirectoryGroup?.records.find(r=>r.id===id);
+ if(!request)return;
+ const station=demo.stations.find(s=>s.name===request.station);
+ const bound=demo.routes.filter(r=>r.station===request.station && r.group===request.group);
+ showDialog('请求当时的分组','<p>'+escapeHTML(routeLabel(request))+'</p><dl class="detail-grid"><dt>站点当前状态</dt><dd>'+
+  (station?.groups.includes(request.group)?'分组仍在站点列表中':'当前站点列表中找不到此分组')+
+  '</dd><dt>当前绑定模型</dt><dd>'+escapeHTML(bound.map(r=>r.model).join('、')||'暂无绑定')+
+  '</dd></dl><button class="btn" data-request="'+escapeHTML(id)+'">返回这笔请求</button>');
+}
+function navigate(page){if(!pageInfo[page])return;closeDialog();currentPage=page;document.querySelector('.shell').classList.remove('open');document.getElementById('menu').setAttribute('aria-expanded','false');render();window.scrollTo(0,0)}
+function render(){
+ const activePage=currentPage==='channels'||currentPage==='channel-requests'?'overview':currentPage;
+ const nav=keys=>keys.map(k=>'<button class="navitem '+(k===activePage?'active':'')+'" '+(k===activePage?'aria-current="page"':'')+' data-go="'+k+'">'+icon(pageInfo[k][3])+pageInfo[k][0]+'</button>').join('');
+ document.getElementById('navigation').innerHTML='<div class="nav-caption">中转管理</div><div class="navgroup">'+nav(['overview','groups','routes','stations'])+'</div><div class="nav-caption">分析</div><div class="navgroup">'+nav(['stats'])+'</div>';
+ document.getElementById('crumb').textContent=(currentPage==='channels'||currentPage==='channel-requests'?'中转概览　/　':'')+pageInfo[currentPage][0];document.title='ModelCheck · '+pageInfo[currentPage][0];
+ document.getElementById('main').innerHTML=header(currentPage)+(currentPage==='overview'?overview():currentPage==='groups'?groupDirectory():currentPage==='stats'?analytics():currentPage==='channels'?channelsPage():currentPage==='channel-requests'?channelRequestsPage():window.managementPage(currentPage));
+}
+document.addEventListener('click',e=>{
+ const minute=e.target.closest('[data-minute]');
+ if(minute){e.preventDefault();showTrendMinute(Number(minute.dataset.minute));return}
+ const b=e.target.closest('button,tr[data-request]');if(!b)return;
+ if(b.dataset.go){requestReturn=null;window.focusModel='';navigate(b.dataset.go)}
+ else if(b.dataset.cacheMinutes){cacheMinutes=Number(b.dataset.cacheMinutes);render()}
+ else if(b.dataset.cacheMinute){openCacheDialog({kind:'requests',minute:Number(b.dataset.cacheMinute)})}
+ else if(b.dataset.cacheCombination!==undefined){const item=cacheCombinationSnapshot[Number(b.dataset.cacheCombination)];if(item)openCacheDialog({kind:'requests',combination:{model:item.model,station:item.station,group:item.group}})}
+ else if(b.dataset.cacheAll!==undefined)openCacheDialog({kind:'combinations'})
+ else if(b.dataset.cacheModalCombination){const [model,station,group]=JSON.parse(b.dataset.cacheModalCombination);openCacheDialog({kind:'requests',combination:{model,station,group}})}
+ else if(b.id==='back-to-cache'){if(cacheDialogState)renderCacheDialog()}
+ else if(b.dataset.cachePage!==undefined){if(cacheDialogState){cacheDialogState.page=Number(b.dataset.cachePage);cacheDialogState.scrollTop=0;renderCacheDialog()}}
+ else if(b.closest('[data-cache-request]')){if(cacheDialogState)cacheDialogState.scrollTop=document.getElementById('dialog-body').scrollTop;detail(b.closest('[data-cache-request]').dataset.cacheRequest)}
+ else if(b.dataset.actualGroup)showActualGroup(b.dataset.actualGroup);
+ else if(b.id==='back-to-request' && requestReturn){
+  const origin=requestReturn;
+  navigate(origin.page);
+  window.scrollTo(0,origin.scroll);
+  openDirectoryGroup=origin.group;
+  openTrendMinute=origin.minute;
+  requestReturn=null;
+  detail(origin.id);
+ }
+ else if(b.hasAttribute('data-test-group')){
+  const station=b.dataset.station,group=b.dataset.testGroup;
+  const route=demo.routes.find(r=>r.station===station && r.group===group);
+  const origin=currentPage,scroll=window.scrollY;
+  window.openDetectionTarget({station,group,model:b.dataset.targetModel||route?.model||''},()=>{navigate(origin);window.scrollTo(0,scroll);},'返回渠道统计');
+ }
+ else if(b.dataset.model){
+  requestReturn=b.dataset.originRequest?{id:b.dataset.originRequest,page:currentPage,scroll:window.scrollY,group:openDirectoryGroup,minute:openTrendMinute}:null;
+  window.focusModel=b.dataset.model;navigate('routes');
+ }
+ else if(b.hasAttribute('data-directory-group')){
+  const group=directoryGroups().find(r=>r.station===b.dataset.station && r.group===b.dataset.directoryGroup);
+  if(group)showGroupRequests(group);
+ }
+ else if(b.id==='back-to-group-requests' && openDirectoryGroup)showGroupRequests(openDirectoryGroup);
+ else if(b.id==='back-to-minute' && openTrendMinute!=null)showTrendMinute(openTrendMinute);
+ else if(b.id==='back-to-channel-requests'){
+  closeDialog();
+  render();
+ }
+ else if(b.hasAttribute('data-channel')){
+  selectedChannel={station:b.dataset.channel,group:b.dataset.group};
+  channelRequestLimit=12;
+  navigate('channel-requests');
+ }
+ else if(b.dataset.metric){chartMetric=b.dataset.metric;render()}
+ else if(b.dataset.reqFilter){requestFilter=b.dataset.reqFilter;render()}
+ else if(b.closest('[data-request]'))detail(b.closest('[data-request]').dataset.request);
+ else if(b.id==='more'){listLimit+=24;render()}
+ else if(b.id==='more-channel-requests'){channelRequestLimit+=24;render()}
+ else if(b.id==='menu'){const open=document.querySelector('.shell').classList.toggle('open');b.setAttribute('aria-expanded',open)}
+});
+document.addEventListener('change',e=>{
+ if(e.target.matches('[data-cache-filter]')){
+  const key=e.target.dataset.cacheFilter,value=e.target.value;
+  if(key==='model')cacheModel=value;
+  if(key==='station'){cacheStation=value;cacheGroup=''}
+  if(key==='group')cacheGroup=value;
+  if(key==='protocol')cacheProtocol=value;
+  render();return;
+ }
+ if(e.target.matches('[data-cache-page-size]')){
+  if(cacheDialogState){cacheDialogState.pageSize=Number(e.target.value);cacheDialogState.page=1;cacheDialogState.scrollTop=0;renderCacheDialog()}
+  return;
+ }
+ switch(e.target.id){
+ case 'node-scope':nodeScope=e.target.value;listLimit=12;render();break;
+ case 'directory-model':directoryModel=e.target.value;render();break;
+ case 'directory-days':directoryDays=Number(e.target.value);render();break;
+ case 'passed-only':passedOnly=e.target.checked;render();break;
+ case 'scenario':requestReturn=null;selectedChannel=null;channelRequestLimit=12;directoryModel='';directoryDays=7;passedOnly=false;nodeScope='all';window.demo=makeDemo(e.target.value);window.focusModel='';statsModel='';statsProtocol='';statsStation='';statsGroup='';cacheMinutes=15;cacheModel='';cacheStation='';cacheGroup='';cacheProtocol='';listLimit=12;requestFilter='all';navigate('overview');break;
+ case 'model-filter':statsModel=e.target.value;listLimit=12;render();break;
+ case 'station-filter':statsStation=e.target.value;statsGroup='';listLimit=12;render();break;
+ case 'group-filter':statsGroup=e.target.value;listLimit=12;render();break;
+ case 'protocol-filter':statsProtocol=e.target.value;listLimit=12;render();break;
+ case 'time-filter':statsMinutes=Number(e.target.value);listLimit=12;render();break;
+ }
+});
+document.getElementById('mark').innerHTML=icon('pulse');
+
+</script>
+<script>
+(() => {
+  const candidates = [...models, 'gpt-5.1', 'gpt-5-mini'];
+  const managementStates = new WeakMap();
+  const escape = value => window.escapeHTML(value);
+  const icon = name => window.icon(name);
+
+  function state() {
+    const demo = window.demo;
+    if (!managementStates.has(demo)) {
+      managementStates.set(demo, {
+        keyTail: demo.scenario === 'empty' ? '' : '7a2f',
+        revoked: false,
+        stationDetails: new Map(),
+      });
+    }
+    return managementStates.get(demo);
+  }
+
+  function button(label, action, { value, symbol, primary, disabled } = {}) {
+    return `<button class="btn${primary ? ' primary' : ''}" type="button" data-management="${action}"${value === undefined ? '' : ` data-value="${escape(value)}"`}${disabled ? ' disabled' : ''}>${symbol ? icon(symbol) : ''}${label}</button>`;
+  }
+
+  function stationFor(name) {
+    return window.demo.stations.find(station => station.name === name);
+  }
+
+  function routeFor(model) {
+    return window.demo.routes.find(route => route.model === model);
+  }
+
+  window.firstAccessNeeded = () => demo.routes.length && !state().keyTail && !state().revoked;
+  function managementPage(page) {
+    return page === 'stations' ? stationsPage() : routesPage();
+  }
+
+  function supports(station, group, model) {
+    return stationFor(station)?.groups.includes(group) && candidates.includes(model)
+      && !(model === 'gpt-5-mini' && group === '低倍率组');
+  }
+
+  window.supportsModelGroup = supports;
+
+  function routesPage() {
+    const { routes } = window.demo;
+    const focus = window.focusModel;
+    const reviews = detectionReviews();
+    if (focus && !state().resuming) requestAnimationFrame(() => {
+      const row = [...document.querySelectorAll('[data-management-model]')].find(el => el.dataset.managementModel === focus);
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: 'nearest' });
+    });
+    const rows = routes.map(({ model, station, group }) => {
+      const available = supports(station, group, model);
+      const verdict = reviews.get(JSON.stringify([station, group, model]))?.verdict;
+      const [label, color] = !available ? ['不可用','warn'] : verdict === '过关' ? ['可用','good']
+        : verdict === '不过关' ? ['复测不过关','warn'] : ['未评审','pending'];
+      return `<tr data-management-model="${escape(model)}"${focus === model ? ' aria-current="true" tabindex="-1"' : ''}>
+        <td class="mono">${escape(model)}</td><td>${escape(station)}</td><td>${escape(group)}</td>
+        <td><span class="tag ${color}">${label}</span>${available && verdict !== '过关' ? '<small>仍在转发</small>' : ''}</td>
+        <td><div class="route-actions">${button('修改', 'edit-route', {value:model})}
+          ${available ? button('复测', 'retest-route', {value:model}) : ''}
+          ${button('删除', 'confirm-remove-route', {value:model})}</div></td></tr>`;
+    }).join('');
+    const { keyTail, revoked } = state();
+    const active = routes.filter(r => supports(r.station,r.group,r.model));
+    const sampleModel = active.find(r => r.model === focus)?.model || active[0]?.model || '<已配置的模型名>';
+    const add = button('添加路由','add-route',{primary:true,symbol:'plus'});
+    const expanded = document.querySelector('.route-access')?.open || state().openAccess;
+    state().openAccess = false;
+    return `<div class="stack routes-stack">
+      ${requestReturn ? '<div><button class="btn" id="back-to-request">返回这笔请求</button></div>' : ''}
+      ${focus && !routeFor(focus) ? `<p class="muted">${escape(focus)} 当前没有配置路由。</p>` : ''}
+      <section class="panel">
+        <div class="panel-head"><div class="toolbar"><h2>模型路由</h2><span class="tag">${routes.length} 条</span></div>${rows ? add : ''}</div>
+        ${rows ? `<table class="route-table">
+          <thead><tr><th scope="col">模型</th><th scope="col">中转站</th><th scope="col">分组</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+          <tbody>${rows}</tbody></table>` :
+          `<div class="empty route-blank"><span class="glyph">${icon('route')}</span><h3>还没有模型路由</h3>
+          <p>选择一个模型，为它绑定一个已过关的分组。</p>${add}</div>`}
+      </section>
+      <details class="panel route-access" ${expanded ? 'open' : ''}>
+        <summary><span class="glyph">${icon('key')}</span><b>客户端接入配置</b>
+          <span class="tag ${keyTail ? 'good' : ''}">${keyTail ? 'Key 有效' : revoked ? '已撤销' : '未生成'}</span>${icon('chevron')}</summary>
+        <div class="stack">
+          <div class="toolbar"><strong>客户端 Key</strong>
+          ${keyTail ? `<span class="mono">•••• ${escape(keyTail)}</span>` + button('轮换 Key','rotate-key') + button('撤销 Key','revoke-key') : button('生成演示 Key','generate-key',{primary:true})}</div>
+          <div class="panel-head"><strong>Base URL</strong>${button('复制地址','copy-config',{value:'access-url',symbol:'copy'})}</div>
+          <pre id="access-url">https://modelcheck.example.com/v1</pre>
+          <div class="panel-head"><strong>Codex 配置示例</strong>${button('复制配置','copy-config',{value:'access-example',symbol:'copy'})}</div>
+          <pre id="access-example">model = "${escape(sampleModel)}"
+model_provider = "modelcheck"
+
+[model_providers.modelcheck]
+name = "ModelCheck"
+base_url = "https://modelcheck.example.com/v1"
+model_catalog_url = "https://modelcheck.example.com/v1/models"
+env_key = "MODELCHECK_API_KEY"
+wire_api = "responses"
+supports_websockets = false</pre>
+          <small>请将示例地址替换为工作台的实际地址。Chat Completions 客户端使用相同的 Base URL 和 Key。</small>
+          <div>${button('查看接入接口', 'connection', {symbol:'arrow'})}</div>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function filterChoices(input, selector) {
+    const search = () => {
+      const query = input.value.trim().toLowerCase();
+      const items = [...document.querySelectorAll(selector)];
+      for (const item of items) item.hidden = !item.dataset.search.toLowerCase().includes(query);
+      document.querySelector('#no-match').hidden = items.some(item => !item.hidden);
+    };
+    input.addEventListener('input', search);
+    input.focus();
+  }
+
+  function chooseModel() {
+    const hasGroups = demo.stations.some(s => s.groups.length);
+    const models = candidates.filter(model => !routeFor(model) &&
+      demo.stations.some(s => s.groups.some(group => supports(s.name,group,model))));
+    const empty = hasGroups ? '所有可用模型都已配置路由。' : '请先导入中转站及分组。';
+    showDialog('添加路由', `<div class="route-editor">
+      ${models.length ? `<div><label class="field">选择模型<input type="search" id="route-model" placeholder="搜索未配置路由的模型"></label>
+        <div class="model-results">${models.map(model => `<button type="button" class="btn" data-management="select-model" data-search="${escape(model)}" data-value="${escape(model)}">${escape(model)}${icon('chevron')}</button>`).join('')}</div>
+        <p id="no-match" class="empty" hidden>没有符合条件的模型。</p></div>` :
+        `<div class="empty">${empty}<br>${button('前往中转站','goto-stations',{symbol:'arrow'})}</div>`}
+      <footer>${button('取消','dismiss')}</footer></div>`);
+    if (models.length) filterChoices(document.querySelector('#route-model'), '.model-results button');
+  }
+
+  function eligibleGroups(model) {
+    return directoryGroups(model, Infinity, true, 'all').filter(g => g.reviews.length && supports(g.station,g.group,model))
+      .sort((a,b) => (a.rankRate ?? Infinity) - (b.rankRate ?? Infinity) || a.station.localeCompare(b.station,'zh') || a.group.localeCompare(b.group,'zh'));
+  }
+
+  function editRoute(model) {
+    const route = routeFor(model);
+    const choices = eligibleGroups(model);
+    const rate = value => value === null ? '—' : value.toLocaleString('zh-CN',{maximumFractionDigits:8}) + '×';
+    const rows = choices.map((g,i) => {
+      const current = route?.station === g.station && route.group === g.group;
+      return `<label class="route-choice" data-search="${escape(routeLabel(g))}">
+        <input type="radio" name="target" value="${i}" ${current ? 'disabled' : ''}>
+        <b>${escape(routeLabel(g))} ${current ? '<small>当前分组</small>' : ''}</b>
+        <span data-caption="历史实际倍率">${rate(g.actual)}</span>
+        <span data-caption="官方声明倍率">${rate(g.listed)}</span>
+        <span data-caption="首字耗时">${firstCharSummary(g.records).mean}</span>
+        <span data-caption="输出速度">${speedSummary(g.records).label}</span>
+      </label>`;
+    }).join('');
+    const other = choices.some(g => route?.station !== g.station || route.group !== g.group);
+    showDialog(route ? '修改路由' : '添加路由', `<form class="route-editor">
+      <div class="route-target"><div><small>模型</small><b class="mono">${escape(model)}</b>
+      ${route ? `<small>当前分组　${escape(routeLabel(route))}</small>` : ''}</div>
+      ${route ? '' : button('重新选择','add-route')}</div>
+      <div><div class="panel-head"><h3>目标分组</h3><small>全部历史 · 仅显示已过关分组</small></div>
+      ${rows ? `<input id="route-search" type="search" aria-label="搜索中转站或分组" placeholder="搜索中转站或分组">
+        <div class="route-choices"><div class="route-choice"><i></i>中转站 / 分组<span>历史实际倍率</span><span>官方声明倍率</span><span>首字耗时</span><span>输出速度</span></div>
+        ${rows}<p id="no-match" class="empty" hidden>没有匹配的过关分组。</p></div>
+        <small class="rate-note">按历史实际倍率从低到高排列，缺少样本时按中转站声明的分组倍率排序。</small>` : ''}
+      ${other ? '' : `<div class="empty"><h3>${rows ? '暂无其他过关分组' : '暂无过关分组'}</h3>
+        <p>为这个模型生成检测作品，判定过关后即可选择分组。</p>
+        ${button('去检测','detect-route',{value:model,symbol:'arrow'})}</div>`}</div>
+      ${route ? '<small>保存后，新请求使用新分组，已开始的请求继续由原分组处理。</small>' : ''}
+      <footer>${button('取消','dismiss')}<button type="submit" class="btn primary" disabled>保存路由</button></footer>
+    </form>`);
+    const form = document.querySelector('form.route-editor');
+    const save = form.querySelector('[type=submit]');
+    if (rows) {
+      const search = form.querySelector('#route-search');
+      filterChoices(search, '.route-choice[data-search]');
+      search.addEventListener('input', () => {
+        const selected = form.querySelector(':checked');
+        if (selected?.closest('label').hidden) { selected.checked = false; save.disabled = true; }
+      });
+    }
+    form.onchange = () => { save.disabled = !form.querySelector(':checked'); };
+    form.onsubmit = event => {
+      event.preventDefault();
+      const chosen = choices[new FormData(form).get('target')];
+      if (!chosen || save.disabled) return;
+      const {station,group} = chosen;
+      if (route) Object.assign(route,{station,group});
+      else demo.routes.push({model,station,group});
+      window.focusModel = model;
+      if (!state().keyTail && !state().revoked) state().openAccess = true;
+      finish(route ? '已修改模型路由' : '已添加模型路由');
+    };
+  }
+
+  function visitDetection(model, editing) {
+    const route = routeFor(model);
+    const y = window.scrollY;
+    const focus = window.focusModel;
+    const expanded = document.querySelector('.route-access').open;
+    const resume = () => {
+      window.focusModel = focus;
+      state().openAccess = expanded;
+      state().resuming = true;
+      window.navigate('routes');
+      state().resuming = false;
+      window.scrollTo(0,y);
+      if (editing) editRoute(model);
+      else [...document.querySelectorAll('[data-management="retest-route"]')].find(el => el.dataset.value === model)?.focus({preventScroll:true});
+    };
+    if (editing) window.openRouteDetectionChooser(model,resume,route?'返回修改路由':'返回添加路由');
+    else if (route) window.openDetectionTarget(route,resume,'返回模型与接入');
+  }
+
+
+  function connection() {
+    window.showDialog('接入配置示例', `<div class="stack">
+      <p>将 Base URL 换成工作台的实际地址，并填入生成的客户端 Key。模型须已保存路由。</p>
+      <label class="field">Base URL<input class="mono" value="https://modelcheck.example.com/v1" readonly></label>
+      <label class="field">模型目录<input class="mono" value="GET /v1/models" readonly></label>
+      <div class="table-wrap"><table><thead><tr><th scope="col">客户端</th><th scope="col">请求接口</th></tr></thead><tbody>
+        <tr><td>Codex CLI（Responses）</td><td class="mono">POST /v1/responses</td></tr>
+        <tr><td>Chat Completions</td><td class="mono">POST /v1/chat/completions</td></tr>
+      </tbody></table></div>
+    </div>`);
+  }
+
+  function generateKey() {
+    const suffix = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('');
+    state().keyTail = suffix.slice(-4);
+    state().revoked = false;
+    window.render();
+    window.showDialog('复制演示 Key', `<div class="stack">
+      <p>演示 Key 仅在此处显示一次，仅供预览。</p>
+      <label class="field">演示 Key<input class="mono" id="management-key" value="mc-demo-${suffix}" readonly></label>
+      <div class="toolbar">${button('复制 Key', 'copy-key', { primary: true, symbol: 'copy' })}${button('完成', 'dismiss')}</div>
+    </div>`);
+    const field = document.getElementById('management-key');
+    field?.closest('dialog')?.addEventListener('close', () => field.remove(), { once: true });
+  }
+
+  async function copyKey() {
+    const field = document.getElementById('management-key');
+    if (!field) return;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      window.notify('已复制演示 Key');
+    } catch {
+      field.select();
+      window.notify(document.execCommand('copy') ? '已复制演示 Key' : '已选中演示 Key，请手动复制');
+    }
+  }
+
+  function stationsPage() {
+    const { stations } = window.demo;
+    const batch = state().batch;
+    return `<div class="stack">
+      <div class="toolbar">${button('下载浏览器扩展','preview-extension')}${button('立即更新','sync-all',{disabled:!stations.length || state().running})}${button('导入中转站','import-station',{primary:true,symbol:'plus'})}</div>
+      ${state().running ? '<p class="panel">正在更新站点… <progress></progress></p>' : batch ? `<details class="panel" id="preview-batch-details" ${batch.failed?'open':''}><summary>最近批量更新 · ${batch.at} · ${batch.failed} 项待处理</summary><div class="toolbar" role="group" aria-label="筛选更新结果"><button class="btn" type="button" data-batch-filter="all" aria-pressed="true">全部 ${batch.results.length}</button><button class="btn" type="button" data-batch-filter="actionable" aria-pressed="false">待处理 ${batch.failed}</button><button class="btn" type="button" data-batch-filter="changes" aria-pressed="false">有变化 ${batch.results.length-batch.failed}</button></div>${batch.results.map(r=>`<p data-batch-result="${r.error?'actionable':'changes'}" class="${r.error?'warn':'good'}">${escape(r.name)} · ${r.error||'配置已更新'}</p>`).join('')}</details>` : ''}
+      <section class="panel preview-stations"><div class="panel-head"><h2>上游站点 · ${stations.length}</h2>
+      <div class="toolbar"><input type="search" placeholder="搜索站点名称或域名" id="preview-search"><select id="preview-egress"><option value="">全部出站方式</option><option>直连</option><option>已绑定代理</option></select></div></div>
+      ${stations.length ? `<table><thead><tr><th>站点</th><th>可用分组</th><th>出站方式</th><th>批次结果</th><th>操作</th></tr></thead><tbody>
+      ${stations.map((station,i)=>{
+        const result=batch?.results.find(r=>r.name===station.name);
+        const mode=station.use_upstream_proxy?'已绑定代理':'直连';
+        const website=station.official_url||state().stationDetails.get(station.name)?.url;
+        return `<tr data-mode="${mode}"><td data-label="站点"><a href="${escape(website||'#')}" target="_blank" rel="noopener noreferrer"><strong>${escape(station.name)}</strong></a><br><small>${escape(website?new URL(website).host:'')}</small></td>
+        <td data-label="可用分组">${station.groups.length} / ${station.groups.length}</td><td data-label="出站方式">${mode}</td>
+        <td data-label="批次结果">${result?result.error?'更新失败':'已更新':'—'}</td><td><div class="toolbar">${button('同步','sync-station',{value:station.name})}${button('设置','station-settings',{value:station.name})}</div></td></tr>`;
+      }).join('')}</tbody></table><p class="empty" id="preview-station-empty" hidden>没有匹配的站点。<br><button class="btn" data-management="reset-station-filters">清空筛选</button></p>`:'<p class="empty">安装浏览器扩展，导入第一个中转站。</p>'}</section></div>`;
+  }
+
+  const filterStations=event=>{
+    if(event.target.matches('[data-batch-filter]')){
+      const filter=event.target.dataset.batchFilter;
+      for(const button of document.querySelectorAll('[data-batch-filter]'))button.setAttribute('aria-pressed',String(button===event.target));
+      for(const result of document.querySelectorAll('[data-batch-result]'))result.hidden=filter!=='all'&&result.dataset.batchResult!==filter;
+      return;
+    }
+    if(!['preview-search','preview-egress'].includes(event.target.id))return;
+    const q=document.getElementById('preview-search').value.toLowerCase();
+    const mode=document.getElementById('preview-egress').value;
+    let visible=0;
+    for(const row of document.querySelectorAll('.preview-stations tr[data-mode]')){
+      const match=row.cells[0].textContent.toLowerCase().includes(q)&&(!mode||row.dataset.mode===mode);
+      row.style.display=match?'':'none';
+      if(match)visible++;
+    }
+    const empty=document.getElementById('preview-station-empty');
+    if(empty)empty.hidden=visible>0;
+  };
+  document.addEventListener('input',filterStations);
+  document.addEventListener('change',filterStations);
+
+  function importStation() {
+    window.showDialog('导入中转站', `<form class="stack" data-management-form="read-station">
+      <label class="field">站点名称<input name="name" placeholder="例如 演示中转站" required maxlength="60"></label>
+      <label class="field">站点地址<input name="url" type="url" placeholder="https://relay.example.com" required></label>
+      <p class="muted">原型使用演示分组，填写的地址仅用于页面展示。</p>
+      <p class="muted" data-management-error role="alert" hidden></p>
+      <div class="toolbar"><button class="btn primary" type="submit">读取演示分组</button></div>
+    </form>`);
+  }
+
+  function previewImport(name, url) {
+    window.showDialog('确认导入分组', `<form class="stack" data-management-form="import-station">
+      <input type="hidden" name="name" value="${escape(name)}"><input type="hidden" name="url" value="${escape(url)}">
+      <div><strong>${escape(name)}</strong><div class="mono muted">${escape(url)}</div></div>
+      <fieldset class="field"><legend>选择要导入的分组</legend>
+        <label><input type="checkbox" name="groups" value="Codex 专用" checked> Codex 专用</label>
+        <label><input type="checkbox" name="groups" value="默认分组" checked> 默认分组</label>
+      </fieldset>
+      <p class="muted" data-management-error role="alert" hidden></p>
+      <div class="toolbar">${button('返回修改', 'back-import')}<button class="btn primary" type="submit">确认导入</button></div>
+    </form>`);
+  }
+
+  function stationSettings(name) {
+    const station = stationFor(name);
+    if (!station) return;
+    window.showDialog(name+' · 站点设置', `<div class="station-preview stack">
+      <h3>连接设置</h3>
+      <div class="settings-card"><h3>代理绑定</h3><p class="muted">当前出站 · ${station.use_upstream_proxy?'已绑定代理':'直连'}</p><input type="search" placeholder="搜索代理节点名称或地址"><div class="toolbar"><button class="btn" data-management="preview-proxy">选择直连或代理节点</button><button class="btn" data-management="preview-probe">测速节点</button></div><p class="muted">保存后对该站点全部分组的新请求生效，代理失败不会回退直连。</p></div>
+    </div>`);
+  }
+
+  function syncStations(stations, batch = false) {
+    const details = state().stationDetails;
+    const makeFail = window.demo.scenario === 'failure' ? window.demo.stations[0] : undefined;
+    const at = absoluteTime(Date.now());
+    const results = stations.map(station => {
+      const previous = details.get(station.name);
+      const error = station === makeFail && !previous ? '上游返回 HTTP 429，请稍后重试。' : '';
+      details.set(station.name, { ...previous, error, at });
+      return { name: station.name, groups: station.groups.length, error };
+    });
+    const failureCount = results.filter(result => result.error).length;
+    if(batch){
+      state().running=false;
+      state().batch={at,results,failed:failureCount};
+      window.render();
+      return;
+    }
+    window.render();
+    window.showDialog('同步结果', `<div class="stack">
+      <p>${results.length - failureCount} 个站点已同步，${failureCount} 个失败。失败站点保留原配置。</p>
+      <div class="table-wrap"><table><thead><tr><th scope="col">站点</th><th scope="col">结果</th></tr></thead>
+      <tbody>${results.map(result => `<tr><td>${escape(result.name)}</td><td>${result.error ? `<span class="tag warn">失败</span> ${escape(result.error)}` : `<span class="tag good">已同步</span> ${result.groups} 个分组`}</td></tr>`).join('')}</tbody></table></div>
+      <div class="toolbar">${button('完成', 'dismiss', { primary: true })}</div>
+    </div>`);
+  }
+
+  function finish(message) {
+    window.closeDialog();
+    window.render();
+    window.notify(message);
+  }
+
+  const adminMenu = document.getElementById('admin-menu');
+  document.addEventListener('click', event => {
+    if (adminMenu.open && !adminMenu.contains(event.target)) adminMenu.open = false;
+    const control = event.target.closest('[data-management]');
+    if (!control) return;
+    const { management: action, value } = control.dataset;
+    switch (action) {
+      case 'workspace-settings':
+        adminMenu.open = false;
+        window.showDialog('工作台设置', `<div class="workspace-settings-preview">
+          <p class="node-id">node-a · 节点 ID 01234567</p>
+          <section class="settings-card">
+            <div class="settings-card-head"><div><h3>节点代理</h3><p>配置当前节点连接上游时使用的 HTTP 代理。</p></div><span class="glyph">↗</span></div>
+            <div class="settings-fields"><label>主机或 IP<input type="text" placeholder="127.0.0.1 或 proxy.example.com"></label><label>端口<input type="text" inputmode="numeric" placeholder="7890"><small class="settings-help">1–65535 的整数</small></label></div>
+            <p class="settings-help">支持 IPv4、IPv6 和域名。仅支持无认证 HTTP 代理。留空可清除代理地址。</p>
+            <p class="settings-help">保存前的导入和预探测仍直连，检测生成按站点开关选择。</p>
+          </section>
+          <section class="settings-card">
+            <div class="settings-card-head"><div><h3>检测生成时限</h3><p>仅影响保存后开始的检测生成任务。</p></div><span class="glyph">◷</span></div>
+            <div class="settings-fields timeouts"><label>总时限<input type="number" min="1" max="60" value="10"></label><label>连续无流时限<input type="number" min="10" max="600" value="120"></label></div>
+            <p class="settings-help">时限单位分别为分钟和秒。心跳会重置无流计时。</p>
+          </section>
+          <div class="toolbar"><button class="btn primary" type="button" data-management="save-workspace-settings">保存</button></div>
+        </div>`);
+        break;
+      case 'save-workspace-settings':
+        window.closeDialog();
+        notify('工作台设置已保存（原型演示）');
+        break;
+      case 'logout':
+        adminMenu.open = false;
+        notify('演示环境中未执行退出登录');
+        break;
+      case 'goto-stations': window.navigate('stations'); break;
+      case 'first-access': state().openAccess = true; window.focusModel = ''; window.navigate('routes'); document.querySelector('.route-access summary').focus(); break;
+      case 'goto-routes':
+      case 'focus-route':
+        window.closeDialog();
+        window.focusModel = value ?? '';
+        window.navigate('routes');
+        break;
+      case 'retest-route': visitDetection(value,false); break;
+      case 'detect-route': visitDetection(value,true); break;
+      case 'add-route': chooseModel(); break;
+      case 'select-model':
+      case 'edit-route': editRoute(value); break;
+      case 'copy-config': {
+        const field = document.getElementById(value);
+        navigator.clipboard?.writeText(field.textContent).then(() => notify('已复制'), () => notify('请手动复制选中的内容'));
+        window.getSelection().selectAllChildren(field);
+        break;
+      }
+      case 'confirm-remove-route':
+        window.showDialog('删除路由', `<div class="route-delete stack"><p>确认删除 <strong class="mono">${escape(value)}</strong> 到「${escape(routeLabel(routeFor(value)))}」的路由？</p><p class="muted">该模型将从客户端模型目录移除。新请求将返回未配置路由，已开始的请求不受影响。</p><footer>${button('取消','dismiss')}${button('确认删除','remove-route',{value,primary:true})}</footer></div>`);
+        break;
+      case 'remove-route': {
+        const index = window.demo.routes.findIndex(route => route.model === value);
+        if (index >= 0) window.demo.routes.splice(index, 1);
+        if (!requestReturn) window.focusModel = '';
+        finish('已删除模型路由');
+        break;
+      }
+      case 'connection': connection(); break;
+      case 'password':
+        adminMenu.open = false;
+        window.showDialog('修改访问密码', `<form class="stack" data-management-form="password">
+          <label class="field">当前密码<input name="current" type="password" autocomplete="current-password" required></label>
+          <label class="field">新密码<input name="next" type="password" autocomplete="new-password" required></label>
+          <div class="toolbar"><button class="btn primary" type="submit">保存</button></div>
+        </form>`);
+        break;
+      case 'generate-key': generateKey(); break;
+      case 'rotate-key':
+      case 'revoke-key': {
+        const rotating = action === 'rotate-key';
+        window.showDialog(rotating ? '轮换客户端 Key' : '撤销客户端 Key', `<div class="stack"><p>确认后，旧 Key 将无法用于新的请求。${rotating ? '请将新 Key 更新到客户端。' : '需要接入时可以重新生成 Key。'}</p><div class="toolbar">${button('取消', 'dismiss')}${button(rotating ? '确认轮换' : '确认撤销', rotating ? 'generate-key' : 'confirm-revoke-key', { primary: true })}</div></div>`);
+        break;
+      }
+      case 'confirm-revoke-key':
+        state().keyTail = '';
+        state().revoked = true;
+        finish('已撤销演示 Key');
+        break;
+      case 'copy-key': copyKey(); break;
+      case 'import-station': importStation(); break;
+      case 'back-import': {
+        const previous = new FormData(control.closest('form'));
+        importStation();
+        const form = document.querySelector('[data-management-form="read-station"]');
+        form.elements.name.value = previous.get('name');
+        form.elements.url.value = previous.get('url');
+        break;
+      }
+      case 'station-settings': stationSettings(value); break;
+      case 'reset-station-filters':
+        document.getElementById('preview-search').value='';
+        document.getElementById('preview-egress').value='';
+        filterStations({target:{id:'preview-search'}});
+        break;
+      case 'sync-station': {
+        const station = stationFor(value);
+        if (station) syncStations([station]);
+        break;
+      }
+      case 'preview-extension': window.notify('正式页面提供扩展下载'); break;
+      case 'preview-proxy': case 'preview-probe': window.notify('正式页面可选择代理并测速'); break;
+      case 'sync-all': {
+        const demo=window.demo;
+        state().running=true;
+        window.render();
+        setTimeout(()=>{if(demo===window.demo) syncStations(demo.stations,true)},900);
+        break;
+      }
+      case 'dismiss': window.closeDialog(); break;
+    }
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && adminMenu.open && !document.querySelector('dialog[open]')) {
+      adminMenu.open = false;
+      document.getElementById('admin-menu-toggle').focus();
+    }
+  });
+
+  document.addEventListener('submit', event => {
+    const form = event.target;
+    const action = form.dataset.managementForm;
+    if (!action) return;
+    event.preventDefault();
+    const data = new FormData(form);
+    if (action === 'password') {
+      window.closeDialog();
+      window.notify('已保存访问密码');
+      return;
+    }
+    if (action === 'default-model') {
+      window.closeDialog();
+      window.notify(`默认检测模型已设为 ${data.get('model')}`);
+      return;
+    }
+    const name = data.get('name').trim();
+    const url = new URL(data.get('url'));
+    const groups = data.getAll('groups');
+    const error = form.querySelector('[data-management-error]');
+    let problem = '';
+    if (!name) problem = '请输入站点名称。';
+    else if (url.protocol !== 'https:') problem = '请输入 HTTPS 站点地址。';
+    else if (stationFor(name)) problem = '站点名称已存在。请修改名称或同步原站点。';
+    else if (action === 'import-station' && !groups.length) problem = '请至少选择一个分组。';
+    if (problem) {
+      error.textContent = problem;
+      error.hidden = false;
+    } else if (action === 'read-station') {
+      previewImport(name, url.href);
+    } else {
+      window.demo.stations.push({ name, groups });
+      state().stationDetails.set(name, { url: url.href, at: absoluteTime(Date.now()) });
+      finish(`已导入 ${groups.length} 个分组`);
+    }
+  });
+
+  window.managementPage = managementPage;
+})();
+
+</script>
+<script src="detection.js"></script>
+<script>
+window.addEventListener('hashchange', () => {
+ if (['#routes','#routes-empty','#routes-alerts','#groups'].includes(location.hash)) location.reload();
+});
+if(location.hash==='#groups')currentPage='groups';
+if(location.hash==='#detection')currentPage='groups';
+if(['#routes','#routes-empty','#routes-alerts'].includes(location.hash)){
+ currentPage='routes';
+ if(location.hash==='#routes-empty')demo.routes=[];
+ if(location.hash==='#routes-alerts'){
+  demo.routes[0].station='云帆 API';
+  demo.routes[0].group='通用组';
+  demo.routes.push({model:'gpt-5.1',station:'北辰 AI',group:'已下架组'});
+ }
+}
+render();
+</script>
+</body></html>

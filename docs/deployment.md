@@ -1,0 +1,306 @@
+# 构建与部署 ModelCheck
+
+开发验收请先按 [ECS2 统一测试环境](test-environment.md) 部署候选版本。下文的本机和远端部署脚本会操作其他服务。
+
+## 公开仓库中的部署配置边界
+
+个人域名、远端主机名、DNS 目标、部署目录、服务端口、证书目录、数据库名称和凭据目录属于私有部署配置，不写入仓库，统一通过 `deploy/config.example.env` 中的环境变量或私有配置文件提供。浏览器扩展下载时按当前工作台来源生成精确的 `externally_connectable` 和后台来源白名单，也可通过 `MODELCHECK_EXTENSION_WORKSPACE_ORIGINS` 显式指定多个来源。
+
+## 敏感信息检查
+
+本地钩子仅在明确安装的工作树生效，不修改全局配置。使用 Git、Bash、Python 3.9+ 和 Gitleaks 8.30.1。安装脚本在缺少 CLI 时使用 curl 和 tar 下载官方发布包，核对固定 SHA-256 后安装到 `~/.local/bin`，支持 Linux 和 macOS 的 x64/arm64。已有不同版本、钩子或配置冲突时停止，不覆盖。
+
+```bash
+# 在项目根目录选择一种安装方式
+./scripts/install-security-hooks.sh             # 公共规则，启用 pre-commit 和 commit-msg
+# ./scripts/install-security-hooks.sh --private  # 公共规则 + 必需的本机私有规则
+# ./scripts/install-security-hooks.sh --tool-only  # 仅安装扫描工具（不修改 Git）
+```
+
+如需私有检查，先在仓库外创建 `${XDG_CONFIG_HOME:-$HOME/.config}/modelcheck/sensitive-patterns.json`，仅本人可读写（0600）。格式为非空 JSON 字符串数组，例如 `["private-host.example.invalid"]`。只填需要拦截的非凭据标识，**不要将真实密钥或密码存成匹配规则**。按字面值检查路径、内容和提交说明；配置后缺失、损坏或权限不符都会阻止检查通过。通过 `git config --get core.hooksPath` 在本机核对 `.githooks`，检查输出应显示已加载的规则类型。`./scripts/install-security-hooks.sh --uninstall` 仅移除本工具添加的当前工作树设置，保留私有文件和工具；切换模式时先卸载再安装。
+
+| 命令 | 范围 |
+| --- | --- |
+| `./scripts/check-sensitive.sh staged` | 直接读取暂存区新增和变更的完整文件，不读取未暂存版本 |
+| `./scripts/check-sensitive.sh working` | 检查当前受控文件及未忽略的新文件，含已跟踪的个人记录 |
+| `./scripts/check-sensitive.sh range <base> <head>` | 扫描 `base..head` 每次提交涉及的新文件版本和说明，包括后来删除的内容；首次提交用 40 个零作为 base，要求完整历史 |
+| `./scripts/check-sensitive.sh snapshot <目录>` | 检查目录中所有普通文件，含隐藏文件；拒绝 Git 元数据和符号链接 |
+
+发布前从已启用私有规则的工作树运行 `snapshot` 检查候选目录，不把私有规则复制进候选。新增个人日志及索引默认忽略，既有跟踪状态不变；公开快照只保留公共工作区索引模板。单独复核图片、二进制、临时包、Issue 和 PR；扫描不能保证识别未知格式或替代人工复核。CI 只执行公共规则，不能撤回已推送的数据。
+
+检查返回 0 表示通过、1 表示命中、2 表示工具或输入异常。输出包含规则和定位信息，不输出命中原文。异常或命中时停止提交，核实、脱敏并重新检查。真实凭据曾公开时先吊销或轮换，再单独评估历史处理。仅对已验证的公开扩展公钥、模拟请求编号及合成测试夹具使用 `scripts/reviewed-lines.json` 中的文件、规则和去除首尾空白后的单行 SHA-256 精确例外。不要对整个目录放行。可运行 `python3 -I scripts/test_check_sensitive.py` 在临时仓库验证拦截逻辑。
+
+## 构建
+
+在项目根目录用 Go 1.25.7 或更高版本运行测试并构建 Linux amd64 可执行文件。
+
+```bash
+go test ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/modelcheck
+```
+
+## 使用部署脚本
+
+本机、远端服务收到停止信号后，最多等待 3 秒让进行中的 HTTP 请求结束，随后标记服务停止并强制关闭剩余连接。服务额外等待最多 20 秒让中转请求保存结束状态，再执行数据库清理。首次升级仍按旧程序的期限停机。后台清理和启动健康检查另计，systemd 的外层停止期限保持不变。
+
+`deploy-local.sh` 和 `deploy-ecs2.sh` 的 `--check`、`--deploy`、`--rollback` 都向标准错误输出当前阶段、各阶段耗时和总耗时（毫秒，使用 GNU date）。失败时可查看失败阶段和自动回滚耗时。ECS2 本地总耗时已包含上传和远端执行，远端另列接收解包耗时与升级脚本明细，排查时无需相加。
+
+已配置好 Linux amd64 本地入口时，可使用[本地部署脚本](../deploy/deploy-local.sh)。脚本只提供 `--check`、`--deploy` 和 `--rollback`。`--check` 要求当前用户的 `modelcheck.service` 和 `${MODELCHECK_LOCAL_TUNNEL_SERVICE}` 正在运行，并且不会停止或启动服务。部署和回滚由操作者明确运行，操作期间保持 `${MODELCHECK_LOCAL_TUNNEL_SERVICE}` 运行。脚本需要 Go、Bash、curl、flock、systemctl、ss、pgrep、sha256sum 和 install，无需 sudo。
+
+脚本从服务单元配置定位程序，并核对配置指定的数据库。程序可以安装在 `~/.local/bin/modelcheck` 等位置。部署锁、临时构建目录和旧程序留存副本放在程序所在目录。
+
+先复制 `deploy/config.example.env` 到私有配置文件（例如 `$XDG_CONFIG_HOME/modelcheck/deploy.env`）并填写远端主机、域名、目录、端口、证书目录和凭据目录。脚本以 Bash 加载该文件，请仅使用自己控制的文件并限制读取权限。无配置文件时也可直接导出同名环境变量；两者同时存在时以文件中的赋值为准。配置文件不应提交到仓库。可用 `MODELCHECK_DEPLOY_CONFIG` 指定其他路径。手动执行下文引用变量的命令前，先运行 `source deploy/load-config.sh`。
+
+远端打包使用 `MODELCHECK_REMOTE_WORK_ROOT` 指定已存在的绝对目录，路径各段仅用英文字母、数字、点、下划线、加号或短横线，不含 `.` 或 `..` 相对路径段。
+
+本机脚本使用 `MODELCHECK_LOCAL_PORT` 和 `MODELCHECK_LOCAL_TUNNEL_SERVICE` 核对端口及依赖服务。在项目根目录运行以下命令。
+
+```bash
+./deploy/deploy-local.sh --check
+./deploy/deploy-local.sh --deploy
+./deploy/deploy-local.sh --rollback
+```
+
+`--deploy` 会构建当前工作区，包含尚未提交的改动，当前服务健康时保存该版本后再替换程序。本机服务已停止或失败时也可直接执行 `--deploy`，沿用已校验的健康回滚记录。若没有记录且部署失败，只恢复原文件并保持停机。`--rollback` 安装最近一次部署前保存的健康版本。程序版本只在健康检查通过后记为可回滚版本。具体步骤见[部署与回滚操作手册](billing-upgrade.md)。
+
+共库模式下，应用启动可能执行数据库迁移。迁移保留旧版所需的字段和表，使程序回滚后仍可读写数据库。部署脚本不备份或恢复数据库。
+
+## 部署 ECS2 的 MC 入口
+
+[部署脚本](../deploy/deploy-ecs2.sh) 通过 SSH 只管理 ECS2 主机。脚本使用 `MODELCHECK_REMOTE_HOST` 和 `MODELCHECK_REMOTE_USER` 连接远端，远端需要 root 权限。本地需要 Go、Bash、tar、sha256sum、awk 和 SSH。进入项目根目录执行以下命令。
+
+远端部署停止应用后仅检查配置指定的应用端口与旧端口，独立验收端口不在检查范围内。
+
+```bash
+./deploy/deploy-ecs2.sh --check
+./deploy/deploy-ecs2.sh --deploy
+./deploy/deploy-ecs2.sh --rollback
+```
+
+远端可独立部署。`--deploy` 会在一次操作中停用并归档旧服务、切换至 MC 服务，并在候选检查失败时恢复上一个健康 MC 版本。`--rollback` 回退 MC 程序，同时保持当前 MC 站点布局。
+
+如需迁移旧站点，应先核实私有配置中的服务、站点与证书，再执行升级。
+
+候选启动失败时 ECS2 脚本自动恢复 MC 健康版本和部署前的旧服务状态。若恢复版本未通过健康检查，MC 服务保持停止。用 `ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_MC_SERVICE" -n 100 --no-pager` 查看日志。
+
+## 准备数据库配置
+
+为本地开发准备独立的 MySQL 数据库，在私有配置目录中创建以下文件。
+
+| 文件 | 内容 |
+| --- | --- |
+| `mysql.json` | 含连接参数和预期目标 `expected_target` 的 JSON 对象，见下文。应用账户需要目标库的库级 `CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES` 权限。 |
+| `access-password` | 初始化共享工作台密码时读取。首次升级时，先从持有正确初始密码的入口启动。后续在工作台修改密码。 |
+| `master-key` | 32 字节随机数的十六进制编码。仅为全新数据库生成，例如使用 `openssl rand -hex 32`。 |
+| `node-id` | 正常启动时自动生成的节点标识。可写的 `config-dir` 直接保存该文件；systemd 部署通过 `LoadCredential` 传入持久源文件。重启和升级时保留。 |
+
+每个 ModelCheck 节点的 `config-dir` 应单独保存。本机部署脚本从 `modelcheck.service` 的 `-config-dir` 参数读取配置目录，并在该目录中核对数据库配置、主密钥和节点 ID。首次单独安装服务时，在启动前于 `$MODELCHECK_CONFIG_DIR` 创建该文件；可运行以下命令生成 16 字节随机 ID。
+
+工作台设置中的上游代理地址和站点开关保存在共享 MySQL，并按此节点 ID 隔离。部署服务无需新增代理配置文件或 systemd 凭据。每个运行节点必须能连接自己工作台设置中填写的代理地址；升级创建的代理配置表由服务启动时初始化，数据库账户需保留上文列出的库级权限。
+
+```bash
+openssl rand -hex 16 > $MODELCHECK_CONFIG_DIR/node-id
+chmod 600 $MODELCHECK_CONFIG_DIR/node-id
+```
+
+若将可写的本机配置目录复制到新节点，先从新节点的副本中删除旧 `node-id`，再启动服务以生成新标识。
+
+```bash
+rm /path/to/copied-private-config/node-id
+```
+
+systemd 服务从 `LoadCredential` 源文件读取节点 ID，不能在只读凭据目录里生成新 ID。复制 systemd 配置目录后，应先在新节点的持久源文件中生成新 ID，再启动服务。
+
+```bash
+set -euo pipefail
+node_id_tmp=$(mktemp $MODELCHECK_CONFIG_DIR/node-id.XXXXXXXX)
+openssl rand -hex 16 > "$node_id_tmp"
+chmod 600 "$node_id_tmp"
+mv -T "$node_id_tmp" $MODELCHECK_CONFIG_DIR/node-id
+```
+
+### 登记数据库身份
+
+首次登记数据库身份时，在可信的数据库主机上用**工作台的 MySQL 账户**连到指定库，执行只读查询 `SELECT @@server_uuid, DATABASE(), CURRENT_USER();`。把这三项结果填入 `expected_target`。在该库首次登记时，用 `openssl rand -hex 16` 生成一个独立的 `database_id`。接入已有库的其他入口从原配置取得这四项预期值和原 `master-key`。保留这些值作为核对依据，修改 socket 或连接参数时沿用。
+
+```json
+{
+  "unix_socket": "/path/to/db/mysql.sock",
+  "database": "example_database",
+  "user": "example_user",
+  "password": "<数据库密码>",
+  "expected_target": {
+    "server_uuid": "<查询返回的服务器 UUID>",
+    "database": "example_database",
+    "account": "example_user@localhost",
+    "database_id": "<首次登记时生成的 32 位小写十六进制值>"
+  }
+}
+```
+
+在独立测试库首次登记，或升级已有库并已停止旧服务时，从可信入口运行以下命令。
+
+```bash
+./modelcheck -config-dir /path/to/private-config -init-db-identity
+```
+
+登记会核对服务器、库名和授权账户，取得数据库初始化锁，用主密钥逐条核验旧库的站点 Key、分组 Key、中转站会话、待确认的 Key 及 New API 管理令牌，再写入单行数据库身份和校验密文。空库和仅含旧版明文的库以本次登记的密钥建立校验依据。重复执行会核对已有记录。备份时保留身份表、私有配置和原主密钥。
+
+### 通过 SSH 接入已有数据库
+
+本地通过 SSH 连接配置的远端主机时，先在可信端核实 MySQL socket 路径（可查询 `SELECT @@socket;`）。以下示例在当前用户的私有目录创建转发 socket。完成后保持此 SSH 会话运行。
+
+```bash
+install -d -m 700 "$XDG_RUNTIME_DIR/modelcheck"
+ssh -NT -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 \
+  -L "$XDG_RUNTIME_DIR/modelcheck/mysql.sock:$MODELCHECK_REMOTE_MYSQL_SOCKET" "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}"
+```
+
+将本地 `mysql.json` 的 `unix_socket` 填为上述本地 socket 展开后的绝对路径。已有库继续使用首次登记时的 `expected_target` 和原 `master-key`。
+
+## 核对连接并启动
+
+在终端执行以下只读核对。已有工作台运行时也可执行。
+
+```bash
+./modelcheck -config-dir /path/to/private-config -check-db
+```
+
+Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由 systemd 收集到 journald。可在手动启动时添加 `-log-level debug|info|warn|error` 调整级别。服务日志查询方式和字段约定见[结构化日志](logging.md)。
+
+普通启动在同一条 MySQL 连接上执行相同核对，通过后才监听并初始化数据库。多个新版后端启动时依次执行迁移，每个后端在自己的工作连接上持有独立的运行锁。首次升级会将旧版遗留的未完成任务标记为失败。缺少身份记录、目标不符或无法解密校验密文时，启动日志会指明失败的核对项。
+
+```bash
+./modelcheck -listen 127.0.0.1:8769 -config-dir /path/to/private-config
+```
+
+如需一个扩展包支持多个工作台，在**运行工作台的进程**中设置 `MODELCHECK_EXTENSION_WORKSPACE_ORIGINS`（逗号分隔，包含协议和必要的端口，不允许通配符）。使用 systemd 时应在私有服务配置中设置，部署客户端的环境不会自动传给服务。变更后需重新下载并加载扩展，生成的 ZIP 包含配置的工作台地址，不应作为公开发布附件。
+
+在 HTTPS 反向代理后运行时添加 `-secure-cookie`，并让反向代理保留 `Host`、覆盖 `X-Real-IP`。
+
+## 部署配置与权限
+
+生产部署的主机、域名、反向代理、systemd 单元、应用目录、监听端口、证书目录和数据库端点均属于私有部署配置。公开仓库只保留模板和变量名，实际值由私有 `deploy.env` 或环境变量提供；公开文档不记录实例数量、网络拓扑、真实域名、主机名、目录或端口。
+
+部署脚本使用以下配置项渲染服务和反向代理模板，并执行健康检查、升级与回滚：
+
+| 配置项 | 用途 |
+| --- | --- |
+| `MODELCHECK_REMOTE_HOST`、`MODELCHECK_REMOTE_USER` | 远端连接身份 |
+| `MODELCHECK_MC_DOMAIN`、`MODELCHECK_LEGACY_DOMAIN`、`MODELCHECK_DNS_TARGET` | 工作台域名和 DNS 核验目标 |
+| `MODELCHECK_MC_APP_DIR`、`MODELCHECK_LEGACY_APP_DIR`、`MODELCHECK_CONFIG_DIR` | 应用和凭据目录 |
+| `MODELCHECK_NGINX_CONF`、`MODELCHECK_NGINX_SITE_DIR`、`MODELCHECK_CERT_DIR` | 反向代理和证书位置 |
+| `MODELCHECK_MC_PORT`、`MODELCHECK_LEGACY_PORT`、`MODELCHECK_REMOTE_MYSQL_SOCKET` | 监听端口和数据库连接端点 |
+
+`${MODELCHECK_DB_USER}@localhost` 对 `${MODELCHECK_DATABASE}` 使用库级 `CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES` 权限。库名在 MySQL `GRANT` 语句中必须转义下划线，以精确授权给目标库。当前服务运行时只使用这些权限，不授予 `GRANT OPTION`、管理级权限或 `DROP`。启动和 `-check-db` 会核对所需库级权限，缺少时会在监听 HTTP 端口前给出具体缺项。
+
+新环境或权限修复时，由管理员通过私有数据库连接执行以下授权。下面仅为示例，请替换库名和账号。数据库名中的 `\_` 用于匹配字面下划线。
+
+```sql
+GRANT CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES
+ON `example\_database`.*
+TO 'example_user'@'localhost';
+```
+
+核对授权范围可运行 `SHOW GRANTS FOR 'example_user'@'localhost';`。不要将数据库权限改为公网账户授权。MySQL 配置应只将 ${MODELCHECK_MYSQL_PORT} 和 ${MODELCHECK_MYSQL_X_PORT} 绑定到 `127.0.0.1`，并在云安全组中禁止公网访问这两个端口。可用 `ss -ltnp | grep -E ":(${MODELCHECK_MYSQL_PORT}|${MODELCHECK_MYSQL_X_PORT})\b"` 核对监听地址，并从外部网络探测远端公网地址。
+
+- `stations` 保存站点配置，`station_groups` 保存分组配置，`station_group_secrets` 保存每组 API Key 的 AES-256-GCM 密文，`station_group_models` 保存分组最近一次成功查询的模型列表。
+- `codex_relay_settings` 保存客户端 Key 的鉴权摘要。新版启动时自动创建 `codex_client_secret`，使用原主密钥以 AES-256-GCM 加密保存新生成、轮换或首次从旧配置导入的客户端 Key。两表应一起备份和恢复。只在新版入口生成或轮换的 Key 才会同时写入密文。 [查看客户端 Key](codex-cli.md#保存模型路由并获取-key)
+- `model_settings` 保存工作台的全局默认 GPT 模型。
+- `runs` 保存请求时的配置快照、时间、状态和错误信息，`run_groups` 保存分组名和倍率快照，`runs.html` 保存成功生成的完整 HTML。`run_detection` 按作品编号保存人工判断和超时标记，与作品一同备份。新版启动时自动新建 `run_generation_metrics`，按任务编号保存流式进度、耗时、正文字数、输出 Token 和失败分类，备份时一并保留。旧版可继续读写原有表，旧版受理的任务没有流式指标。
+- `$MODELCHECK_CONFIG_DIR/` 存放 MySQL 连接配置、初始访问密码、加密主密钥和节点 ID。systemd 以只读凭据将配置文件交给服务。节点 ID 用于区分共享数据库的节点设置，与每次启动生成的运行编号分开保存。复制该目录部署新节点前，需从副本删除 `node-id`。数据库备份需要安全保存此目录，以便恢复中转站 API Key 和 New API 管理令牌。
+- 各运行入口使用同一套访问控制策略，访问密码摘要和同一来源的连续失败记录保存在共享数据库。五分钟内连续输错十次后，所有入口都会限制后续尝试。通过工作台「修改访问密码」保存后，各入口的新登录均使用新密码。会话保存在各进程内，有效期 12 小时，重启的入口需要重新登录。
+- 每次启动会生成独立的运行编号，`run_owners` 记录每个新任务由哪次运行受理。正常停机时，该次运行的未完成任务显示「执行实例已停止」，其他入口继续执行自己的任务。
+- 工作进程丢失 MySQL 工作会话时退出，由 systemd 重新拉起。健康入口确认另一入口的 MySQL 运行锁已释放后，会将该次运行遗留的排队及执行中任务标记为失败，释放分组和名额。所有入口都停止时，由下次启动补记。已完成作品可继续预览，失败任务可手动重试。
+
+### 查看服务状态与日志
+
+在有远端 SSH 访问权限的终端运行以下命令。如需迁移，须核对旧服务是否已停用。
+
+```bash
+ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" systemctl status "$MODELCHECK_MC_SERVICE" --no-pager
+ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_MC_SERVICE" -n 50 --no-pager
+```
+
+### 中转趋势查询索引
+
+新库自动在 `codex_relay_requests` 上创建 `(status, finished_at)` 索引，供实时指标和分钟明细按结束时间读取。升级已有库时，管理员可用 `SHOW INDEX FROM codex_relay_requests` 核对现有索引。如果缺少以这两列为前缀的索引，可在维护时段运行以下 SQL。
+
+```sql
+CREATE INDEX codex_relay_requests_finished ON codex_relay_requests (status, finished_at);
+```
+
+<a id="双入口升级与回退"></a>
+
+## 共库升级与回退
+
+各部署环境可以独立部署。账单 schema 采用向后兼容迁移，回滚程序仍可读写共享库。操作步骤和失败恢复边界见[部署与回滚操作手册](billing-upgrade.md)。
+
+历史数据库备份恢复验证见[共库升级与回退演练](shared-database-rehearsal.md)。
+
+### 「正在请求」跨节点同步
+
+新版启动时使用现有库级权限创建 `codex_relay_active_progress`，无需手工迁移、额外服务或节点间直连。逐个升级共库入口，刷新浏览器后验证「所有节点」及「当前节点」。旧版入口的在途请求在新版列表中可见，缺少的进度显示「—」。回退旧版时可保留新表，旧版不会读取它。
+
+每个实例每 500 毫秒批量写入变化的进度、删除已结束的进度，每 5 秒刷新仍在处理的记录。其他节点的进度超过 15 秒未刷新即视为不可用。请求锁释放后该请求退出在途列表，后台每分钟清理过期且已无锁的残留记录。跨节点 SSE 订阅共用每 500 毫秒一次的查询。可在服务日志中查找 `codex.active_progress_sync_failed` 和 `codex.active_snapshot_failed` 排查写入和读取故障。
+
+生成调度收到任务变更时立即唤醒，空闲重试每 2 秒一次，自动测试每 5 秒检查一次到期设置，跨实例任务回收每 5 秒一次。账单任务变更会立即唤醒 worker，到期任务空闲检查每 2 秒一次。排名汇总空闲每 30 秒检查一次，有积压时每批最多 500 笔，批次间隔 100 毫秒。官方价格和缓存估算空闲每分钟检查一次，历史补算有积压时每批最多 200 笔，间隔 250 毫秒。上述轮询只负责发现任务，网络请求和补算仅在任务到期或队列有数据时执行。
+
+中转请求在最终状态事务提交或回滚后释放请求锁。服务启动后立即检查共享库，之后每分钟检查一次，每批最多 500 笔。仅当状态仍为 `running`、无结束时间、间隔至少 30 秒的连续两次检查均确认无锁，且更新时复核通过，才会[标记服务中断](codex-cli.md#查看渠道统计)。不按请求时长或进度过期判断。检查失败会在后续轮次重试。
+
+启动时兼容创建 `codex_relay_interruptions`，主表沿用 `disconnected`，两者在同一事务更新。旧版节点会把服务中断显示为客户端断开并计入取消，升级后按新口径显示。回滚时保留标记表。
+
+### 代理配置升级检查
+
+官方价目表启动时新增 `official_price_proxy_bindings`，按服务节点 ID 引用已有代理。共库中所有运行官方核查的服务都需升级，旧版调度器仍可能直连领取任务。升级后至少在一台在线服务上[配置核查代理](request-billing.md#官方价目表)。回退前先解除价目表绑定，避免旧版删除代理节点时触发外键限制。
+
+节点测速会在启动时新建 `proxy_speed_results` 表，按部署入口、代理节点和测试类型保存最近结果。该表使用应用账户已有的库级建表、读写和删除权限。删除订阅或清理节点时，同一事务会清理关联测速记录。回退到旧程序时可保留该表。
+
+VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服务或监听端口。当前仅供自用或内部部署。依赖中包括 sing v0.5.1（GPL-3.0-or-later），对外分发前需核对许可证义务。VLESS 配置沿用节点密文字段，无需新增数据库迁移。升级后刷新已有订阅即可。回退到不支持 VLESS 的版本前先解除相关绑定。
+
+代理管理迁移保留旧版表 `station_proxy_bindings`、`station_proxy_probe_targets`、`proxy_probe_results`、`upstream_proxy_settings` 与 `station_upstream_proxy_settings`，并新增站点出站表 `station_egress_settings`。新版启动时仍会把当前节点已有的旧 HTTP 地址登记为外部代理候选。新配置只读写 `station_egress_settings`，不将旧站点绑定、开关或默认代理映射到新配置；没有出站配置行的站点按直连且探测关闭处理。此表按运行节点 ID、站点 ID 保存固定/自动模式、当前路线、配置版本、截止时间及健康快照。旧绑定表保留给旧程序回滚读取。
+
+升级完成后，在代理管理页面核对以下项目。
+
+- 有效的旧外部 MM/Mihomo HTTP 地址以未绑定节点显示。无法登记的旧地址需要管理员在代理管理中重新添加。
+- 所有原有站点都显示为直连，旧绑定没有映射到 `station_egress_settings`；模型路由相同站点只显示一份可编辑出口，无模型路由站点仍可在折叠列表设置。
+- 线路探测选中外部节点后，新 Responses、Chat Completions、指定模型检测与 `/api/models` 请求通过该节点；站点同步仍直连。自动模式另核对探测结果与同站点跨分组共享。
+- 关闭探测后，当前订阅路线失效会停止新模型请求并提示不可用；开启探测时按探测结果切换或返回 503，不回退直连。
+- 关闭探测后，新请求继续使用关闭前的最后实际路线；设置改变前已开始的请求继续使用开始时捕获的设置。
+
+回退到旧版本前，解除所有新绑定并停止使用订阅节点。旧版本只能读取旧代理表和旧站点开关，不能继承 `proxy_nodes` 中的订阅节点。回退后按原版本的工作台设置核对旧代理地址和站点开关，再通过旧 MM/Mihomo HTTP 端口发起一次模型列表请求。
+
+站点出站升级后的共库滚动兼容和旧程序读取旧绑定表的回滚演练仍需在专用隔离库执行；旧版不读取 `station_egress_settings`，因此回退会丢失新路线语义，恢复新版本前应保持旧绑定表与旧配置快照。路线事件和测速快照可随新表留存。
+
+代理升级回退演练按 [MySQL 集成测试](mysql-test-environment.md) 的破坏性测试要求隔离，涉及实例级权限时需要专用 MySQL 实例，至少记录数据库迁移前后的旧代理表内容、节点 ID、站点开关、绑定表和一次经过外部代理的请求。当前仓库的 Go 和前端自动化测试不替代真实 MM 端口、真实订阅节点及完整升级回退演练。
+
+### 历史流程：回退到原 Python 版
+
+原 Python 源码保留在项目中。Go 版首次启动会在事务内把旧版明文 API Key 加密，历史作品保持原格式。Python 版需要原明文配置。此历史流程不适用于 Go 版服务的版本回滚。
+
+## 分组排名可选迁移
+
+服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `MODELCHECK_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。
+
+1. 共享库迁移前核对授权、实例 UUID、库名、数据库身份、空间、已有对象和可恢复备份。先在独立临时 MySQL 演练安装及回滚，分别运行 `MODELCHECK_RANKING_WRITES=1 scripts/test.sh billing` 和 `MODELCHECK_TEST_INTERPOLATE=1 MODELCHECK_RANKING_WRITES=1 scripts/test.sh billing`，每种写入 P95 增幅均须 ≤10%。详见[性能报告](group-ranking-performance.md)。
+2. **安装和移除列都要安排所有写入节点空闲的窗口**，排空请求、后台写入和长事务。即时 DDL 仍会获取元数据锁、隐式提交，跨表事务可遇 MySQL 1412。新版请求记录在语句失败回滚后最多重试三次，旧节点无此保护。设置会话 lock_wait_timeout 和 innodb_lock_wait_timeout 为 3 秒。由持久迁移管理员在已初始化的目标库执行 [ranking-install.sql](../deploy/ranking-install.sql)，保持应用账号权限。先确认支持不可见列和 INSTANT 增删列、修改默认值，实测为 MySQL 8.4。失败时停止，逐项核对已建对象后处理，勿直接重跑。
+3. 既有 v1 排名安装按空闲窗口执行 [ranking-upgrade-v2.sql](../deploy/ranking-upgrade-v2.sql)，它停用服务并递增价格 epoch，触发 v2 全量重建；v1 窗口行格式不能提供 80% 缓存基准。首次安装 `ranking-install.sql` 已直接写入版本 2。核对四张辅助表、七列 ranking_changed 及 13 个触发器（七个删除和六个价格变更）。列无二级索引。旧行初值 NULL，新写入自动标记。触发器定义者失效或辅助表不可写可能导致业务事务失败。脚本最后打开 enabled，serving 初始关闭。此时启动本地新版，每批最多回填 500 笔或处理 500 个事件。后台断点续跑，完成时核对事实数和小时统计。
+
+   ```sql
+   SELECT version,enabled,ready,serving,last_id,price_epoch,built_epoch FROM group_ranking_meta;
+   SELECT COUNT(*) FROM group_ranking_dirty;
+   SELECT TRIGGER_NAME FROM information_schema.TRIGGERS
+     WHERE TRIGGER_SCHEMA=DATABASE() AND LEFT(TRIGGER_NAME,8)='ranking_';
+   SELECT TABLE_NAME, COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA=DATABASE() AND COLUMN_NAME='ranking_changed';
+   ```
+
+4. ready 后用 `go run ./cmd/modelcheck -config-dir "$HOME/.config/modelcheck" -check-rankings` 在同一只读快照对照 7 天、30 天、全部历史和热门模型过关路由。四项 equal 均为 true 才执行下列切换，核对影响一行，再复测首次打开、刷新、路由、自然写入及错误日志。
+
+   ```sql
+   UPDATE group_ranking_meta SET serving=1
+     WHERE id=1 AND enabled=1 AND ready=1 AND price_epoch=built_epoch AND version=2;
+   ```
+
+5. 异常时先将 id=1 的 serving 和 enabled 设为 0，切回明细并暂停后台。变更采集仍生效。请求 ID 必须稳定。手改主键、TRUNCATE、级联删除或触发器缺失可能漏记，修复后执行 `UPDATE group_ranking_meta SET serving=0,price_epoch=price_epoch+1,enabled=1 WHERE id=1`。确保有启动时读到 enabled=1 的新节点，重建完成后重复对照。重建会清空并重新生成事实及小时数据。
+6. 完整撤销时先停用汇总并让新版节点以明细模式重启，确认无后台任务、无写入，核对对象归属后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)。脚本按完整安装编写，先禁用汇总，再删除触发器、七个不可见列和辅助表。部分安装只撤销已建对象。复核原始请求、明细排名和业务写入。仅回退应用会留下标记和变更队列。

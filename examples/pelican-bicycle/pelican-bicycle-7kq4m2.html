@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pelican on a Bicycle</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body {
+      display: grid;
+      place-items: center;
+      background: #d8eff0;
+      font-family: system-ui, sans-serif;
+    }
+    svg { display: block; width: min(100vw, 150vh); height: auto; max-height: 100vh; }
+    .wheel { transform-box: view-box; transform-origin: center; animation: spin 1.65s linear infinite; }
+    .bike-frame { stroke: #da5c3f; stroke-width: 8; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+    .spoke { stroke: #557d80; stroke-width: 2.2; }
+    .tire { fill: none; stroke: #29494b; stroke-width: 9; }
+    .rim { fill: none; stroke: #f5fbf7; stroke-width: 3; }
+    .bird { transform-box: fill-box; transform-origin: center bottom; animation: ride 1.65s ease-in-out infinite; }
+    .pedals { transform-box: view-box; transform-origin: 510px 440px; animation: spin 1.65s linear infinite; }
+    .ground { animation: ground 1.65s linear infinite; }
+    .beak { transform-box: fill-box; transform-origin: 12% 50%; animation: beak 2.4s ease-in-out infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes ride { 0%, 100% { transform: translateY(0) rotate(-1deg); } 50% { transform: translateY(-5px) rotate(1deg); } }
+    @keyframes ground { to { transform: translateX(-120px); } }
+    @keyframes beak { 0%, 78%, 100% { transform: rotate(0); } 84%, 91% { transform: rotate(-6deg); } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 6s !important; } }
+  </style>
+</head>
+<body>
+  <svg viewBox="0 0 900 600" role="img" aria-label="A white pelican rides a red bicycle along a seaside path">
+    <defs>
+      <linearGradient id="water" x2="0" y2="1">
+        <stop stop-color="#a8d9d9"/>
+        <stop offset="1" stop-color="#76b8bb"/>
+      </linearGradient>
+      <linearGradient id="feather" x2="0.8" y2="1">
+        <stop stop-color="#fffef5"/>
+        <stop offset="1" stop-color="#d8e5df"/>
+      </linearGradient>
+      <filter id="softShadow" x="-50%" y="-50%" width="200%" height="200%">
+        <feGaussianBlur stdDeviation="5"/>
+      </filter>
+    </defs>
+    <rect width="900" height="600" fill="#d8eff0"/>
+    <circle cx="744" cy="112" r="47" fill="#f3c66e"/>
+    <path d="M0 286 Q115 260 222 285 T450 281 T680 284 T900 270 V430 H0Z" fill="url(#water)"/>
+    <path d="M0 320 Q90 306 180 320 T360 320 T540 318 T720 320 T900 310" fill="none" stroke="#d4eeee" stroke-width="5" opacity=".8"/>
+    <path d="M0 355 Q100 342 200 356 T400 354 T600 355 T800 348 T1000 352" fill="none" stroke="#c7e6e5" stroke-width="3" opacity=".8"/>
+    <path d="M0 415 Q200 385 405 411 T900 405 V600 H0Z" fill="#e8d8b3"/>
+    <path d="M0 472 Q210 450 420 470 T900 465" fill="none" stroke="#d6c39a" stroke-width="3"/>
+    <g opacity=".6" fill="#fff8e7">
+      <path d="M112 110h66M145 94v32M818 220h46M841 206v28" stroke="#fff8e7" stroke-width="4"/>
+      <circle cx="306" cy="145" r="3"/><circle cx="333" cy="125" r="2"/><circle cx="369" cy="152" r="3"/>
+    </g>
+    <ellipse cx="493" cy="492" rx="252" ry="16" fill="#5a7773" opacity=".22" filter="url(#softShadow)"/>
+
+    <!-- Bicycle wheels and frame -->
+    <g class="wheel" aria-hidden="true">
+      <circle class="tire" cx="330" cy="440" r="77"/>
+      <circle class="rim" cx="330" cy="440" r="68"/>
+      <g class="spoke">
+        <path d="M330 372V508M262 440H398M282 392L378 488M378 392L282 488M304 375L356 505M265 414L395 466M265 466L395 414M304 505L356 375"/>
+      </g>
+      <circle cx="330" cy="440" r="8" fill="#da5c3f"/>
+    </g>
+    <g class="wheel" aria-hidden="true">
+      <circle class="tire" cx="640" cy="440" r="77"/>
+      <circle class="rim" cx="640" cy="440" r="68"/>
+      <g class="spoke">
+        <path d="M640 372V508M572 440H708M592 392L688 488M688 392L592 488M614 375L666 505M575 414L705 466M575 466L705 414M614 505L666 375"/>
+      </g>
+      <circle cx="640" cy="440" r="8" fill="#da5c3f"/>
+    </g>
+    <path class="bike-frame" d="M330 440 L425 440 L464 352 L518 440 L330 440 M425 440 L518 440 L640 440 M464 352 L475 337 M452 337 L490 337 M630 440 L619 338 M605 338 L638 338"/>
+    <path d="M407 438 L428 438 M516 440 L529 440" stroke="#29494b" stroke-width="8" stroke-linecap="round"/>
+    <g class="pedals" fill="none" stroke="#29494b" stroke-width="5" stroke-linecap="round">
+      <path d="M510 440 L532 462 M500 418 L510 440 L488 462 M481 462 H495 M525 462 H539"/>
+    </g>
+
+    <!-- The rider -->
+    <g class="bird">
+      <!-- tail feathers -->
+      <path d="M482 282 Q462 257 439 253 Q448 279 475 296Z" fill="#c9d9d5" stroke="#94aaa5" stroke-width="2"/>
+      <path d="M477 289 Q451 277 432 281 Q450 300 477 303Z" fill="#edf1e6" stroke="#aebdb5" stroke-width="2"/>
+      <!-- body -->
+      <path d="M462 230 C487 198 542 198 568 223 C590 245 581 282 553 300 C529 316 488 306 468 285 C450 267 447 248 462 230Z" fill="url(#feather)" stroke="#a9bbb5" stroke-width="3"/>
+      <path d="M480 246 Q516 221 558 242 Q547 276 507 283 Q484 274 480 246Z" fill="#f8f8ed" opacity=".85"/>
+      <!-- folded wing -->
+      <path d="M480 250 Q514 226 548 245 Q528 277 493 278 Q479 268 480 250Z" fill="#d5e1d9" stroke="#acbdb5" stroke-width="2"/>
+      <path d="M491 255 Q516 242 538 248 M495 264 Q516 255 531 254" fill="none" stroke="#b2c3ba" stroke-width="2"/>
+      <!-- long neck -->
+      <path d="M548 238 C561 211 570 174 557 145 C549 127 526 120 510 131 C496 141 499 161 512 170 C530 182 534 203 523 226Z" fill="url(#feather)" stroke="#a9bbb5" stroke-width="3"/>
+      <path d="M518 168 Q535 170 547 160" fill="none" stroke="#c2d0c9" stroke-width="3"/>
+      <!-- head -->
+      <path d="M505 137 C502 116 518 101 539 102 C561 103 575 119 571 137 C568 154 552 165 531 160 C517 157 507 149 505 137Z" fill="#fffdf3" stroke="#a9bbb5" stroke-width="3"/>
+      <circle cx="552" cy="123" r="5.5" fill="#263d3d"/>
+      <circle cx="554" cy="121" r="1.6" fill="white"/>
+      <path d="M568 134 Q594 133 613 142 Q599 151 570 148Z" fill="#e5a23c" stroke="#a86b2f" stroke-width="2"/>
+      <path class="beak" d="M610 141 Q634 145 647 157 Q630 165 612 158Z" fill="#f0b34e" stroke="#b87634" stroke-width="2"/>
+      <path d="M612 147 Q630 149 641 157 Q633 177 621 183 Q608 173 612 147Z" fill="#f2bd68" stroke="#b87634" stroke-width="2"/>
+      <path d="M614 154 Q626 157 637 158" fill="none" stroke="#ce8b3f" stroke-width="2"/>
+      <!-- feet on pedals -->
+      <path d="M497 302 Q500 331 493 354 L483 386 Q480 396 489 398 L506 398 Q514 395 510 386 L505 355 L520 312Z" fill="#e6a343" stroke="#aa6f36" stroke-width="2.5"/>
+      <path d="M545 299 Q554 322 550 345 L540 374 Q536 385 546 389 L562 389 Q570 386 566 377 L561 345 L570 309Z" fill="#e6a343" stroke="#aa6f36" stroke-width="2.5"/>
+      <path d="M486 396 Q498 391 509 398 L518 404 L488 407 Q480 405 486 396Z" fill="#db8f37"/>
+      <path d="M542 386 Q552 381 564 389 L574 395 L545 398 Q537 396 542 386Z" fill="#db8f37"/>
+      <!-- wing reaching handlebar -->
+      <path d="M565 249 Q592 247 612 270 L626 320 Q629 330 620 334 Q612 337 608 327 L590 293 Q577 283 558 282Z" fill="url(#feather)" stroke="#a9bbb5" stroke-width="3"/>
+      <path d="M614 326 Q624 320 632 326 Q638 332 630 337 L620 339" fill="none" stroke="#e6a343" stroke-width="6" stroke-linecap="round"/>
+    </g>
+    <g class="ground" opacity=".8" stroke="#9eaf91" stroke-linecap="round">
+      <path d="M90 515h66M180 529h42M715 513h74M817 530h34" stroke-width="3"/>
+      <path d="M115 512l-8-8M130 512l8-9M744 510l-7-8M765 510l8-8" stroke-width="2"/>
+    </g>
+  </svg>
+</body>
+</html>

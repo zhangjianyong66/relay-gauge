@@ -1,0 +1,45 @@
+{
+  "api_keys": ["fixture-upstream-key"],
+  "models": [
+    {"id": "gpt-5.4-test", "scenario": "text"},
+    {"id": "gpt-5.4-tool-test", "scenario": "tool"},
+    {"id": "gpt-5.4-slow-test", "scenario": "slow"},
+    {"id": "gpt-5.4-failed-test", "scenario": "failed"},
+    {"id": "gpt-5.4-cut-test", "scenario": "cut"},
+    {"id": "gpt-5.4-rate-limit-test", "scenario": "rate_limit"}
+  ],
+  "default_scenario": "text",
+  "scenarios": {
+    "text": {
+      "chunks": ["示例回复", "来自本地测试服务。"],
+      "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+    },
+    "tool": {
+      "text": "工具调用完成。",
+      "tool": {
+        "name": "exec_command",
+        "call_id": "fixture-call-1",
+        "arguments": "{\"cmd\":\"printf fixture-tool-ok\"}"
+      },
+      "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+    },
+    "slow": {
+      "chunks": ["稍等", "片刻。"],
+      "delay_ms": 250,
+      "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+    },
+    "failed": {
+      "text": "不会作为成功输出。",
+      "responses_terminal": "failed",
+      "usage": {"input_tokens": 12, "output_tokens": 0, "total_tokens": 12}
+    },
+    "cut": {
+      "chunks": ["响应会在终态前断开。"],
+      "close_before_complete": true
+    },
+    "rate_limit": {
+      "error_status": 429,
+      "error_message": "synthetic rate limit"
+    }
+  }
+}
