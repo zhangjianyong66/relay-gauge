@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -55,6 +56,7 @@ func checkAstraTools(t *testing.T, bin string) {
 		t.Fatal("missing bundled Astra instructions")
 	}
 	var parent, child, patchCalls, readCalls, spawnCalls, waitCalls atomic.Int32
+	var downstreamSpawnDrops atomic.Int32
 	requestRecords := make(chan responses.RequestRecord, 32)
 	var catalogVersion, catalogAgentVersion atomic.Value
 	var catalogTruncationLimit atomic.Int32
@@ -219,7 +221,7 @@ func checkAstraTools(t *testing.T, bin string) {
 			_, _ = w.Write(recorder.Body.Bytes())
 			return
 		}
-		proxy.ServeHTTP(w, r)
+		proxy.ServeHTTP(&dropAfterSpawnToolItemWriter{ResponseWriter: w, dropped: &downstreamSpawnDrops}, r)
 	}))
 	defer server.Close()
 	cfg := fmt.Sprintf(`model = "gpt-6.3-astra"
@@ -257,6 +259,9 @@ request_max_retries = 0
 	gotAgentVersion, _ := catalogAgentVersion.Load().(string)
 	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" || catalogTruncationLimit.Load() != 20_000 {
 		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q, truncation limit %d; want 0.179.0, v2, and 20000", gotCatalogVersion, gotAgentVersion, catalogTruncationLimit.Load())
+	}
+	if downstreamSpawnDrops.Load() != 1 {
+		t.Fatalf("downstream spawn tool item drop count = %d, want one forced client disconnect", downstreamSpawnDrops.Load())
 	}
 	if !bytes.Contains(out, []byte("parent-ok")) || parent.Load() != 6 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 2 || waitCalls.Load() != 1 {
 		t.Fatalf("expected recovered multi-agent loop to execute patch/read once, request spawn twice, start one child, and wait once, got parent=%d child=%d patch=%d read=%d spawn responses=%d wait=%d parent result=%t",
@@ -297,6 +302,72 @@ recordsDrained:
 	}
 	if replayed != 1 {
 		t.Fatalf("correlated failed/successful Responses attempts = %d, want 1", replayed)
+	}
+}
+
+// dropAfterSpawnToolItemWriter simulates the CLI connection disappearing after
+// it receives a complete spawn_agent item but before response.completed. The
+// CLI must finish the dispatched local tool before retrying the model request.
+type dropAfterSpawnToolItemWriter struct {
+	http.ResponseWriter
+	dropped *atomic.Int32
+	status  int
+	closed  bool
+}
+
+func (w *dropAfterSpawnToolItemWriter) WriteHeader(status int) {
+	w.status = status
+}
+
+func (w *dropAfterSpawnToolItemWriter) Write(payload []byte) (int, error) {
+	marker := []byte(`"call_id":"spawn"`)
+	if w.closed || w.dropped == nil || !bytes.Contains(payload, marker) || !bytes.Contains(payload, []byte("response.completed")) {
+		return w.ResponseWriter.Write(payload)
+	}
+	itemEnd := bytes.Index(payload, []byte("\n\n"))
+	if itemEnd < 0 {
+		return w.ResponseWriter.Write(payload)
+	}
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return 0, errors.New("test HTTP server does not support hijacking")
+	}
+	connection, buffered, err := hijacker.Hijack()
+	if err != nil {
+		return 0, err
+	}
+	defer connection.Close()
+	status := w.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	_, _ = fmt.Fprintf(buffered, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
+	header := w.Header().Clone()
+	header.Del("Content-Length")
+	header.Set("Connection", "close")
+	if err := header.Write(buffered); err != nil {
+		return 0, err
+	}
+	if _, err := io.WriteString(buffered, "\r\n"); err != nil {
+		return 0, err
+	}
+	if _, err := buffered.Write(payload[:itemEnd+2]); err != nil {
+		return 0, err
+	}
+	if err := buffered.Flush(); err != nil {
+		return 0, err
+	}
+	w.closed = true
+	w.dropped.Add(1)
+	return len(payload), nil
+}
+
+func (w *dropAfterSpawnToolItemWriter) Flush() {
+	if w.closed {
+		return
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
 	}
 }
 
