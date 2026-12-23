@@ -96,6 +96,11 @@ func TestProxyUpstreamTimeouts(t *testing.T) {
 			elapsed: 6 * time.Second, status: "success",
 		},
 		{
+			name: "long inference gap below configured idle timeout", stream: true, idle: 3 * time.Minute,
+			interval: 150 * time.Second, chunks: []string{heartbeat, completed},
+			elapsed: 5 * time.Minute, status: "success",
+		},
+		{
 			name: "continuous Chat SSE", chat: true, stream: true, idle: 3 * time.Second, interval: 2 * time.Second, chunks: []string{heartbeat, heartbeat, done}, end: true,
 			elapsed: 6 * time.Second, status: "success",
 		},
