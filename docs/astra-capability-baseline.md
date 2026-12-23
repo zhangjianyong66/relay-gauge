@@ -7,7 +7,7 @@ RelayGauge 的 Responses 目录快照从 Codex CLI `0.179.0` 和 `0.180.0` 的�
 CLI 目录基线中，`context_window` 为 272000，`max_context_window` 为 872000，工具输出截断上限为 10000 tokens。这三个值描述不同限制。目录只在请求带有已审核的 `client_version` 时提供对应版本的 Astra 能力字段。其他版本仍可获得基础目录，但不继承未审核的工具配置。
 RelayGauge 只转发 Codex CLI 发来的请求，不能改写客户端运行时的工具输出裁剪或自动压缩行为。`.codex/hooks/session-start.py` 的 4000 字符上限只约束项目启动上下文注入；超限会在运行诊断中标记，并保留 guidelines 与 ready 段。运行中的 MCP/工具输出截断仍由客户端处理，目录里的 10000-token 值是 CLI 声明，不能据此推断每个工具输出都按同一规则裁切。
 
-合成 CLI 重试测试独立运行，显式设置 `request_max_retries = 0` 与 `stream_max_retries = 0`。请求阶段返回合成 HTTP 503、以及流发送 `response.created` 后提前断开的场景中，测试检查 CLI 均只发出一次 Responses 请求并以失败结束。该结论只适用于临时配置控制的 Codex CLI。RelayGauge 的每条请求记录有自己的请求编号，但目前不记录客户端重试计数或跨尝试关联，因此不能单靠服务端请求记录审计一个工具副作用的重试次数。工具与多代理组合测试分别计数编辑调用、读取调用、`spawn_agent` 调用和子代理请求，但当前完整 CLI 运行未通过，不能据此宣称工具闭环已验收。测试并逐个校验 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent` 和未设置档位在实际请求中的结果；当前未设置与 `persistent` 用例失败。超时测试分别覆盖首字前网络等待、流式空闲、总时限和客户端断开。
+合成 CLI 重试测试独立运行，显式设置 `request_max_retries = 0` 与 `stream_max_retries = 0`。请求阶段返回合成 HTTP 503、以及流发送 `response.created` 后提前断开的场景中，测试检查 CLI 均只发出一次 Responses 请求并以失败结束。该结论只适用于临时配置控制的 Codex CLI。RelayGauge 的每条请求记录有自己的请求编号，但目前不记录客户端重试计数或跨尝试关联，因此不能单靠服务端请求记录审计一个工具副作用的重试次数。工具与多代理组合测试分别计数编辑调用、读取调用、`spawn_agent` 调用和子代理请求，但当前完整 CLI 运行未通过，不能据此宣称工具闭环已验收。测试并逐个校验 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent` 和未设置档位在实际请求中的结果；当前未设置与 `persistent` 用例失败。超时测试分别覆盖首字前网络等待、流式空闲、总时限和客户端断开。Codex 合成 provider 配置将流空闲容忍设为 4 分钟，高于 RelayGauge 的 3 分钟空闲时限；HTTP 集成测试通过短暂 Go `WriteTimeout` 后延迟发送 Responses 终态，确认动态写截止时间不会截断该流。
 
 实际请求以观察到的上游请求为准。客户端 `reasoning.effort`、`text.verbosity`、模型 slug、图像 detail、工具定义和工具结果回传均在合成测试上检查。RelayGauge 不替客户端补写推理强度，也不根据目录值推断上游实际使用的推理预算。
 

@@ -2,7 +2,7 @@
 
 ## 当前结论
 
-2026-12-23 确认：所有分支（含 `main`）统一在本机用当前工作区、临时工作台和[私有临时 MySQL](mysql-test-environment.md)验收。无需部署、SSH 隧道或常驻测试账号。禁止把测试指向日常工作台、共享实例或生产库。此前远端验收的[实测报告](browser-extension-import-acceptance-report.md)仅作历史证据。
+2026-12-23 确认：所有分支（含 `main`）统一在本机用当前工作区、临时工作台和[私有临时 MySQL](mysql-test-environment.md)验收。无需部署、SSH 隧道或常驻测试账号。工单里遗留的 ECS2/服务器验收字样不构成部署要求；只有验收目标本身要求核实真实服务器入口或配置时，才另行安排获准的服务器操作。禁止把测试指向日常工作台、共享实例或生产库。此前远端验收的[实测报告](browser-extension-import-acceptance-report.md)仅作历史证据。
 
 ## 选择命令
 

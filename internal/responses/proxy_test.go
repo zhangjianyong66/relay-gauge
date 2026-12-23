@@ -102,6 +102,60 @@ func TestResponsesStreaming(t *testing.T) {
 	}
 }
 
+func TestResponsesStreamingOverridesShortHTTPWriteTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("synthetic upstream does not support streaming")
+			return
+		}
+		_, _ = io.WriteString(w, "data: first\n\n")
+		flusher.Flush()
+		select {
+		case <-time.After(120 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	proxyHandler := responses.NewProxy(
+		func(string) error { return nil },
+		func(string, string) (responses.Upstream, error) {
+			return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture-key"}, nil
+		},
+		http.DefaultTransport,
+	)
+	proxyHandler.SetTimeouts(300*time.Millisecond, time.Second)
+	proxy := httptest.NewUnstartedServer(proxyHandler)
+	proxy.Config.WriteTimeout = 40 * time.Millisecond
+	proxy.Start()
+	defer proxy.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/responses",
+		strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer cli-key")
+	response, err := proxy.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusOK ||
+		!strings.Contains(string(body), "data: first\n\n") ||
+		!strings.Contains(string(body), `response.completed`) {
+		t.Fatalf("stream failed across HTTP WriteTimeout: status %d, read error %v, body %q", response.StatusCode, err, body)
+	}
+}
+
 func TestResponsesUsesStationTransportSnapshot(t *testing.T) {
 	stationTransportUsed := false
 	h := responses.NewProxy(

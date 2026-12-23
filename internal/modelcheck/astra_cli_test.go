@@ -205,7 +205,7 @@ base_url = "%[1]s/v1"
 model_catalog_url = "%[1]s/v1/models"
 env_key = "FIXTURE_KEY"
 wire_api = "responses"
-stream_idle_timeout_ms = 180000
+stream_idle_timeout_ms = 240000
 request_max_retries = 0
 stream_max_retries = 0
 `, server.URL)
