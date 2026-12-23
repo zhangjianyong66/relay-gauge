@@ -219,9 +219,6 @@ stream_max_retries = 0
 	if err := os.WriteFile(filepath.Join(home, "input.png"), picture.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, failure := range []string{"request", "stream"} {
-		t.Run("retries-disabled-"+failure, func(t *testing.T) { checkAstraRetriesDisabled(t, bin, failure) })
-	}
 	// V2 needs a parent rollout, so rely on TempDir cleanup instead of --ephemeral.
 	out := run("exec", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "--image", "input.png", "--", "Protocol check")
 	gotCatalogVersion, _ := catalogVersion.Load().(string)
@@ -285,5 +282,17 @@ enabled = false
 	_, err := cmd.CombinedOutput()
 	if err == nil || calls.Load() != 1 {
 		t.Fatalf("synthetic %s failure should end after one CLI request, got err=%v requests=%d", failure, err, calls.Load())
+	}
+}
+
+// Verify disabled request and stream retries independently from the larger
+// tool-loop acceptance, so a tool-fixture failure cannot hide this evidence.
+func TestAstraRetriesDisabled(t *testing.T) {
+	bin := os.Getenv("MODELCHECK_TEST_CODEX")
+	if bin == "" {
+		t.Skip("set MODELCHECK_TEST_CODEX to an audited codex executable")
+	}
+	for _, failure := range []string{"request", "stream"} {
+		t.Run(failure, func(t *testing.T) { checkAstraRetriesDisabled(t, bin, failure) })
 	}
 }

@@ -328,7 +328,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	capabilityRequested := input.Reasoning.Effort != nil || input.ReasoningEffort != nil || len(input.Text) != 0 || len(input.Tools) != 0 || len(input.MaxOutputTokens) != 0
+	textSettings := map[string]json.RawMessage{}
+	if len(input.Text) > 0 {
+		_ = json.Unmarshal(input.Text, &textSettings)
+	}
+	capabilityRequested := input.Reasoning.Effort != nil && *input.Reasoning.Effort != ""
+	if rawVerbosity := textSettings["verbosity"]; len(rawVerbosity) > 0 && string(rawVerbosity) != "null" {
+		capabilityRequested = true
+	}
+	if chat {
+		capabilityRequested = input.ReasoningEffort != nil
+	}
 	entry.Model = input.Model
 	upstream, err := p.lookup(key, input.Model)
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
@@ -560,6 +570,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if events.chatError != "" {
 		healthKind = "business"
 		result, reason = "error", events.chatError
+	}
+	if !chat && result == "error" && (healthKind == "upstream_idle_timeout" || healthKind == "upstream_timeout") && r.Context().Err() == nil {
+		writeSSEError(w, healthKind, reason)
+	}
+}
+
+func writeSSEError(w http.ResponseWriter, code, message string) {
+	payload, err := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": message}})
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
 	}
 }
 

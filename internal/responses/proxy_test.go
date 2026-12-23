@@ -544,10 +544,16 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { r
 
 func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t *testing.T) {
 	for _, tc := range []struct {
-		name, body, wantCode string
+		name, path, body, wantCode string
 	}{
-		{name: "capability fields rejected", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`, wantCode: "upstream_capability_rejected"},
-		{name: "ordinary request rejected", body: `{"model":"gpt-5","input":"synthetic"}`, wantCode: "upstream_error"},
+		{name: "Responses capability fields rejected", path: "/v1/responses", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`, wantCode: "upstream_capability_rejected"},
+		{name: "Chat capability field rejected", path: "/v1/chat/completions", body: `{"model":"gpt-6.3-astra","reasoning_effort":"high"}`, wantCode: "upstream_capability_rejected"},
+		{name: "null verbosity is not a capability request", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"verbosity":null}}`, wantCode: "upstream_error"},
+		{name: "ordinary request rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic"}`, wantCode: "upstream_error"},
+		{name: "common tool request rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","tools":[{"type":"function","name":"lookup"}],"max_output_tokens":500}`, wantCode: "upstream_error"},
+		{name: "text format request without verbosity rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"format":{"type":"text"}}}`, wantCode: "upstream_error"},
+		{name: "Responses rejects Chat-only field", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","reasoning_effort":"high"}`, wantCode: "upstream_error"},
+		{name: "Chat rejects Responses-only field", path: "/v1/chat/completions", body: `{"model":"gpt-5","messages":[],"reasoning":{"effort":"high"}}`, wantCode: "upstream_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
@@ -556,7 +562,7 @@ func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t 
 				return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: http.Header{"Content-Type": {"application/json"}},
 					Body: io.NopCloser(strings.NewReader(`{"error":{"code":"synthetic_rejection"}}`))}, nil
 			}))
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 			req.Header.Set("Authorization", "Bearer client-key")
 			w := httptest.NewRecorder()
 			proxy.ServeHTTP(w, req)

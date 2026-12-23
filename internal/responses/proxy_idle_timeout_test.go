@@ -113,6 +113,11 @@ func TestProxyUpstreamTimeouts(t *testing.T) {
 			elapsed: time.Second, status: "error", kind: "stream", message: "上游在成功终态前结束事件流。",
 		},
 		{
+			name: "upstream Chat error event is not replaced by later idle timeout", chat: true, stream: true,
+			idle: 3 * time.Second, interval: time.Second, chunks: []string{"event: error\ndata: {\"error\":{\"code\":\"synthetic_failure\"}}\n\n"},
+			elapsed: 4 * time.Second, status: "error", kind: "business", message: "synthetic_failure",
+		},
+		{
 			name: "total before headers", total: 4 * time.Second, noHeaders: true,
 			elapsed: 4 * time.Second, status: "error", kind: "upstream_timeout", message: "上游请求超过 4 秒总时限。",
 		},
@@ -173,8 +178,12 @@ func TestProxyUpstreamTimeouts(t *testing.T) {
 					t.Errorf("health = %+v", health)
 				}
 				if tc.stream && !tc.noHeaders {
-					if w.Code != http.StatusOK || w.Body.String() != strings.Join(tc.chunks, "") {
-						t.Errorf("unexpected SSE response, status %d", w.Code)
+					wantBody := strings.Join(tc.chunks, "")
+					if !tc.chat && tc.status == "error" && (tc.kind == "upstream_idle_timeout" || tc.kind == "upstream_timeout") {
+						wantBody += "event: error\ndata: {\"error\":{\"code\":\"" + tc.kind + "\",\"message\":\"" + tc.message + "\"}}\n\n"
+					}
+					if w.Code != http.StatusOK || w.Body.String() != wantBody {
+						t.Errorf("unexpected SSE response, status %d, body %q", w.Code, w.Body.String())
 					}
 					return
 				}

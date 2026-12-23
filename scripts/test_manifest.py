@@ -62,6 +62,7 @@ OPTIONAL_TESTS = {
     "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "historical_binary",
     "TestResponsesCodexCLI": "external_cli",
     "TestAstraCLI": "external_cli",
+    "TestAstraRetriesDisabled": "external_cli",
     "TestResponsesCodexHTTPSCatalogAndRouting": "external_cli",
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
