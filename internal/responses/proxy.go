@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	responsesTimeout    = 10 * time.Minute
-	upstreamIdleTimeout = 2 * time.Minute
+	responsesTimeout    = 30 * time.Minute
+	upstreamIdleTimeout = 3 * time.Minute
 	maxRequestBytes     = 16 << 20
 	errorBodyTimeout    = 100 * time.Millisecond
 	maxErrorBodyBytes   = 64 << 10
@@ -136,7 +136,7 @@ type Proxy struct {
 	transportOverride http.RoundTripper
 	record            func(RequestRecord) error
 	liveObserver      func(RequestRecord)
-	compatCatalog     bool
+	capabilityProfile capabilityProfile
 	idleTimeout       time.Duration
 	totalTimeout      time.Duration
 }
@@ -148,8 +148,16 @@ func NewProxy(authorize func(clientKey string) error, lookup func(clientKey, mod
 
 func (p *Proxy) SetRecorder(record func(RequestRecord) error) { p.record = record }
 
-// SetCompatibilityCatalog opts out of all version-specific capabilities at startup.
-func (p *Proxy) SetCompatibilityCatalog(enabled bool) { p.compatCatalog = enabled }
+// SetCapabilityProfile selects the model metadata exposed to Codex clients.
+// Unknown values use the stable profile.
+func (p *Proxy) SetCapabilityProfile(profile string) {
+	switch capabilityProfile(profile) {
+	case profileExperimental, profileCompatible:
+		p.capabilityProfile = capabilityProfile(profile)
+	default:
+		p.capabilityProfile = profileStable
+	}
+}
 
 // SetLiveObserver registers a process-local observer for in-flight request snapshots.
 func (p *Proxy) SetLiveObserver(observer func(RequestRecord)) { p.liveObserver = observer }
@@ -228,10 +236,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var version string
-		if versions := r.URL.Query()["client_version"]; !p.compatCatalog && len(versions) == 1 {
+		if versions := r.URL.Query()["client_version"]; len(versions) == 1 {
 			version = versions[0]
 		}
-		writeResponsesModels(w, upstream.Models, version)
+		writeResponsesModels(w, upstream.Models, version, p.capabilityProfile)
 		return
 	}
 	if err := p.authorize(key); err != nil {
@@ -298,7 +306,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Reasoning struct {
 			Effort *string `json:"effort"`
 		} `json:"reasoning"`
-		ReasoningEffort *string `json:"reasoning_effort"`
+		ReasoningEffort *string         `json:"reasoning_effort"`
+		Text            json.RawMessage `json:"text"`
+		Tools           json.RawMessage `json:"tools"`
+		MaxOutputTokens json.RawMessage `json:"max_output_tokens"`
 	}
 	decodeErr := json.Unmarshal(body, &input)
 	if chat {
@@ -317,6 +328,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	capabilityRequested := input.Reasoning.Effort != nil || input.ReasoningEffort != nil || len(input.Text) != 0 || len(input.Tools) != 0 || len(input.MaxOutputTokens) != 0
 	entry.Model = input.Model
 	upstream, err := p.lookup(key, input.Model)
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
@@ -450,10 +462,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		healthKind, healthStatus = "http", response.StatusCode
 		status := response.StatusCode
+		code, message := "upstream_error", "上游请求失败。"
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		relayError(w, status, "upstream_error", "上游请求失败。")
+		if capabilityRequested && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+			code, message = "upstream_capability_rejected", "上游拒绝了请求中的模型能力字段。请核对该渠道支持的推理强度、verbosity、上下文和工具能力。"
+		}
+		relayError(w, status, code, message)
 		if track {
 			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
 		}
@@ -625,13 +641,13 @@ func rejectResponsesKey(w http.ResponseWriter) {
 	relayError(w, http.StatusUnauthorized, "invalid_api_key", ErrUnauthorized.Error())
 }
 
-func writeResponsesModels(w http.ResponseWriter, models []string, version string) {
+func writeResponsesModels(w http.ResponseWriter, models []string, version string, profile capabilityProfile) {
 	catalog := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		if !gptmodel.IsText(model) {
 			continue
 		}
-		entry, ok := modelCatalogEntry(model, len(catalog), version)
+		entry, ok := modelCatalogEntry(model, len(catalog), version, profile)
 		if !ok {
 			relayError(w, http.StatusServiceUnavailable, "model_catalog_metadata_missing",
 				"模型 "+model+" 没有匹配的 Codex CLI 目录元数据，请更新模型目录映射后重试。")

@@ -605,7 +605,43 @@ def _build_compact_current_state(
     return "\n".join(lines)
 
 
-def _write_runtime_status(trellis_dir: Path, platform: str | None, status: str, output_chars: int = 0, error_category: str | None = None, context_key: str | None = None, content_hash: str | None = None, source: str | None = None) -> None:
+def _truncate_context(context_text: str, max_chars: int = MAX_CONTEXT_CHARS) -> tuple[str, bool]:
+    """Bound injected context while retaining guidance and the final status block."""
+    if len(context_text) <= max_chars:
+        return context_text, False
+
+    marker = "\n[mini-trellis context truncated; open .trellis/index.md or .trellis/spec/]\n"
+    ready_start = context_text.rfind("<ready>")
+    tail = context_text[ready_start:] if ready_start >= 0 else ""
+    guidelines_start = context_text.find("<guidelines>")
+    ready_end = ready_start if ready_start >= 0 else len(context_text)
+    guidance = context_text[guidelines_start:ready_end] if guidelines_start >= 0 else ""
+    protected_tail = guidance + tail
+
+    # The normal, generated guidelines are short. If an unusual command or host
+    # value makes them too large, preserve the block boundaries and its ending.
+    available = max_chars - len(marker)
+    if len(protected_tail) > available:
+        if len(tail) >= available:
+            protected_tail = tail[-available:] if available > 0 else ""
+        else:
+            guidance_budget = available - len(tail)
+            if guidance_budget > 0:
+                protected_tail = guidance[:guidance_budget] + tail
+            else:
+                protected_tail = tail
+
+    head_budget = max(0, max_chars - len(marker) - len(protected_tail))
+    head = context_text[:head_budget].rpartition("\n")[0].rstrip()
+    result = head + marker + protected_tail
+    if len(result) > max_chars:
+        result = result[-max_chars:]
+        if not result.startswith(marker):
+            result = marker[:max_chars]
+    return result, True
+
+
+def _write_runtime_status(trellis_dir: Path, platform: str | None, status: str, output_chars: int = 0, error_category: str | None = None, context_key: str | None = None, content_hash: str | None = None, source: str | None = None, truncated: bool = False) -> None:
     """Write bounded diagnostic metadata; injected text is never persisted."""
     try:
         host = {"claude": "claude-code"}.get(platform or "", platform or "unknown")
@@ -617,6 +653,7 @@ def _write_runtime_status(trellis_dir: Path, platform: str | None, status: str, 
         if error_category: payload["last_error_category"] = error_category
         if content_hash: payload["last_content_hash"] = content_hash
         if source: payload["last_source"] = source
+        payload["last_truncated"] = bool(truncated)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
                                          prefix=".hook-", delete=False) as handle:
             temp = Path(handle.name)
@@ -883,12 +920,7 @@ mini-trellis SessionStart context. Orient from journal, spec, and research.
 Context loaded. Use journal, spec, research, and `mini-trellis mem` on demand. Save confirmed reusable knowledge in its topic. Journal entries are optional.
 </ready>""")
 
-    context_text = output.getvalue()
-    if len(context_text) > MAX_CONTEXT_CHARS:
-        tail = context_text[context_text.rindex("<ready>"):]
-        marker = "\n[mini-trellis context truncated; open .trellis/index.md or .trellis/spec/]\n"
-        head = context_text[: MAX_CONTEXT_CHARS - len(marker) - len(tail)]
-        context_text = head.rpartition("\n")[0].rstrip() + marker + tail
+    context_text, context_truncated = _truncate_context(output.getvalue())
 
     content_hash = hashlib.sha256(context_text.encode("utf-8")).hexdigest()[:24]
 
@@ -897,14 +929,14 @@ Context loaded. Use journal, spec, research, and `mini-trellis mem` on demand. S
     # Conditionally isolated: all other platforms keep the JSON path below.
     if platform == "kiro":
         print(context_text, flush=True)
-        _write_runtime_status(trellis_dir, platform, "ok", len(context_text), context_key=context_key, content_hash=content_hash, source=source)
+        _write_runtime_status(trellis_dir, platform, "truncated" if context_truncated else "ok", len(context_text), context_key=context_key, content_hash=content_hash, source=source, truncated=context_truncated)
         return
 
     state = {**metadata, "source": source, "content_hash": content_hash}
     if source == "startup" and context_key and previous.get("source") == source and previous.get("content_hash") == content_hash:
         if state != previous:
             _save_context_state(status_path, state)
-        _write_runtime_status(trellis_dir, platform, "deduped", output_chars=0, context_key=context_key, content_hash=content_hash, source=source)
+        _write_runtime_status(trellis_dir, platform, "deduped", output_chars=0, context_key=context_key, content_hash=content_hash, source=source, truncated=context_truncated)
         print("{}", flush=True)
         return
 
@@ -933,7 +965,7 @@ Context loaded. Use journal, spec, research, and `mini-trellis mem` on demand. S
 
     # Output JSON - stdout is already configured for UTF-8
     print(json.dumps(result, ensure_ascii=False), flush=True)
-    _write_runtime_status(trellis_dir, platform, "ok", len(context_text), context_key=context_key, content_hash=content_hash, source=source)
+    _write_runtime_status(trellis_dir, platform, "truncated" if context_truncated else "ok", len(context_text), context_key=context_key, content_hash=content_hash, source=source, truncated=context_truncated)
     _save_context_state(status_path, state)
 
 

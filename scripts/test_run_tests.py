@@ -119,6 +119,15 @@ class AffectedSelectionTests(unittest.TestCase):
             factory.assert_called_once_with({}, True)
             self.assertNotEqual(report["cleanup"], "pass")
 
+    def test_tmpfs_initialization_failures_allow_private_disk_fallback(self):
+        with patch("subprocess.run", side_effect=__import__("subprocess").TimeoutExpired(["mysqld"], 60)):
+            self.assertFalse(run_tests.initialize_mysql([], {}, __import__("pathlib").Path("/tmp"), "tmpfs"))
+        with patch("subprocess.run", side_effect=OSError("fixture")):
+            self.assertFalse(run_tests.initialize_mysql([], {}, __import__("pathlib").Path("/tmp"), "tmpfs"))
+        with patch("subprocess.run", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                run_tests.initialize_mysql([], {}, __import__("pathlib").Path("/tmp"), "磁盘")
+
     def test_storage_prefers_executable_tmpfs_unless_disk_requested(self):
         with patch("os.access", return_value=True), patch("os.statvfs", return_value=SimpleNamespace(f_flag=0)), \
                 patch("shutil.disk_usage", return_value=SimpleNamespace(free=2**31)), \

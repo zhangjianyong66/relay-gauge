@@ -137,7 +137,9 @@ func TestResponsesCodexCLI(t *testing.T) {
 			})
 			h.responses = responses.NewProxy(store.authorizeCodexKey, store.responsesUpstream, transport)
 			// Keep exercising the original exec_command protocol on the fallback catalog.
-			h.responses.SetCompatibilityCatalog(tc.name == "tool")
+			if tc.name == "tool" {
+				h.responses.SetCapabilityProfile("compatible")
+			}
 			h.responses.SetTransportOverride(transport)
 			h.responses.SetRecorder(store.recordCodexRequest)
 			var catalogs atomic.Int32

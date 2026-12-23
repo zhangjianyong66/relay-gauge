@@ -63,10 +63,10 @@ reload_proxy() {
 normalize_nginx_proxy_directive_order() {
   awk '
     {
-      if ((previous == "        proxy_http_version 1.1;" && $0 == "        proxy_read_timeout 160s;") ||
-          (previous == "        proxy_read_timeout 160s;" && $0 == "        proxy_http_version 1.1;")) {
+      if ((previous == "        proxy_http_version 1.1;" && $0 == "        proxy_read_timeout 31m;") ||
+          (previous == "        proxy_read_timeout 31m;" && $0 == "        proxy_http_version 1.1;")) {
         print "        proxy_http_version 1.1;"
-        print "        proxy_read_timeout 160s;"
+        print "        proxy_read_timeout 31m;"
         previous = ""
         next
       }

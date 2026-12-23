@@ -58,6 +58,9 @@ func (w *timeoutRecorder) SetWriteDeadline(deadline time.Time) error {
 }
 
 func TestProxyUpstreamTimeouts(t *testing.T) {
+	if upstreamIdleTimeout != 3*time.Minute || responsesTimeout != 30*time.Minute {
+		t.Fatalf("default timeouts = idle %s total %s", upstreamIdleTimeout, responsesTimeout)
+	}
 	const heartbeat = ": ping\n\n"
 	const completed = "data: {\"type\":\"response.completed\"}\n\n"
 	const done = "data: [DONE]\n\n"
@@ -74,7 +77,7 @@ func TestProxyUpstreamTimeouts(t *testing.T) {
 	}{
 		{
 			name: "default idle waiting for headers", noHeaders: true, stream: true,
-			elapsed: 2 * time.Minute, status: "error", kind: "upstream_idle_timeout", message: "上游连续 2 分钟未返回响应数据。",
+			elapsed: 3 * time.Minute, status: "error", kind: "upstream_idle_timeout", message: "上游连续 3 分钟未返回响应数据。",
 		},
 		{
 			name: "custom idle waiting for headers", idle: 25 * time.Millisecond, noHeaders: true,
@@ -109,8 +112,8 @@ func TestProxyUpstreamTimeouts(t *testing.T) {
 			elapsed: 4 * time.Second, status: "error", kind: "upstream_timeout", message: "上游请求超过 4 秒总时限。",
 		},
 		{
-			name: "default total during JSON", idle: 11 * time.Minute,
-			elapsed: 10 * time.Minute, status: "error", kind: "upstream_timeout", message: "上游请求超过 10 分钟总时限。",
+			name: "default total during JSON", idle: 31 * time.Minute,
+			elapsed: 30 * time.Minute, status: "error", kind: "upstream_timeout", message: "上游请求超过 30 分钟总时限。",
 		},
 		{
 			name: "heartbeats cannot extend total", stream: true, chat: true, idle: 3 * time.Second, total: 5 * time.Second,

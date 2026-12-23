@@ -25,6 +25,14 @@ func init() {
 	astra.Fields["base_instructions"] = astra.Fields["model_messages"].(map[string]any)["instructions_template"].(string)
 }
 
+type capabilityProfile string
+
+const (
+	profileStable       capabilityProfile = "stable"
+	profileExperimental capabilityProfile = "experimental"
+	profileCompatible   capabilityProfile = "compatible"
+)
+
 // codexModelContext records the context limits advertised by the Codex CLI
 // 0.179.0 bundled model catalog. Keep slugs exact so gateway aliases cannot
 // silently inherit a window they may not support.
@@ -57,7 +65,7 @@ func HasCodexModelMetadata(model string) bool {
 	return ok
 }
 
-func modelCatalogEntry(model string, priority int, version string) (map[string]any, bool) {
+func modelCatalogEntry(model string, priority int, version string, profile capabilityProfile) (map[string]any, bool) {
 	context, ok := codexModelContexts[model]
 	if !ok {
 		return nil, false
@@ -72,15 +80,17 @@ func modelCatalogEntry(model string, priority int, version string) (map[string]a
 		"truncation_policy":            map[string]any{"mode": "tokens", "limit": 10_000},
 		"experimental_supported_tools": []string{},
 	}
-	// Only advertise tested request options for the exact model. Leave the
-	// default unset so clients without an effort retain their existing behavior.
-	if model == "gpt-6.3-astra" {
-		if slices.Contains(astra.Versions, version) {
-			maps.Copy(entry, astra.Fields)
-		}
+	// Advertise only profile-approved request options for the exact model slug.
+	if model == "gpt-6.3-astra" && profile != profileCompatible {
 		entry["supported_reasoning_levels"] = []map[string]string{
 			{"effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"},
 			{"effort": "high", "description": "Greater reasoning depth for complex problems"},
+		}
+		entry["support_verbosity"] = true
+		entry["default_verbosity"] = "medium"
+		entry["default_reasoning_level"] = "high"
+		if profile == profileExperimental && slices.Contains(astra.Versions, version) {
+			maps.Copy(entry, astra.Fields)
 		}
 	}
 	return entry, true

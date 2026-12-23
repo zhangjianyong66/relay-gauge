@@ -54,7 +54,7 @@ func checkAstraTools(t *testing.T, bin string) {
 	if base == "" {
 		t.Fatal("missing bundled Astra instructions")
 	}
-	var parent, child atomic.Int32
+	var parent, child, patchCalls, readCalls, spawnCalls atomic.Int32
 	var catalogVersion, catalogAgentVersion atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -106,17 +106,20 @@ func checkAstraTools(t *testing.T, bin string) {
 		}
 		switch parent.Add(1) {
 		case 1:
+			patchCalls.Add(1)
 			if !instructions || !original || req.Text.Verbosity != "medium" {
 				t.Errorf("instructions=%v original=%v verbosity=%q", instructions, original, req.Text.Verbosity)
 			}
 			finish("edit", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "edit", "input": `text(await tools.apply_patch("*** Begin Patch\n*** Add File: result.txt\n+patched\n*** End Patch\n"))`})
 		case 2:
-			if !strings.Contains(outputs["edit"], "Script completed") {
+			readCalls.Add(1)
+			if _, ok := outputs["edit"]; !ok || !strings.Contains(outputs["edit"], "Script completed") {
 				t.Error("patch not completed")
 			}
 			finish("read", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "read", "input": `text(await tools.exec_command({cmd:"cat result.txt"}))`})
 		case 3:
-			if !strings.Contains(outputs["read"], "patched") {
+			spawnCalls.Add(1)
+			if _, ok := outputs["read"]; !ok || !strings.Contains(outputs["read"], "patched") {
 				t.Error("missing patched file output")
 			}
 			spawnOffered := false
@@ -216,6 +219,9 @@ stream_max_retries = 0
 	if err := os.WriteFile(filepath.Join(home, "input.png"), picture.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
+	for _, failure := range []string{"request", "stream"} {
+		t.Run("retries-disabled-"+failure, func(t *testing.T) { checkAstraRetriesDisabled(t, bin, failure) })
+	}
 	// V2 needs a parent rollout, so rely on TempDir cleanup instead of --ephemeral.
 	out := run("exec", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "--image", "input.png", "--", "Protocol check")
 	gotCatalogVersion, _ := catalogVersion.Load().(string)
@@ -223,8 +229,61 @@ stream_max_retries = 0
 	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" {
 		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q; want 0.179.0 and v2", gotCatalogVersion, gotAgentVersion)
 	}
-	if !bytes.Contains(out, []byte("child-ok")) || parent.Load() != 3 || child.Load() != 1 {
-		t.Fatalf("expected three parent requests and one completed child request, got parent=%d child=%d child result=%t",
-			parent.Load(), child.Load(), bytes.Contains(out, []byte("child-ok")))
+	if !bytes.Contains(out, []byte("child-ok")) || parent.Load() != 3 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 1 {
+		t.Fatalf("expected one patch, read, spawn, and child request across three parent requests, got parent=%d child=%d patch=%d read=%d spawn=%d child result=%t",
+			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), bytes.Contains(out, []byte("child-ok")))
+	}
+}
+
+// Verify the configured retry limits against failures observed at the fixture boundary.
+func checkAstraRetriesDisabled(t *testing.T, bin, failure string) {
+	t.Helper()
+	const model = "gpt-6.3-astra"
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+		}
+		if failure == "request" {
+			http.Error(w, "synthetic unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture\"}}\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	defer upstream.Close()
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, upstream.Client().Transport)
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	home := t.TempDir()
+	cfg := fmt.Sprintf(`model = %q
+model_provider = "fixture"
+[model_providers.fixture]
+name = "Fixture"
+base_url = %q
+model_catalog_url = %q
+env_key = "FIXTURE_KEY"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+[analytics]
+enabled = false
+`, model, server.URL+"/v1", server.URL+"/v1/models")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	_, err := cmd.CombinedOutput()
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("synthetic %s failure should end after one CLI request, got err=%v requests=%d", failure, err, calls.Load())
 	}
 }

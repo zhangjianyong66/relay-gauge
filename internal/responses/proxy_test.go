@@ -541,3 +541,28 @@ func TestProxyMapsUpstreamTimeoutToFailure(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantCode string
+	}{
+		{name: "capability fields rejected", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`, wantCode: "upstream_capability_rejected"},
+		{name: "ordinary request rejected", body: `{"model":"gpt-5","input":"synthetic"}`, wantCode: "upstream_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
+				return responses.Upstream{BaseURL: "https://upstream.example/v1", APIKey: "group-key"}, nil
+			}, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"error":{"code":"synthetic_rejection"}}`))}, nil
+			}))
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer client-key")
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, req)
+			if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), tc.wantCode) {
+				t.Fatalf("HTTP %d body %q, want code %q", w.Code, w.Body.String(), tc.wantCode)
+			}
+		})
+	}
+}
