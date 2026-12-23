@@ -1,8 +1,9 @@
-"""ModelCheck 本机测试。临时库只在本次运行的私有 tmpfs 目录中创建。"""
+"""ModelCheck 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
 
 import argparse
+import http.client
 from collections import Counter, defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, class
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
 ADMIN = "modelcheck_test_admin"
+WORKSPACE = "TestLocalWorkspaceMySQL"
 
 
 def git_changed_files(base):
@@ -45,10 +47,11 @@ def join_test_regex(parts):
 
 
 def affected_selection(paths):
+    whole_package = False
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
         "go_packages": set(), "go_regex": [], "reasons": [], "full": False,
-        "tooling": False,
+        "tooling": False, "accept": False,
     }
 
     def reason(message):
@@ -57,6 +60,11 @@ def affected_selection(paths):
 
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
+        if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
+                            "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
+                path.startswith("internal/modelcheck/") and re.search(
+                    r"(http|browser|site_egress|station_egress|overview|route_fixture|local_workspace|app_startup|workspace_auth|codex_routes)", path)):
+            selection["accept"] = True
         if path.startswith(("web/", "browser-extension/")):
             selection["node"] = True
             reason("web/browser-extension 改动 → 前端和扩展 Node 测试")
@@ -77,18 +85,20 @@ def affected_selection(paths):
             selection["go_packages"].add("./internal/modelcheck")
             selection["go_regex"].append(FILTERS["billing"])
             reason("数据库/排名部署脚本改动 → billing 专项")
-        if path == "go.mod" or path == "go.sum":
+        if path in {"go.mod", "go.sum"} or path.startswith("cmd/") and path.endswith(".go"):
             selection["full"] = True
             selection["needs_mysql"] = True
             selection["go_packages"] = {"./..."}
             selection["go_regex"] = []
-            reason("Go 依赖改动 → 全部 Go 回归")
+            reason("Go 入口或依赖改动 → 全部 Go 回归")
             continue
         if path.startswith("internal/modelcheck/") and path.endswith(".go"):
             selection["go"] = True
             selection["go_packages"].add("./internal/modelcheck")
             domain = classify_go_path(path)
             if domain and domain["name"] == "modelcheck_core":
+                whole_package = True
+                selection["accept"] = True
                 selection["needs_mysql"] = True
                 selection["go_regex"] = []
                 reason(f"{path} 属于 modelcheck_core 公共入口 → modelcheck 全包测试")
@@ -99,6 +109,7 @@ def affected_selection(paths):
             else:
                 # Unknown modelcheck changes can alter database-backed behavior.
                 # A full package run must therefore receive the disposable DB.
+                whole_package = True
                 selection["needs_mysql"] = True
                 selection["go_regex"] = []
                 reason(f"{path} 无法细分 → 带临时 MySQL 的 modelcheck 全包测试")
@@ -117,13 +128,20 @@ def affected_selection(paths):
 
     if selection["full"]:
         selection["node"] = True
+        selection["accept"] = True
         reason("完整回归范围 → 全部 Go 与 Node 测试")
+    if selection["accept"]:
+        reason("涉及工作台或验收流程 → 本地浏览器、扩展及路线验收")
+        selection["needs_mysql"] = True
+        selection["go"] = True
+        selection["go_packages"].add("./internal/modelcheck")
+        selection["go_regex"].append(f"^{WORKSPACE}$")
     if selection["go"] and not selection["go_packages"]:
         selection["go_packages"].add("./internal/modelcheck")
     if any(package != "./internal/modelcheck" for package in selection["go_packages"]):
         selection["go_regex"] = []
         reason("包含独立 Go 包改动 → 该包运行全部测试")
-    if selection["go_regex"] and not selection["full"]:
+    if selection["go_regex"] and not selection["full"] and not whole_package:
         selection["go_regex"] = [join_test_regex(selection["go_regex"])]
     else:
         selection["go_regex"] = []
@@ -142,30 +160,28 @@ def mysql(env, sql, bootstrap=False):
         input=sql, text=True, stdout=subprocess.PIPE, check=True, timeout=10,
         # MySQL 8.0 still reads .mylogin.cnf with --no-defaults and lacks
         # --no-login-paths. Use a path that cannot contain a login file.
-        env={**os.environ, "MYSQL_TEST_LOGIN_FILE": "/dev/null/.mylogin.cnf", "MYSQL_PWD": password},
+        env={**env, "MYSQL_TEST_LOGIN_FILE": "/dev/null/.mylogin.cnf", "MYSQL_PWD": password},
     ).stdout.strip()
 
 
-def check_disk_socket(path):
+def check_socket(path, pid):
     # A forwarded socket can also be a local file. Verify the listening process.
-    pid = int(subprocess.check_output(["systemctl", "show", "mysql", "-p", "MainPID", "--value"]))
     with socket.socket(socket.AF_UNIX) as conn:
         conn.connect(path)
         peer, _, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if pid <= 0 or peer != pid:
-        raise RuntimeError("socket 未连接本机 mysql 服务")
+        raise RuntimeError("socket 未连接本次启动的 mysqld")
 
 
-def snapshot(env, datadir=None):
+def snapshot(env, datadir, pid):
     path = env["PELICAN_TEST_MYSQL_SOCKET"]
     if env["PELICAN_TEST_MYSQL_USER"] != ADMIN or not env["PELICAN_TEST_MYSQL_PASSWORD"]:
         raise RuntimeError("需要专用测试账号")
-    if datadir is None:
-        check_disk_socket(path)
+    check_socket(path, pid)
     identity = mysql(env, "SELECT @@hostname, @@socket, @@server_uuid, CURRENT_USER(), @@datadir, @@skip_networking")
     host, server_socket, uuid, account, directory, offline = identity.split("\t")
     if (host != socket.gethostname() or not Path(path).samefile(server_socket) or not uuid
-            or account != ADMIN + "@localhost" or (datadir and (Path(directory) != datadir or offline != "1"))):
+            or account != ADMIN + "@localhost" or Path(directory) != datadir or offline != "1"):
         raise RuntimeError("MySQL 测试实例身份异常")
     databases = mysql(env, "SHOW DATABASES").splitlines()
     for name in databases:
@@ -184,14 +200,28 @@ def create_table_seconds(env):
     return int(value) / 1e12 if value else 0
 
 
+def storage_root(disk):
+    fallback = None
+    for path in ("/tmp", "/dev/shm", "/var/tmp"):
+        if not os.access(path, os.W_OK | os.X_OK) or os.statvfs(path).f_flag & os.ST_NOEXEC:
+            continue
+        if shutil.disk_usage(path).free < 1024**3:
+            continue
+        fs = subprocess.check_output(["stat", "-f", "-c", "%T", path], text=True).strip()
+        if fs == "tmpfs":
+            if not disk:
+                return path, "tmpfs"
+        elif fs not in ("ramfs", "nfs", "cifs") and fallback is None:
+            fallback = path
+    if not fallback:
+        raise RuntimeError("缺少可执行且剩余空间至少 1 GiB 的本地临时目录")
+    return fallback, "磁盘"
+
+
 @contextmanager
-def temporary_mysql(env):
-    tmpfs = subprocess.check_output(["stat", "-f", "-c", "%T", "/tmp"], text=True).strip() == "tmpfs"
-    if not tmpfs and env.get("MODELCHECK_TEST_ALLOW_NON_TMPFS") != "1":
-        raise RuntimeError("/tmp 不是 tmpfs，未启动临时 MySQL。CI 请显式设置 MODELCHECK_TEST_ALLOW_NON_TMPFS=1")
-    if shutil.disk_usage("/tmp").free < 1024**3:
-        raise RuntimeError("/tmp 可用空间不足 1 GiB")
-    with tempfile.TemporaryDirectory(prefix="mc-test-", dir="/tmp") as work:
+def temporary_mysql(env, disk):
+    parent, storage = storage_root(disk)
+    with tempfile.TemporaryDirectory(prefix="mc-test-", dir=parent) as work:
         root = Path(work)
         data = root / "data"
         data.mkdir()
@@ -204,12 +234,18 @@ def temporary_mysql(env):
                 "--skip-networking", "--mysqlx=OFF", "--log-error-verbosity=1"]
         args.append(f"--log-error={work}/mysqld.log")
         try:
-            subprocess.run([*args, "--initialize-insecure"], check=True, timeout=60)
-        except subprocess.SubprocessError:
+            subprocess.run([*args, "--initialize-insecure"], env=env, check=True, timeout=60, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            if storage == "tmpfs":
+                print("mysqld 无法在 tmpfs 初始化，改用私有磁盘临时目录", file=sys.stderr)
+                with temporary_mysql(env, True) as instance:
+                    yield instance
+                return
+            print(error.stderr.decode(errors="replace")[-1000:], file=sys.stderr)
             if (root / "mysqld.log").exists():
                 print((root / "mysqld.log").read_text()[-2000:], file=sys.stderr)
             raise
-        server = subprocess.Popen(args, start_new_session=True)
+        server = subprocess.Popen(args, env=env, start_new_session=True)
         try:
             deadline = time.monotonic() + 30
             while not Path(path).is_socket():
@@ -217,14 +253,15 @@ def temporary_mysql(env):
                     print((root / "mysqld.log").read_text()[-2000:], file=sys.stderr)
                     raise RuntimeError("临时 MySQL 未就绪")
                 time.sleep(0.05)
+            check_socket(path, server.pid)
+            env["MODELCHECK_TEST_MYSQL_PID"] = str(server.pid)
             mysql(env, f"""
                 CREATE USER '{ADMIN}'@'localhost' IDENTIFIED BY '{env["PELICAN_TEST_MYSQL_PASSWORD"]}';
                 GRANT ALL ON *.* TO '{ADMIN}'@'localhost' WITH GRANT OPTION;
                 ALTER USER 'root'@'localhost' ACCOUNT LOCK;
             """, bootstrap=True)
-            storage_note = "tmpfs" if tmpfs else "CI 私有临时目录"
-            print(f"临时 MySQL 已启动，PID {server.pid}，存储 {storage_note}，目录 {work}", flush=True)
-            yield data
+            print(f"临时 MySQL 已启动，PID {server.pid}，存储 {storage}", flush=True)
+            yield data, server.pid
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -239,8 +276,9 @@ def temporary_mysql(env):
 
 
 @contextmanager
-def database(mode, env):
+def database(mode, env, report):
     if mode == "quick":
+        report["cleanup"] = "not_required"
         for key in list(env):
             if key.startswith(("PELICAN_TEST_", "MODELCHECK_TEST_")) or key == "MODELCHECK_LIVE_PRICE_TEST":
                 del env[key]
@@ -248,33 +286,103 @@ def database(mode, env):
         return
     if os.getuid() == 0:
         raise RuntimeError("请以普通用户运行数据库测试")
-    with (nullcontext() if mode == "disk" else temporary_mysql(env)) as data:
-        before = snapshot(env, data)
+    report["cleanup"] = "unverified"
+    failure = None
+    with temporary_mysql(env, mode == "disk") as (data, pid):
+        before = snapshot(env, data, pid)
         try:
             yield
+        except (Exception, KeyboardInterrupt) as error:
+            # Finish verification and instance teardown even on a test failure.
+            failure = error
+        if snapshot(env, data, pid) == before:
+            print("MySQL 实例、库和账号清单复核通过")
+        elif isinstance(failure, KeyboardInterrupt):
+            print("测试已中断，正在回收整个临时实例", file=sys.stderr)
+        else:
+            raise RuntimeError("测试前后的实例、库或账号清单不一致，请检查本次残留") from failure
+    report["cleanup"] = "pass"
+    if failure is not None:
+        raise failure
+
+
+def test_environment(source, mode):
+    allowed = {"MODELCHECK_TEST_INTERPOLATE", "MODELCHECK_RANKING_ROWS", "MODELCHECK_RANKING_WRITES"}
+    if mode == "full":
+        allowed.update({"PELICAN_TEST_BACKUP_DIR", "MODELCHECK_TEST_CODEX"})
+        allowed.update("PELICAN_TEST_WORKBENCH_" + name for name in (
+            "A", "B", "C", "LEGACY", "PRE_STREAMING", "PRE_RETIREMENT"))
+    env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "MODELCHECK_")))
+           and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "pythonoptimize")}
+    env["GOFLAGS"] = ""
+    return env
+
+
+@contextmanager
+def local_upstream(env, mode):
+    if not mode:
+        yield
+        return
+    root = Path(env["TMPDIR"])
+    binary = root / "test-upstream"
+    child_env = {k: v for k, v in env.items() if not k.startswith(("PELICAN_", "MODELCHECK_"))}
+    subprocess.run(["go", "build", "-o", binary, "./cmd/test-upstream"], env=child_env, check=True)
+    log = root / "upstream.log"
+    with log.open("x") as stream:
+        proc = subprocess.Popen([binary, "-listen", "127.0.0.1:0"], env=child_env, stderr=stream, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while proc.poll() is None and time.monotonic() < deadline:
+            line, sep, _ = log.read_text().partition("\n")
+            if sep:
+                entry = json.loads(line)
+                address = entry.get("address", "")
+                if entry.get("event") == "test_upstream.listening" and re.fullmatch(r"127\.0\.0\.1:[1-9]\d{0,4}", address):
+                    break
+                raise RuntimeError("模拟上游监听地址无效")
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("模拟上游启动失败")
+        conn = http.client.HTTPConnection(address, timeout=3)
+        try:
+            conn.request("GET", "/healthz")
+            if conn.getresponse().status != 200:
+                raise RuntimeError("模拟上游健康检查失败")
         finally:
-            if snapshot(env, data) == before:
-                print("MySQL 实例、库和账号清单复核通过")
-            elif data and sys.exc_info()[0] is KeyboardInterrupt:
-                print("测试已中断，正在回收整个临时实例", file=sys.stderr)
-            else:
-                raise RuntimeError("测试前后的实例、库或账号清单不一致，请检查本次残留")
+            conn.close()
+        env.update(MODELCHECK_TEST_SESSION=mode, MODELCHECK_TEST_PYTHON=sys.executable,
+                   MODELCHECK_TEST_UPSTREAM="http://" + address)
+        print(f"本地模拟上游已启动 http://{address}", flush=True)
+        yield
+    finally:
+        if proc.poll() is not None:
+            raise RuntimeError("模拟上游意外退出")
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
 
 
-def run_go(args, env, selection=None):
-    command = ["go", "test", "-json", "-timeout=40m", f"-parallel={args.parallel}"]
+def run_go(args, env, selection, report):
+    timeout = "0" if args.mode == "serve" else "40m"
+    command = ["go", "test", "-json", f"-timeout={timeout}", f"-parallel={args.parallel}"]
     if args.mode != "quick":
         command.append("-count=1")
         env["MODELCHECK_TEST_TIMINGS"] = "1"
     if args.mode == "race":
         command.append("-race")
-    if args.mode in FILTERS:
+    if args.mode in ("serve", "accept"):
+        command.extend(["-run", f"^{WORKSPACE}$"])
+    elif args.mode in FILTERS:
         command.extend(["-run", FILTERS[args.mode]])
     elif args.mode == "affected" and selection and selection.get("go_regex"):
         command.extend(["-run", selection["go_regex"][0]])
     if args.shuffle:
         command.append("-shuffle=on")
-    if args.mode in ("race", "route"):
+    if args.mode in ("race", "route", "serve", "accept"):
         command.append("./internal/modelcheck")
     elif args.mode == "affected" and selection:
         command.extend(selection["go_packages"])
@@ -299,6 +407,8 @@ def run_go(args, env, selection=None):
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
+                if test == WORKSPACE and env.get("MODELCHECK_TEST_SESSION") and not output.startswith(("===", "---", "    ")):
+                    print(output, end="", flush=True)
                 logs[name].append(output)
                 if output.startswith("-test.shuffle "):
                     print(package, output.strip())
@@ -327,14 +437,20 @@ def run_go(args, env, selection=None):
                 del logs[name]
         status = proc.wait()
     finally:
-        proc.stdout.close()
         if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGTERM)
+            if args.mode == "serve" and (Path(env["TMPDIR"]) / "workspace").is_dir():
+                (Path(env["TMPDIR"]) / "workspace" / "stop").touch()
+            else:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
             try:
-                proc.wait(timeout=5)
+                # Keep draining go test's JSON output during graceful teardown.
+                proc.communicate(timeout=10)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+        proc.stdout.close()
     elapsed = round(time.monotonic() - started, 3)
     print(f"Go 用时 {elapsed} 秒（含子用例）", dict(Counter(x["status"] for x in tests.values())))
     if args.mode == "quick":
@@ -351,10 +467,11 @@ def run_go(args, env, selection=None):
         print(f"其中 CREATE TABLE 累计 {ddl} 秒")
     unexpected = [name for name, result in tests.items() if result["status"] == "skip"
                   and name.removeprefix("modelcheck/internal/modelcheck/") not in OPTIONAL]
-    if args.report:
-        with args.report.open("x") as stream:
-            json.dump(dict(mode=args.mode, parallel=args.parallel, go_seconds=elapsed, phases=seconds, selection=selection,
-                           create_table_seconds=ddl, tests=tests), stream, indent=2, sort_keys=True)
+    report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests)
+    if env.get("MODELCHECK_TEST_SESSION") == "accept":
+        report["accept"] = tests.get("modelcheck/internal/modelcheck/" + WORKSPACE, {}).get("status", "not_run")
+        if report["accept"] != "pass":
+            raise RuntimeError("本地工作台验收未执行或失败")
     if status or not tests:
         raise RuntimeError(f"Go 测试未通过或没有执行用例 ({status})")
     requires_database = args.mode not in ("quick",) and not (args.mode == "affected" and selection and not selection["needs_mysql"])
@@ -364,7 +481,7 @@ def run_go(args, env, selection=None):
 
 def main():
     parser = argparse.ArgumentParser(prog="./scripts/test.sh")
-    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race"])
+    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve"])
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4], default=4)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存 Go 用例状态和计时到新 JSON 文件")
@@ -376,9 +493,7 @@ def main():
     if args.mode != "affected" and (args.base or args.dry_run):
         parser.error("--base 和 --dry-run 只适用于 affected 模式")
     started = time.monotonic()
-    env = os.environ.copy()
-    # Do not let GOFLAGS=-run/-skip accidentally narrow a full regression.
-    env["GOFLAGS"] = ""
+    env = test_environment(os.environ, args.mode)
     selection = None
     if args.mode == "affected":
         selection = affected_selection(git_changed_files(args.base))
@@ -392,11 +507,28 @@ def main():
         print(json.dumps({k: v for k, v in selection.items() if k != "paths"}, ensure_ascii=False, sort_keys=True))
         if args.dry_run:
             return
+    report = dict(mode=args.mode, parallel=args.parallel, selection=selection, status="fail", cleanup="not_started")
+    try:
+        execute(args, selection, env, report)
+        report["status"] = "pass"
+    except KeyboardInterrupt:
+        report["status"] = "interrupted"
+        raise
+    finally:
+        report["seconds"] = round(time.monotonic() - started, 3)
+        if args.report:
+            with args.report.open("x") as stream:
+                json.dump(report, stream, indent=2, sort_keys=True)
+    print(f"{args.mode} 通过，共 {report['seconds']:.2f} 秒")
+
+
+def execute(args, selection, env, report):
     run_framework_tests()
     run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
     if run_node:
         files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
-        node = subprocess.run(["node", "--test", *files], text=True, stdout=subprocess.PIPE)
+        node = subprocess.run(["node", "--test", *files], env=env, text=True, stdout=subprocess.PIPE)
+        report["node"] = "fail" if node.returncode else "pass"
         if node.returncode:
             print(node.stdout)
             node.check_returncode()
@@ -406,13 +538,15 @@ def main():
         db_mode = args.mode
         if args.mode == "affected" and not selection["needs_mysql"]:
             db_mode = "quick"
-        with database(db_mode, env):
-            run_go(args, env, selection)
+        mode = args.mode if args.mode in ("accept", "serve") else ("accept" if selection and selection["accept"] else None)
+        if mode == "accept":
+            subprocess.run([sys.executable, "-c", "import playwright.sync_api"], env=env, check=True)
+        with database(db_mode, env, report), local_upstream(env, mode):
+            run_go(args, env, selection, report)
     if args.mode == "affected" and selection["tooling"]:
         check_changed_scripts(selection["paths"])
     if args.mode == "affected" and not run_node and not run_go_tests and not selection["tooling"]:
         print("affected 未发现需要执行的代码测试。")
-    print(f"{args.mode} 通过，共 {time.monotonic() - started:.2f} 秒")
 
 
 def run_framework_tests():

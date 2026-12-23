@@ -45,7 +45,7 @@ type sharedGenerationFixture struct {
 func sharedTestBinaries(t *testing.T) [2]string {
 	t.Helper()
 	if os.Getenv("PELICAN_TEST_MYSQL_SOCKET") == "" {
-		t.Skip("set PELICAN_TEST_MYSQL_SOCKET to a disposable MySQL instance")
+		t.Skip("run ./scripts/test.sh full for a disposable MySQL instance")
 	}
 	if first, second := os.Getenv("PELICAN_TEST_WORKBENCH_A"), os.Getenv("PELICAN_TEST_WORKBENCH_B"); first != "" || second != "" {
 		if first == "" || second == "" {
@@ -475,11 +475,11 @@ func requireFailureNotification(t *testing.T, db *sql.DB, id int64) {
 }
 
 func TestThreeSharedWorkbenchesMySQL(t *testing.T) {
+	binaries := sharedTestBinaries(t)
 	candidate := os.Getenv("PELICAN_TEST_WORKBENCH_C")
 	if candidate == "" {
-		t.Skip("set PELICAN_TEST_WORKBENCH_C to the additional ECS2 binary")
+		candidate = currentWorkbench(t)
 	}
-	binaries := sharedTestBinaries(t)
 	f := newSharedGenerationFixture(t, 5)
 	a := f.start(t, binaries[0], "A")
 	b := f.start(t, binaries[1], "B")

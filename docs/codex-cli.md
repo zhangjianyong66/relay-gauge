@@ -167,10 +167,10 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 
 ## 开发复验
 
-按[MySQL 集成测试环境](mysql-test-environment.md)创建专用测试账号，并设置 `PELICAN_TEST_MYSQL_SOCKET`、`PELICAN_TEST_MYSQL_USER` 和 `PELICAN_TEST_MYSQL_PASSWORD`。在仓库根目录以普通用户运行以下命令，可检查真实 CLI 经 HTTPS 读取模型目录、流式输出、工具回传、鉴权、改绑及双入口更新。
+在仓库根目录，以普通用户为本次 `full` 指定本机 Codex 可执行文件的绝对路径。`full` 使用[私有临时 MySQL](mysql-test-environment.md)，无需提供数据库连接或创建常驻账号。真实的是客户端，模型请求走本机模拟上游，不使用日常工作台或真实模型凭据。
 
 ```bash
-MODELCHECK_TEST_CODEX="$(command -v codex)" go test -count=1 -v -run '^Test(Responses|CodexRequestDetails|SharedWorkspaceLogin|SharedCodexRelay)' ./...
+MODELCHECK_TEST_CODEX=/path/to/codex ./scripts/test.sh full
 ```
 
-测试会使用临时用户目录。如果本机的 `codex` 是依赖用户目录的启动脚本，请将 `MODELCHECK_TEST_CODEX` 指向实际的 Codex 可执行文件。 [协议与验收记录](../.trellis/research/codex-cli-custom-provider.md)
+测试使用临时用户目录。若 `codex` 是依赖用户目录的启动脚本，请改指向实际二进制。核对 `TestResponsesCodexCLI` 和 `TestResponsesCodexHTTPSCatalogAndRouting` 的执行结果，包括 HTTPS 模型目录、流式输出、工具回传、鉴权和改绑。未指定程序时这两项跳过，不能据 `full` 通过认定真实 CLI 已验证。浏览器另跑 `./scripts/test.sh accept`。[协议与验收记录](../.trellis/research/codex-cli-custom-provider.md)

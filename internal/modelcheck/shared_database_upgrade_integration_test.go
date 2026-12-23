@@ -493,8 +493,9 @@ func upgradeDump(t *testing.T, config mysqlSettings, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "mysqldump", "--no-defaults", "--protocol=socket", "--socket="+config.Socket, "--user="+config.User, "--password="+config.Password,
+	cmd := exec.CommandContext(t.Context(), "mysqldump", "--no-defaults", "--protocol=socket", "--socket="+config.Socket, "--user="+config.User,
 		"--single-transaction", "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF", "--column-statistics=0", "--hex-blob", config.Database)
+	cmd.Env = append(workbenchEnvironment(), "MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf", "MYSQL_PWD="+config.Password)
 	var diagnostics bytes.Buffer
 	cmd.Stdout, cmd.Stderr = file, &diagnostics
 	runErr := cmd.Run()
@@ -513,7 +514,8 @@ func upgradeRestore(t *testing.T, config mysqlSettings, path string) {
 	defer file.Close()
 	admin := mysqlTestAdminConfig(t)
 	admin.DBName = config.Database
-	cmd := exec.CommandContext(t.Context(), "mysql", "--no-defaults", "--protocol=socket", "--socket="+config.Socket, "--user="+admin.User, "--password="+admin.Passwd, config.Database)
+	cmd := exec.CommandContext(t.Context(), "mysql", "--no-defaults", "--protocol=socket", "--socket="+config.Socket, "--user="+admin.User, config.Database)
+	cmd.Env = append(workbenchEnvironment(), "MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf", "MYSQL_PWD="+admin.Passwd)
 	cmd.Stdin = file
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("restore an isolated schema: %v\n%s", err, output)

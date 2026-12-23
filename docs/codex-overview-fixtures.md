@@ -1,45 +1,49 @@
 # 首页统计验收数据构造
 
-`scripts/seed-codex-overview-fixture.py` 用于在 ECS2 浏览器验收库中写入一组隔离的首页统计数据，覆盖首页常见页面状态。脚本只接受 `${MODELCHECK_BROWSER_TEST_DATABASE}` 数据库、`${MODELCHECK_BROWSER_TEST_DB_USER}@localhost` 账号以及本机配置中记录的 ECS2 MySQL 实例；默认通过 SSH stream-local socket 连接 ECS2，禁止连接生产库。
+`scripts/seed-codex-overview-fixture.py` 只操作本次 `serve` 的本机临时工作台。需要 Linux、Python 3.9+ 和 MySQL 客户端。脚本不启动服务，不发起上游请求，也不创建站点、分组、Key 或账单记录。
 
-## 写入、查看和清理
+## 选择工作台
 
-在仓库根目录执行：
+按[手动调试步骤](test-environment.md#手动调试)在仓库根目录运行 `./scripts/test.sh serve`，保持该终端打开。另开终端进入仓库根目录，将下方占位符替换为启动输出中的 **workspace 目录**，不是实例根目录或密码文件。每次重新启动都要更新路径。
 
 ```bash
-source deploy/load-config.sh
+export MODELCHECK_TEST_WORKSPACE='<本次 serve 输出的 workspace 目录>'
+python3 scripts/seed-codex-overview-fixture.py status
+```
+
+也可在每条命令后加 `--config-dir '<本次 serve 输出的 workspace 目录>'`，显式参数优先。两者都没有时脚本拒绝运行。
+
+每条命令都会检查 `workspace/mysql.json` 和 `workspace/node-id`。实例私有根目录下的 `mysql.sock`、`mysqld.pid`、`data` 与 `workspace` 同级。脚本比对 socket 对端 PID 和所属用户，再在同一 MySQL 会话中核对本机主机名、socket、数据目录、`skip_networking=1` 和 `expected_target` 登记的服务器 UUID、库名、授权账号及 `database_id`。库名和用户名必须相同，格式为 `pelican_test_` 加 16 位小写十六进制字符，账号仅限 `@localhost`。配置缺失或身份不符时停止，不切换到其他实例。不要分享配置、凭据或实际路径。
+
+## 写入与核对
+
+```bash
 python3 scripts/seed-codex-overview-fixture.py seed
 python3 scripts/seed-codex-overview-fixture.py status
-python3 scripts/seed-codex-overview-fixture.py clean
 ```
 
-默认隔离前缀是 `codex-fixture-overview-homepage-`。`seed` 会先清理同一 `--run-id` 的旧数据，因此可以重复执行；`clean` 只删除该前缀的数据，不清空测试库中的站点、分组、连接或其他请求。需要并行保留多套数据时使用不同的标识：
+`status` 依次显示本组总数、`running`、`success`、`error`、`disconnected` 数量。刚写入时应为 `14 1 10 1 2`。默认 `--run-id homepage`，重复 `seed` 会在事务中替换本组请求。并行验收时为每组指定不同的 `--run-id`，例如 `--run-id range-check`，查看和清理时沿用同一标识。
 
-```bash
-source deploy/load-config.sh
-python3 scripts/seed-codex-overview-fixture.py seed --run-id range-check
-python3 scripts/seed-codex-overview-fixture.py clean --run-id range-check
-```
-
-脚本会自动读取 ECS2 服务主机名，构造当前节点和另一个节点的请求，动态生成相对当前时间的记录，包含成功、失败、客户端断开、被中断和处理中请求，覆盖首字耗时与完整耗时的绿/黄/红阈值样本、缺报 Token、缺官方价格、缺分组报价、缓存用量异常、USD/CNY 估算、最近 7 天、8 天前和 12 年前趋势数据，可验证小时、日、月粒度及全历史覆盖。
+1. 打开 `serve` 提供的临时工作台，刷新首页。首页「当前节点」按工作台启动时的主机名筛选，不按持久化的 `node-id` 筛选。夹具中 13 条使用本机主机名，另 1 条模拟其他节点。该条开始于约 65 分钟前，用「全部历史」对比「所有节点」和「当前节点」。
+2. 核对成功、失败、客户端断开、被中断和处理中样本，检查首字和完整耗时阈值、USD/CNY 估算，以及缺报 Token、缺官方价格、缺分组报价、缓存用量异常的明细。
+3. 切换「最近 7 天」「全部历史」和自定义范围，结合 8 天前、约 12 年前的记录检查小时、日、月趋势和请求明细。
 
 ## 验收正在请求和当前并发
 
 普通 `seed` 会写入一条 `running` 记录，但首页的当前并发和正在请求列表还需要数据库命名锁。需要真实保持活动状态时运行：
 
 ```bash
-source deploy/load-config.sh
 python3 scripts/seed-codex-overview-fixture.py seed --hold-active 300
 ```
 
-命令会保持活动请求锁最多 300 秒。浏览器验收完成后按 `Ctrl-C`，脚本会释放锁并退出；数据仍保留，最后执行 `clean`。如果只需检查历史状态，不要使用 `--hold-active`。
+`--hold-active` 仅用于 `seed`，范围为 1 到 3600 秒。看到持锁提示后检查「正在请求」、当前并发和实时刷新。示例保持 300 秒，也可在夹具终端按 `Ctrl+C` 提前释放。释放锁不会删除样本。
 
-## 推荐验收顺序
+## 清理
 
-1. 先运行 `seed`，打开 ECS2 工作台并刷新首页。
-2. 检查「所有节点」和「当前节点」的实时指标、平均耗时、样本明细、趋势、估算费用及四类费用原因下钻。
-3. 切换「最近 7 天」「全部历史」和自定义范围，确认趋势桶完整、粒度变化和请求明细范围一致。
-4. 使用 `--hold-active` 重新构造并检查「正在请求」、当前并发和实时刷新。
-5. 结束后运行 `clean`，再运行 `status` 确认请求数为 0。
+```bash
+python3 scripts/seed-codex-overview-fixture.py clean
+python3 scripts/seed-codex-overview-fixture.py status
+unset MODELCHECK_TEST_WORKSPACE
+```
 
-脚本不会发起真实上游请求，也不会创建站点、分组、Key 或账单记录。若使用本机独立 socket 验收，可用 `--current-node` 显式指定服务主机名。验收失败时先保留数据和截图，完成排查后再清理。
+`clean` 仅按本组完整请求 ID 清理关联数据。确认各组计数归零后，在 `serve` 终端按 `Ctrl+C`，等待临时工作台和实例回收。

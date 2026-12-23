@@ -74,8 +74,6 @@ jobs:
     name: Full suite with isolated MySQL
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      MODELCHECK_TEST_ALLOW_NON_TMPFS: '1'
     steps:
       - name: Check out source
         uses: actions/checkout@v6

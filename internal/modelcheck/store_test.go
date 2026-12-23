@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -126,8 +127,7 @@ func TestGroupMultiplierValidationAndJSONDefaults(t *testing.T) {
 	}
 }
 
-// Opt in only on the disposable instance. Direct go test and disk runs
-// retain the serial schedule for these tests.
+// Opt in only on the runner's disposable instance, including disk runs.
 func parallelDatabaseTest(t *testing.T) {
 	t.Helper()
 	if os.Getenv("MODELCHECK_TEST_PARALLEL_DB") == "1" {
@@ -149,7 +149,7 @@ func newTestDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	socket := os.Getenv("PELICAN_TEST_MYSQL_SOCKET")
 	if socket == "" {
-		t.Skip("set PELICAN_TEST_MYSQL_SOCKET to a disposable MySQL instance")
+		t.Skip("run ./scripts/test.sh full for a disposable MySQL instance")
 	}
 	defer measureTestPhase(t, "create_database")()
 	config := mysqlTestAdminConfig(t)
@@ -199,8 +199,14 @@ func newTestDatabase(t *testing.T) *sql.DB {
 func mysqlTestAdminConfig(t *testing.T) *mysql.Config {
 	t.Helper()
 	user := os.Getenv("PELICAN_TEST_MYSQL_USER")
-	if user == "" {
-		t.Fatal("set PELICAN_TEST_MYSQL_USER to a dedicated test MySQL account")
+	// Reject legacy shell exports before issuing any administrative SQL.
+	root := os.TempDir()
+	pid, err := os.ReadFile(filepath.Join(root, "mysqld.pid"))
+	if err != nil || !strings.HasPrefix(filepath.Base(root), "mc-test-") ||
+		strings.TrimSpace(string(pid)) != os.Getenv("MODELCHECK_TEST_MYSQL_PID") ||
+		os.Getenv("PELICAN_TEST_MYSQL_SOCKET") != filepath.Join(root, "mysql.sock") ||
+		user != "modelcheck_test_admin" || os.Getenv("PELICAN_TEST_MYSQL_PASSWORD") == "" {
+		t.Fatal("run ./scripts/test.sh full: expected the runner's private MySQL instance")
 	}
 	config := mysql.NewConfig()
 	config.Net = "unix"

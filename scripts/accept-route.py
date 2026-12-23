@@ -1,4 +1,4 @@
-"""使用隔离 Chromium 验收 ECS2 站点共享出口和关闭探测后的路线保留。"""
+"""使用隔离 Chromium 验收本地站点共享出口和关闭探测后的路线保留。"""
 import json
 import os
 import sys
@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 
 from playwright.sync_api import sync_playwright
 
-BASE = os.getenv("MODELCHECK_ECS2_BASE") or "http://127.0.0.1:" + os.environ["MODELCHECK_BROWSER_TEST_LOCAL_PORT"] + "/"
-CONFIG = Path(os.path.expanduser(os.getenv("MODELCHECK_BROWSER_TEST_LOCAL_CONFIG_DIR", str(Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / "modelcheck-browser-test"))))
+BASE = "http://127.0.0.1:" + str(int(os.environ["MODELCHECK_TEST_PORT"])) + "/"
+CONFIG = Path(os.environ["MODELCHECK_TEST_WORKSPACE"])
 
 
 def fail(message):
@@ -46,7 +46,7 @@ def post_and_json(page, action):
     return response.json()
 
 
-fixture_path = sys.argv[1] if len(sys.argv) == 2 else "/tmp/modelcheck-ecs2-route-fixture.json"
+fixture_path = sys.argv[1]
 fixture = read_fixture(fixture_path)
 station_id = fixture["station_id"]
 station_name = fixture["station_name"]
@@ -57,16 +57,18 @@ with TemporaryDirectory(prefix="modelcheck-route-browser-") as tmp, sync_playwri
     access_credential = (CONFIG / "access-password").read_text(encoding="utf-8").strip()
     login = api.post("api/login", data={"pass" + "word": access_credential}, max_redirects=0)
     if not login.ok:
-        fail(f"ECS2 工作台登录失败: HTTP {login.status}")
+        fail(f"工作台登录失败: HTTP {login.status}")
     state = api.get("api/state")
     if not state.ok:
-        fail(f"ECS2 工作台状态读取失败: HTTP {state.status}")
+        fail(f"工作台状态读取失败: HTTP {state.status}")
     initial_runs = len(state.json().get("runs") or [])
 
     context = playwright.chromium.launch_persistent_context(
         Path(tmp) / "profile", channel="chromium", headless=True,
+        args=["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
     )
     context.add_cookies(api.storage_state()["cookies"])
+    context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(BASE) else route.abort())
     context.on("dialog", lambda dialog: dialog.accept())
     page = context.new_page()
     page.goto(BASE)
@@ -121,6 +123,6 @@ with TemporaryDirectory(prefix="modelcheck-route-browser-") as tmp, sync_playwri
     final_state = api.get("api/state").json()
     if len(final_state.get("runs") or []) != initial_runs:
         fail("页面验收期间运行作品数量发生变化")
-    print("ECS2 页面验收通过：两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线；未生成作品")
+    print("本地页面验收通过：两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线；未生成作品")
     context.close()
     api.dispose()

@@ -6,7 +6,9 @@
     {"id": "gpt-5.4-slow-test", "scenario": "slow"},
     {"id": "gpt-5.4-failed-test", "scenario": "failed"},
     {"id": "gpt-5.4-cut-test", "scenario": "cut"},
-    {"id": "gpt-5.4-rate-limit-test", "scenario": "rate_limit"}
+    {"id": "gpt-5.4-rate-limit-test", "scenario": "rate_limit"},
+    {"id": "gpt-5.4-unavailable-test", "scenario": "unavailable"},
+    {"id": "gpt-5.4-timeout-test", "scenario": "timeout"}
   ],
   "default_scenario": "text",
   "scenarios": {
@@ -40,6 +42,14 @@
     "rate_limit": {
       "error_status": 429,
       "error_message": "synthetic rate limit"
+    },
+    "unavailable": {
+      "error_status": 503,
+      "error_message": "synthetic service unavailable"
+    },
+    "timeout": {
+      "initial_delay_ms": 60000,
+      "text": "响应等待结束。"
     }
   }
 }

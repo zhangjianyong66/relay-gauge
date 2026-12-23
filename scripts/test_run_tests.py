@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Regression tests for the test runner's affected-file and safety decisions."""
 
+from contextlib import nullcontext
+import os
+import socket
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 import run_tests
 import test_manifest
@@ -14,7 +19,9 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_web_changes_run_node_tests(self):
         selected = self.select("web/codex_routes_ui.js")
         self.assertTrue(selected["node"])
-        self.assertFalse(selected["go"])
+        self.assertTrue(selected["accept"])
+        self.assertTrue(selected["needs_mysql"])
+        self.assertEqual(selected["go_regex"], ["^TestLocalWorkspaceMySQL$"])
 
     def test_standalone_go_package_change_runs_that_package(self):
         selected = self.select("internal/responses/proxy.go")
@@ -55,7 +62,69 @@ class AffectedSelectionTests(unittest.TestCase):
 
     def test_route_code_does_not_fall_into_general_relay_filter(self):
         selected = self.select("internal/modelcheck/codex_routes_store.go")
-        self.assertEqual(selected["go_regex"], [run_tests.FILTERS["route"]])
+        self.assertTrue(selected["accept"])
+        self.assertEqual(selected["go_regex"], [run_tests.FILTERS["route"]+"|^TestLocalWorkspaceMySQL$"])
+
+    def test_browser_coverage_and_full_package_are_not_lost(self):
+        for path in ("web/index.html", "browser-extension/worker.js", "scripts/accept-route.py",
+                     "scripts/seed-codex-overview-fixture.py", "internal/modelcheck/site_egress.go",
+                     "scripts/run_tests.py", "cmd/modelcheck/main.go"):
+            with self.subTest(path=path):
+                self.assertTrue(self.select(path)["accept"])
+                self.assertEqual(self.select("internal/modelcheck/unknown.go", path)["go_regex"], [])
+        for path in ("docs/example.md", "internal/modelcheck/group_rankings.go"):
+            self.assertFalse(self.select(path)["accept"])
+
+    def test_inherited_database_and_external_settings_are_not_used(self):
+        source = dict(PELICAN_TEST_MYSQL_SOCKET="unexpected", MODELCHECK_LIVE_PRICE_TEST="1",
+                      MYSQL_PWD="unexpected", MODELCHECK_TEST_MYSQL_PID="unexpected", MODELCHECK_DATABASE="unexpected",
+                      MODELCHECK_EXTENSION_WORKSPACE_ORIGINS="unexpected", MODELCHECK_TEST_SESSION="serve",
+                      HTTPS_PROXY="unexpected", http_proxy="unexpected", MODELCHECK_REMOTE_HOST="unexpected")
+        optional = dict(MODELCHECK_TEST_CODEX="fixture-cli", PELICAN_TEST_WORKBENCH_A="fixture-a",
+                        PELICAN_TEST_WORKBENCH_LEGACY="fixture-legacy", PELICAN_TEST_BACKUP_DIR="fixture-dir")
+        source.update(optional)
+        for mode in ("quick", "affected", "accept", "serve", "disk", "race", *run_tests.FILTERS):
+            with self.subTest(mode=mode):
+                self.assertEqual(run_tests.test_environment(source, mode), {"GOFLAGS": ""})
+        self.assertEqual(run_tests.test_environment(source, "full"), {**optional, "GOFLAGS": ""})
+
+    def test_socket_must_belong_to_this_run(self):
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind("")  # Linux assigns a unique abstract socket.
+            listener.listen()
+            address = listener.getsockname()
+            run_tests.check_socket(address, os.getpid())
+            with self.assertRaisesRegex(RuntimeError, "mysqld"):
+                run_tests.check_socket(address, os.getpid() + 1)
+
+    def test_failed_suite_still_verifies_and_reports_cleanup(self):
+        report = {}
+        with patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                patch.object(run_tests, "snapshot", return_value="baseline") as snapshot:
+            with self.assertRaisesRegex(RuntimeError, "test failure"):
+                with run_tests.database("full", {}, report):
+                    raise RuntimeError("test failure")
+            self.assertEqual(snapshot.call_count, 2)
+            self.assertEqual(report["cleanup"], "pass")
+
+    def test_database_mismatch_never_counts_as_success(self):
+        report = {}
+        with patch("os.getuid", return_value=1000), \
+                patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))) as factory, \
+                patch.object(run_tests, "snapshot", side_effect=["baseline", "unexpected"]):
+            with self.assertRaisesRegex(RuntimeError, "清单不一致"):
+                with run_tests.database("disk", {}, report):
+                    pass
+            factory.assert_called_once_with({}, True)
+            self.assertNotEqual(report["cleanup"], "pass")
+
+    def test_storage_prefers_executable_tmpfs_unless_disk_requested(self):
+        with patch("os.access", return_value=True), patch("os.statvfs", return_value=SimpleNamespace(f_flag=0)), \
+                patch("shutil.disk_usage", return_value=SimpleNamespace(free=2**31)), \
+                patch("subprocess.check_output", side_effect=lambda cmd, **kwargs: "tmpfs" if cmd[-1]=="/dev/shm" else "ext4"):
+            self.assertEqual(run_tests.storage_root(False), ("/dev/shm", "tmpfs"))
+            self.assertEqual(run_tests.storage_root(True), ("/tmp", "磁盘"))
 
     def test_manifest_owns_route_billing_relay_and_shared_packages(self):
         cases = {
@@ -80,7 +149,7 @@ class AffectedSelectionTests(unittest.TestCase):
                 self.assertTrue(domain["regex"])
 
     def test_optional_skips_have_a_report_category(self):
-        expected = {"benchmark", "ecs2", "external_service", "external_cli", "historical_binary"}
+        expected = {"benchmark", "external_service", "external_cli", "historical_binary"}
         self.assertTrue(test_manifest.OPTIONAL_TESTS)
         self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= expected)
         self.assertEqual(set(test_manifest.OPTIONAL_TESTS), run_tests.OPTIONAL)

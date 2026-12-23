@@ -1,4 +1,4 @@
-"""Run via accept-ecs2.sh after verifying the SSH tunnel and database."""
+"""Run inside the disposable local acceptance workspace."""
 import io
 import os
 import sys
@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://127.0.0.1:" + os.environ["MODELCHECK_BROWSER_TEST_LOCAL_PORT"] + "/"
+BASE = "http://127.0.0.1:" + str(int(os.environ["MODELCHECK_TEST_PORT"])) + "/"
 SITE = "https://www.999555999.com/"
-CONFIG = Path(os.path.expanduser(os.getenv("MODELCHECK_BROWSER_TEST_LOCAL_CONFIG_DIR", str(Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / "modelcheck-browser-test"))))
+CONFIG = Path(os.environ["MODELCHECK_TEST_WORKSPACE"])
 calls = Counter()
 blocked = False
 
@@ -25,7 +25,7 @@ def intercept(route):
     if not url.startswith(SITE) or route.request.method != "GET":
         return route.abort()
     if url == SITE + "keys":
-        return route.fulfill(content_type="text/html", body="<html>Fixture</html>")
+        return route.fulfill(content_type="text/html", body='<html><body id="fixture">Fixture</body></html>')
     path = urlsplit(url).path
     data = {
         "/api/v1/user/aff": {"aff_code": "fixture", "user_id": 42},
@@ -117,7 +117,8 @@ with TemporaryDirectory() as tmp, sync_playwright() as pw:
         archive.extractall(extension)
     context = pw.chromium.launch_persistent_context(
         Path(tmp) / "profile", channel="chromium", headless=True,
-        args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}"],
+        args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}",
+              "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
     )
     context.route("**/*", intercept)
     context.add_init_script("""if (location.origin === 'https://www.999555999.com')
@@ -125,6 +126,7 @@ with TemporaryDirectory() as tmp, sync_playwright() as pw:
     context.add_cookies(api.storage_state()["cookies"])
     page = context.new_page()
     page.goto(BASE)
+    page.bring_to_front()
     assert page.url == BASE
 
     def send(action, **extra):
@@ -136,8 +138,20 @@ with TemporaryDirectory() as tmp, sync_playwright() as pw:
 
     assert send("hello")["rate_limit_recovery"]
     with context.expect_page() as opened:
-        session = send("open")["session"]
-    opened.value.wait_for_load_state()
+        result = send("open")
+        assert result.get("ok"), result.get("code")
+        session = result["session"]
+    site = opened.value
+    # tabs.create may navigate before Playwright attaches. Chromium cannot
+    # resolve external hosts; replay only the expected navigation under route().
+    if site.url.startswith("chrome-error:"):
+        cdp = context.new_cdp_session(site)
+        frame = cdp.send("Page.getFrameTree")["frameTree"]["frame"]
+        cdp.detach()
+        assert frame.get("unreachableUrl") == SITE + "keys", "扩展未打开预期的模拟站点页面"
+        site.goto(SITE + "keys")
+    site.locator("body#fixture").wait_for()
+    assert site.url == SITE + "keys"
     for refresh in (True, False):
         result = send("list", session=session, refresh_groups=refresh)
         assert result["ok"], result.get("code")

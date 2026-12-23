@@ -42,18 +42,23 @@ func preflightTestTarget(t *testing.T, db *sql.DB) mysqlSettings {
 func writePreflightTestConfig(t *testing.T, config mysqlSettings, key string) string {
 	t.Helper()
 	dir := t.TempDir()
+	writeWorkspaceConfig(t, dir, config, key, preflightAccessPassword)
+	return dir
+}
+
+func writeWorkspaceConfig(t *testing.T, dir string, config mysqlSettings, key, password string) {
+	t.Helper()
 	data, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]string{
-		"mysql.json": string(data), "master-key": key, "access-password": preflightAccessPassword,
+		"mysql.json": string(data), "master-key": key, "access-password": password,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(value+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return dir
 }
 
 func preflightTestRows(t *testing.T, db *sql.DB, query string) []string {
@@ -302,9 +307,7 @@ func launchTestWorkbench(t *testing.T, binary, dir string, env []string) testWor
 	}
 	t.Cleanup(func() { logFile.Close() })
 	cmd := exec.Command(binary, "-config-dir", dir, "-listen", "127.0.0.1:0")
-	if env != nil {
-		cmd.Env = append(os.Environ(), env...)
-	}
+	cmd.Env = append(workbenchEnvironment(), env...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -354,6 +357,19 @@ func launchTestWorkbench(t *testing.T, binary, dir string, env []string) testWor
 		case <-poll.C:
 		}
 	}
+}
+
+// The server and browser only need their own configuration, never the
+// temporary instance's administrative credentials or deployment settings.
+func workbenchEnvironment() []string {
+	var env []string
+	for _, pair := range os.Environ() {
+		key, _, _ := strings.Cut(pair, "=")
+		if !strings.HasPrefix(key, "PELICAN_") && !strings.HasPrefix(key, "MODELCHECK_") && !strings.HasPrefix(key, "MYSQL_") {
+			env = append(env, pair)
+		}
+	}
+	return env
 }
 
 func workbenchListeningAddress(output []byte) string {
