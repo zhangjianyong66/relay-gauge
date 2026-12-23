@@ -108,3 +108,51 @@ jobs:
           path: ${{ runner.temp }}/modelcheck-full.json
           if-no-files-found: ignore
           retention-days: 14
+
+  browser_accept:
+    needs: security
+    name: Browser acceptance with isolated MySQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install MySQL server and client
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+
+      - name: Install Python Playwright and Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/modelcheck-venv"
+          "$RUNNER_TEMP/modelcheck-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/modelcheck-venv/bin/python" -m pip install -r requirements.txt
+          "$RUNNER_TEMP/modelcheck-venv/bin/python" -m playwright install --with-deps chromium
+          echo "$RUNNER_TEMP/modelcheck-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run browser acceptance suite
+        run: ./scripts/test.sh accept --report "$RUNNER_TEMP/modelcheck-accept.json"
+
+      - name: Upload browser acceptance report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: modelcheck-browser-accept-${{ github.run_id }}
+          path: ${{ runner.temp }}/modelcheck-accept.json
+          if-no-files-found: error
+          retention-days: 14
