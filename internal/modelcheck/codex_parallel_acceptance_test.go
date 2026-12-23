@@ -488,7 +488,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		}{
 			{"rate limit", http.StatusTooManyRequests, "upstream_error", "HTTP 429"},
 			{"server error", http.StatusServiceUnavailable, "upstream_error", "HTTP 503"},
-			{"timeout", http.StatusGatewayTimeout, "upstream_timeout", "超过 10 分钟总时限"},
+			{"timeout", http.StatusGatewayTimeout, "upstream_timeout", "等待上游响应超时"},
 			{"cut", http.StatusOK, "", "上游在成功终态前结束"},
 		} {
 			t.Run(tc.outcome, func(t *testing.T) {

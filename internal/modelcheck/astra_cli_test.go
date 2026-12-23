@@ -1,0 +1,230 @@
+package modelcheck
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"modelcheck/internal/responses"
+)
+
+func checkAstraTools(t *testing.T, bin string) {
+	const model = "gpt-6.3-astra"
+	home := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	run := func(args ...string) []byte {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Dir = home
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("CLI %s: %v", args[0], err)
+		}
+		return out
+	}
+	var bundled struct {
+		Models []struct {
+			Slug string
+			Base string `json:"base_instructions"`
+		}
+	}
+	if err := json.Unmarshal(run("debug", "models", "--bundled"), &bundled); err != nil {
+		t.Fatal(err)
+	}
+	var base string
+	for _, m := range bundled.Models {
+		if m.Slug == model {
+			base = m.Base
+		}
+	}
+	if base == "" {
+		t.Fatal("missing bundled Astra instructions")
+	}
+	var parent, child atomic.Int32
+	var catalogVersion, catalogAgentVersion atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model     string
+			Reasoning struct{ Effort string }
+			Text      struct{ Verbosity string }
+			Input     []struct {
+				Role    string
+				Type    string
+				CallID  string `json:"call_id"`
+				Output  json.RawMessage
+				Content []struct{ Type, Text, Detail string }
+			}
+			Tools []json.RawMessage
+		}
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil || json.Unmarshal(body, &req) != nil || req.Model != model || r.URL.Path != "/v1/responses" {
+			t.Error("unexpected upstream request")
+			w.WriteHeader(400)
+			return
+		}
+		worker := bytes.Contains(body, []byte("fixture-worker"))
+		var instructions, original bool
+		outputs := map[string]string{}
+		for _, item := range req.Input {
+			for _, part := range item.Content {
+				instructions = instructions || item.Role == "developer" && strings.Contains(part.Text, base)
+				original = original || part.Type == "input_image" && part.Detail == "original"
+			}
+			if item.Output != nil {
+				outputs[item.CallID] = string(item.Output)
+			}
+		}
+		if req.Reasoning.Effort != "high" {
+			t.Errorf("worker=%v effort %q", worker, req.Reasoning.Effort)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		finish := func(id string, item any) {
+			encoded, _ := json.Marshal(item)
+			fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q}}\n\n", encoded, id)
+		}
+		reply := func(value string) {
+			finish(value, map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": value}}})
+		}
+		if worker {
+			child.Add(1)
+			reply("child-ok")
+			return
+		}
+		switch parent.Add(1) {
+		case 1:
+			if !instructions || !original || req.Text.Verbosity != "medium" {
+				t.Errorf("instructions=%v original=%v verbosity=%q", instructions, original, req.Text.Verbosity)
+			}
+			finish("edit", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "edit", "input": `text(await tools.apply_patch("*** Begin Patch\n*** Add File: result.txt\n+patched\n*** End Patch\n"))`})
+		case 2:
+			if !strings.Contains(outputs["edit"], "Script completed") {
+				t.Error("patch not completed")
+			}
+			finish("read", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "read", "input": `text(await tools.exec_command({cmd:"cat result.txt"}))`})
+		case 3:
+			if !strings.Contains(outputs["read"], "patched") {
+				t.Error("missing patched file output")
+			}
+			spawnOffered := false
+			toolSummary := make([]string, 0, len(req.Tools))
+			for _, raw := range req.Tools {
+				var tool map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &tool); err != nil {
+					t.Errorf("invalid tool metadata JSON")
+					continue
+				}
+				var values []string
+				for _, key := range []string{"type", "namespace", "name"} {
+					var value string
+					if json.Unmarshal(tool[key], &value) == nil && value != "" {
+						values = append(values, key+"="+value)
+						if key == "name" && value == "spawn_agent" {
+							spawnOffered = true
+						}
+					}
+				}
+				var nested []struct{ Name string }
+				if json.Unmarshal(tool["tools"], &nested) == nil {
+					for _, item := range nested {
+						values = append(values, "nested="+item.Name)
+						spawnOffered = spawnOffered || item.Name == "spawn_agent"
+					}
+				}
+				toolSummary = append(toolSummary, strings.Join(values, ","))
+			}
+			if !spawnOffered {
+				t.Errorf("CLI did not advertise spawn_agent; received %d tool declarations: %v", len(req.Tools), toolSummary)
+			}
+			finish("spawn", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn", "arguments": `{"task_name":"check","message":"fixture-worker","fork_turns":"none"}`})
+		default:
+			t.Errorf("unexpected parent follow-up request %d", parent.Load())
+			reply("unexpected-parent-follow-up")
+		}
+	}))
+	defer upstream.Close()
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, upstream.Client().Transport)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			var catalog struct {
+				Models []struct {
+					Slug              string `json:"slug"`
+					MultiAgentVersion string `json:"multi_agent_version"`
+				}
+			}
+			catalogVersion.Store(r.URL.Query().Get("client_version"))
+			recorder := httptest.NewRecorder()
+			proxy.ServeHTTP(recorder, r)
+			if json.Unmarshal(recorder.Body.Bytes(), &catalog) == nil {
+				for _, entry := range catalog.Models {
+					if entry.Slug == model {
+						catalogAgentVersion.Store(entry.MultiAgentVersion)
+					}
+				}
+			}
+			for key, values := range recorder.Header() {
+				for _, value := range values {
+					w.Header().Add(key, value)
+				}
+			}
+			w.WriteHeader(recorder.Code)
+			_, _ = w.Write(recorder.Body.Bytes())
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	cfg := fmt.Sprintf(`model = "gpt-6.3-astra"
+model_provider = "fixture"
+model_reasoning_effort = "high"
+model_verbosity = "medium"
+web_search = "disabled"
+[analytics]
+enabled = false
+[model_providers.fixture]
+name = "Fixture"
+base_url = "%[1]s/v1"
+model_catalog_url = "%[1]s/v1/models"
+env_key = "FIXTURE_KEY"
+wire_api = "responses"
+stream_idle_timeout_ms = 180000
+request_max_retries = 0
+stream_max_retries = 0
+`, server.URL)
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var picture bytes.Buffer
+	if err := png.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 16, 16))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "input.png"), picture.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// V2 needs a parent rollout, so rely on TempDir cleanup instead of --ephemeral.
+	out := run("exec", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "--image", "input.png", "--", "Protocol check")
+	gotCatalogVersion, _ := catalogVersion.Load().(string)
+	gotAgentVersion, _ := catalogAgentVersion.Load().(string)
+	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" {
+		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q; want 0.179.0 and v2", gotCatalogVersion, gotAgentVersion)
+	}
+	if !bytes.Contains(out, []byte("child-ok")) || parent.Load() != 3 || child.Load() != 1 {
+		t.Fatalf("expected three parent requests and one completed child request, got parent=%d child=%d child result=%t",
+			parent.Load(), child.Load(), bytes.Contains(out, []byte("child-ok")))
+	}
+}

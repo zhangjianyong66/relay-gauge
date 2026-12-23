@@ -2,11 +2,13 @@ package responses
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -16,102 +18,170 @@ func (roundTrip idleTimeoutRoundTripper) RoundTrip(request *http.Request) (*http
 	return roundTrip(request)
 }
 
-type idleTimeoutBody struct {
-	ctx  context.Context
-	sent bool
+// Each chunk arrives after one interval. After the last one the upstream
+// stays silent until the proxy cancels, unless it explicitly ends the stream.
+type timeoutBody struct {
+	ctx      context.Context
+	interval time.Duration
+	chunks   []string
+	end      bool
 }
 
-func (body *idleTimeoutBody) Read(buffer []byte) (int, error) {
-	if !body.sent {
-		body.sent = true
-		return copy(buffer, "data: started\n\n"), nil
+func (b *timeoutBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		if b.end {
+			return 0, io.EOF
+		}
+		<-b.ctx.Done()
+		return 0, b.ctx.Err()
 	}
-	<-body.ctx.Done()
-	return 0, body.ctx.Err()
+	select {
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	case <-time.After(b.interval):
+		chunk := b.chunks[0]
+		b.chunks = b.chunks[1:]
+		return copy(p, chunk), nil
+	}
 }
 
-func (*idleTimeoutBody) Close() error { return nil }
+func (*timeoutBody) Close() error { return nil }
 
-func TestProxyCancelsUpstreamAfterIdleTimeout(t *testing.T) {
-	for _, test := range []struct {
-		name        string
-		requestBody string
-		response    func(*http.Request) (*http.Response, error)
-		wantStatus  int
-		wantMessage string
+type timeoutRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *timeoutRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestProxyUpstreamTimeouts(t *testing.T) {
+	const heartbeat = ": ping\n\n"
+	const completed = "data: {\"type\":\"response.completed\"}\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name                    string
+		idle, total             time.Duration
+		chat, stream, noHeaders bool
+		transportTimeout        bool
+		interval, disconnect    time.Duration
+		chunks                  []string
+		end                     bool
+		elapsed                 time.Duration
+		status, kind, message   string
 	}{
 		{
-			name:        "waiting for response headers",
-			requestBody: `{"model":"gpt-5","stream":true}`,
-			response: func(request *http.Request) (*http.Response, error) {
-				<-request.Context().Done()
-				return nil, request.Context().Err()
-			},
-			wantStatus: http.StatusGatewayTimeout, wantMessage: upstreamIdleTimeoutMessage,
+			name: "default idle waiting for headers", noHeaders: true, stream: true,
+			elapsed: 2 * time.Minute, status: "error", kind: "upstream_idle_timeout", message: "上游连续 2 分钟未返回响应数据。",
 		},
 		{
-			name:        "waiting for response body",
-			requestBody: `{"model":"gpt-5","stream":true}`,
-			response: func(request *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusOK,
-					Header: http.Header{"Content-Type": {"text/event-stream"}},
-					Body:   &idleTimeoutBody{ctx: request.Context()}}, nil
-			},
-			wantStatus: http.StatusOK, wantMessage: upstreamIdleTimeoutMessage,
+			name: "custom idle waiting for headers", idle: 25 * time.Millisecond, noHeaders: true,
+			elapsed: 25 * time.Millisecond, status: "error", kind: "upstream_idle_timeout", message: "上游连续 25 毫秒未返回响应数据。",
 		},
 		{
-			name:        "waiting for JSON response body",
-			requestBody: `{"model":"gpt-5"}`,
-			response: func(request *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusOK,
-					Header: http.Header{"Content-Type": {"application/json"}},
-					Body:   &idleTimeoutBody{ctx: request.Context()}}, nil
-			},
-			wantStatus: http.StatusGatewayTimeout, wantMessage: upstreamIdleTimeoutMessage,
+			name: "silent JSON after bytes", chat: true, idle: 3 * time.Second, interval: 2 * time.Second, chunks: []string{"{"},
+			elapsed: 5 * time.Second, status: "error", kind: "upstream_idle_timeout", message: "上游连续 3 秒未返回响应数据。",
+		},
+		{
+			name: "silent SSE after heartbeats", stream: true, idle: 3 * time.Second, interval: 2 * time.Second, chunks: []string{heartbeat, heartbeat},
+			elapsed: 7 * time.Second, status: "error", kind: "upstream_idle_timeout", message: "上游连续 3 秒未返回响应数据。",
+		},
+		{
+			name: "continuous Responses SSE", stream: true, idle: 3 * time.Second, interval: 2 * time.Second, chunks: []string{heartbeat, heartbeat, completed},
+			elapsed: 6 * time.Second, status: "success",
+		},
+		{
+			name: "continuous Chat SSE", chat: true, stream: true, idle: 3 * time.Second, interval: 2 * time.Second, chunks: []string{heartbeat, heartbeat, done}, end: true,
+			elapsed: 6 * time.Second, status: "success",
+		},
+		{
+			name: "client disconnect", stream: true, interval: time.Second, chunks: []string{heartbeat}, disconnect: 2 * time.Second,
+			elapsed: 2 * time.Second, status: "disconnected", message: "客户端在成功终态前断开。",
+		},
+		{
+			name: "upstream disconnect", stream: true, interval: time.Second, chunks: []string{heartbeat}, end: true,
+			elapsed: time.Second, status: "error", kind: "stream", message: "上游在成功终态前结束事件流。",
+		},
+		{
+			name: "total before headers", total: 4 * time.Second, noHeaders: true,
+			elapsed: 4 * time.Second, status: "error", kind: "upstream_timeout", message: "上游请求超过 4 秒总时限。",
+		},
+		{
+			name: "default total during JSON", idle: 11 * time.Minute,
+			elapsed: 10 * time.Minute, status: "error", kind: "upstream_timeout", message: "上游请求超过 10 分钟总时限。",
+		},
+		{
+			name: "heartbeats cannot extend total", stream: true, chat: true, idle: 3 * time.Second, total: 5 * time.Second,
+			interval: 2 * time.Second, chunks: []string{heartbeat, heartbeat},
+			elapsed: 5 * time.Second, status: "error", kind: "upstream_timeout", message: "上游请求超过 5 秒总时限。",
+		},
+		{
+			name: "transport timeout before total", noHeaders: true, transportTimeout: true,
+			status: "error", kind: "timeout", message: "等待上游响应超时。",
 		},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			proxy := NewProxy(func(string) error { return nil }, func(string, string) (Upstream, error) {
-				return Upstream{BaseURL: "https://upstream.example/v1"}, nil
-			}, nil)
-			proxy.idleTimeout = 25 * time.Millisecond
-			proxy.transportOverride = idleTimeoutRoundTripper(test.response)
-			var latest RequestRecord
-			proxy.SetRecorder(func(record RequestRecord) error {
-				latest = record
-				return nil
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var latest RequestRecord
+				var health HealthResult
+				proxy := NewProxy(func(string) error { return nil }, func(string, string) (Upstream, error) {
+					return Upstream{BaseURL: "https://upstream.example/v1", Health: func(h HealthResult) { health = h }}, nil
+				}, idleTimeoutRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if tc.transportTimeout {
+						return nil, context.DeadlineExceeded
+					}
+					if tc.noHeaders {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {r.Header.Get("Accept")}},
+						Body: &timeoutBody{ctx: r.Context(), interval: tc.interval, chunks: tc.chunks, end: tc.end}}, nil
+				}))
+				proxy.SetTimeouts(tc.idle, tc.total)
+				proxy.SetRecorder(func(record RequestRecord) error { latest = record; return nil })
+				path, body := "/v1/responses", `{"model":"gpt-5"}`
+				if tc.chat {
+					path = "/v1/chat/completions"
+				}
+				if tc.stream {
+					body = `{"model":"gpt-5","stream":true}`
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if tc.disconnect > 0 {
+					time.AfterFunc(tc.disconnect, cancel)
+				}
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer client-key")
+				w := &timeoutRecorder{ResponseRecorder: httptest.NewRecorder()}
+				start := time.Now()
+				proxy.ServeHTTP(w, req)
+				if elapsed := time.Since(start); elapsed != tc.elapsed || latest.Status != tc.status || latest.Error != tc.message {
+					t.Fatalf("elapsed %v, status %q, reason %q", elapsed, latest.Status, latest.Error)
+				}
+				if health.Outcome != tc.status || health.Kind != tc.kind || health.Reason != tc.message {
+					t.Errorf("health = %+v", health)
+				}
+				if tc.stream && !tc.noHeaders {
+					if w.Code != http.StatusOK || w.Body.String() != strings.Join(tc.chunks, "") {
+						t.Errorf("unexpected SSE response, status %d", w.Code)
+					}
+					return
+				}
+				var payload struct {
+					Error struct{ Code, Message string }
+				}
+				code := tc.kind
+				if code == "timeout" {
+					code = "upstream_timeout"
+				}
+				if w.Code != http.StatusGatewayTimeout || !w.deadline.After(time.Now()) || json.Unmarshal(w.Body.Bytes(), &payload) != nil ||
+					payload.Error.Code != code || payload.Error.Message != tc.message {
+					t.Errorf("status %d, error %+v, write time left %v", w.Code, payload.Error, time.Until(w.deadline))
+				}
 			})
-			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(test.requestBody))
-			request.Header.Set("Authorization", "Bearer client-key")
-			response := httptest.NewRecorder()
-			proxy.ServeHTTP(response, request)
-
-			if response.Code != test.wantStatus || latest.Status != "error" || latest.Error != test.wantMessage ||
-				!strings.Contains(response.Body.String(), test.wantMessage) && test.wantStatus == http.StatusGatewayTimeout {
-				t.Fatalf("response status %d, record status %q error %q, body %q",
-					response.Code, latest.Status, latest.Error, response.Body.String())
-			}
 		})
 	}
-}
-
-func TestUpstreamIdleWatchResetsForReceivedData(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	watch := newUpstreamIdleWatch(80*time.Millisecond, cancel)
-	watch.start()
-	reader := &upstreamActivityReader{Reader: strings.NewReader("firstsecond"), activity: watch.reset}
-	buffer := make([]byte, 5)
-	if _, err := io.ReadFull(reader, buffer); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(45 * time.Millisecond)
-	if _, err := io.ReadFull(reader, buffer); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(45 * time.Millisecond)
-	if watch.expiredState() || ctx.Err() != nil {
-		t.Fatal("upstream data did not reset the idle timeout")
-	}
-	watch.stop()
 }

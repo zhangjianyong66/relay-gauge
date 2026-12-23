@@ -136,15 +136,20 @@ type Proxy struct {
 	transportOverride http.RoundTripper
 	record            func(RequestRecord) error
 	liveObserver      func(RequestRecord)
+	compatCatalog     bool
 	idleTimeout       time.Duration
+	totalTimeout      time.Duration
 }
 
 // NewProxy accepts a lookup that checks the client key and uses an empty model for the catalog.
 func NewProxy(authorize func(clientKey string) error, lookup func(clientKey, model string) (Upstream, error), transport http.RoundTripper) *Proxy {
-	return &Proxy{authorize: authorize, lookup: lookup, transport: transport, idleTimeout: upstreamIdleTimeout}
+	return &Proxy{authorize: authorize, lookup: lookup, transport: transport, idleTimeout: upstreamIdleTimeout, totalTimeout: responsesTimeout}
 }
 
 func (p *Proxy) SetRecorder(record func(RequestRecord) error) { p.record = record }
+
+// SetCompatibilityCatalog opts out of all version-specific capabilities at startup.
+func (p *Proxy) SetCompatibilityCatalog(enabled bool) { p.compatCatalog = enabled }
 
 // SetLiveObserver registers a process-local observer for in-flight request snapshots.
 func (p *Proxy) SetLiveObserver(observer func(RequestRecord)) { p.liveObserver = observer }
@@ -222,7 +227,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeRelayLookupError(w, err, "")
 			return
 		}
-		writeResponsesModels(w, upstream.Models)
+		var version string
+		if versions := r.URL.Query()["client_version"]; !p.compatCatalog && len(versions) == 1 {
+			version = versions[0]
+		}
+		writeResponsesModels(w, upstream.Models, version)
 		return
 	}
 	if err := p.authorize(key); err != nil {
@@ -344,15 +353,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !chat {
 		endpoint = strings.TrimSuffix(endpoint, "/chat/completions") + "/responses"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), responsesTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), p.totalTimeout)
 	defer cancel()
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	defer cancelRequest()
-	idleTimeout := p.idleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = upstreamIdleTimeout
-	}
-	idleWatch := newUpstreamIdleWatch(idleTimeout, cancelRequest)
+	requestCtx, cancelRequest := context.WithCancelCause(ctx)
+	defer cancelRequest(nil)
+	idleWatch := newUpstreamIdleWatch(p.idleTimeout, cancelRequest)
 	defer idleWatch.stop()
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -373,7 +378,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The workbench has a shorter write deadline. Bound the entire relay request separately.
 	writer := http.NewResponseController(w)
 	deadline, _ := ctx.Deadline()
-	if err := writer.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	// Leave time to write a 504 after the upstream deadline fires.
+	if err := writer.SetWriteDeadline(deadline.Add(time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		reason = "无法建立中转响应。"
 		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", reason)
 		return
@@ -385,7 +391,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			transport = p.transport
 		}
 	}
-	idleWatch.start()
+	if p.idleTimeout < p.totalTimeout {
+		idleWatch.start()
+	}
 	response, err := transport.RoundTrip(request)
 	if upstream.Observe != nil {
 		defer func() {
@@ -407,10 +415,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			result, reason = "disconnected", "客户端在上游响应前断开。"
 			return
 		}
-		if idleWatch.expiredState() {
-			healthKind = idleWatch.timeoutCode()
-			reason = upstreamIdleTimeoutMessage
-			relayError(w, http.StatusGatewayTimeout, "upstream_idle_timeout", reason)
+		if requestCtx.Err() != nil {
+			healthKind, reason = p.timeoutFailure(requestCtx)
+			relayError(w, http.StatusGatewayTimeout, healthKind, reason)
 			return
 		}
 		if errors.Is(err, relaytransport.ErrProxyUnavailable) || errors.Is(err, relaytransport.ErrProxyAddress) || errors.Is(err, relaytransport.ErrProxyNotConfigured) {
@@ -422,7 +429,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var networkError net.Error
 		if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkError) && networkError.Timeout() {
 			healthKind = "timeout"
-			reason = "上游请求超过 10 分钟总时限。"
+			reason = "等待上游响应超时。"
 			relayError(w, http.StatusGatewayTimeout, "upstream_timeout", reason)
 			return
 		}
@@ -474,10 +481,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				healthKind = "business"
 			}
 		}
-		if r.Context().Err() == nil && requestCtx.Err() != nil {
-			healthKind = idleWatch.timeoutCode()
-			result, reason = "error", idleWatch.timeoutMessage()
-			relayError(w, http.StatusGatewayTimeout, idleWatch.timeoutCode(), reason)
+		if result == "disconnected" && r.Context().Err() == nil && requestCtx.Err() != nil {
+			result = "error"
+			healthKind, reason = p.timeoutFailure(requestCtx)
+			relayError(w, http.StatusGatewayTimeout, healthKind, reason)
 		}
 		if track {
 			p.publishLive(entry)
@@ -523,8 +530,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if r.Context().Err() != nil {
 					terminal, terminalReason = "disconnected", "客户端在成功终态前断开。"
 				} else if requestCtx.Err() != nil {
-					healthKind = idleWatch.timeoutCode()
-					terminal, terminalReason = "error", idleWatch.timeoutMessage()
+					terminal = "error"
+					healthKind, terminalReason = p.timeoutFailure(requestCtx)
 				} else {
 					healthKind = "stream"
 					terminal, terminalReason = "error", "上游在成功终态前结束事件流。"
@@ -618,13 +625,13 @@ func rejectResponsesKey(w http.ResponseWriter) {
 	relayError(w, http.StatusUnauthorized, "invalid_api_key", ErrUnauthorized.Error())
 }
 
-func writeResponsesModels(w http.ResponseWriter, models []string) {
+func writeResponsesModels(w http.ResponseWriter, models []string, version string) {
 	catalog := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		if !gptmodel.IsText(model) {
 			continue
 		}
-		entry, ok := modelCatalogEntry(model, len(catalog))
+		entry, ok := modelCatalogEntry(model, len(catalog), version)
 		if !ok {
 			relayError(w, http.StatusServiceUnavailable, "model_catalog_metadata_missing",
 				"模型 "+model+" 没有匹配的 Codex CLI 目录元数据，请更新模型目录映射后重试。")

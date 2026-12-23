@@ -11,7 +11,7 @@ import (
 
 func TestModelCatalogCapabilities(t *testing.T) {
 	w := httptest.NewRecorder()
-	writeResponsesModels(w, []string{"gpt-image-1", "gpt-6.3-astra", "gpt-5.5", "gpt-6.2-sol"})
+	writeResponsesModels(w, []string{"gpt-image-1", "gpt-6.3-astra", "gpt-5.5", "gpt-6.2-sol"}, "")
 	var catalog struct {
 		Models []struct {
 			Slug             string
@@ -70,7 +70,7 @@ func TestModelCatalogRejectsUnknownSlug(t *testing.T) {
 		}
 	}
 	w := httptest.NewRecorder()
-	writeResponsesModels(w, []string{"gpt-6.3-astra", "gpt-6.3-astra-custom"})
+	writeResponsesModels(w, []string{"gpt-6.3-astra", "gpt-6.3-astra-custom"}, "0.180.0")
 	if w.Code != 503 || !strings.Contains(w.Body.String(), "model_catalog_metadata_missing") || !strings.Contains(w.Body.String(), "gpt-6.3-astra-custom") {
 		t.Fatalf("unknown model catalog response = %d %s", w.Code, w.Body)
 	}
