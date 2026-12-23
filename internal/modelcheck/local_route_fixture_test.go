@@ -18,7 +18,7 @@ import (
 	"modelcheck/internal/routeprobe"
 )
 
-type ecs2RouteFixture struct {
+type localRouteFixture struct {
 	Version        int     `json:"version"`
 	NodeID         string  `json:"node_id"`
 	StationID      int64   `json:"station_id"`
@@ -31,72 +31,7 @@ type ecs2RouteFixture struct {
 	OriginalRoutes *string `json:"original_routes"`
 }
 
-func TestECS2RouteFixture(t *testing.T) {
-	action := os.Getenv("MODELCHECK_ECS2_FIXTURE_ACTION")
-	if action != "create" && action != "cleanup" {
-		t.Skip("run scripts/ecs2-route-fixture.sh to manage ECS2 route fixtures")
-	}
-	if os.Getenv("PELICAN_TEST_MYSQL_SOCKET") != "" {
-		t.Fatal("ECS2 fixture operations cannot share a process with disposable MySQL tests")
-	}
-	socket := os.Getenv("MODELCHECK_ECS2_SOCKET")
-	fixturePath := os.Getenv("MODELCHECK_ECS2_FIXTURE")
-	if socket == "" || fixturePath == "" {
-		t.Fatal("MODELCHECK_ECS2_SOCKET and MODELCHECK_ECS2_FIXTURE are required")
-	}
-
-	db, nodeID, key, target := openECS2FixtureDatabase(t, socket)
-	defer db.Close()
-	if action == "create" {
-		createECS2RouteFixture(t, db, nodeID, key, target.Database, fixturePath)
-		return
-	}
-	cleanupECS2RouteFixture(t, db, nodeID, target.Database, fixturePath)
-}
-
-func openECS2FixtureDatabase(t *testing.T, socket string) (*sql.DB, string, []byte, databaseTarget) {
-	t.Helper()
-	cfg, configDir := ecs2TestSettings(t, socket)
-	db, err := cfg.openDatabase()
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyRaw, err := os.ReadFile(filepath.Join(configDir, "master-key"))
-	if err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	key, err := hex.DecodeString(strings.TrimSpace(string(keyRaw)))
-	if err != nil || len(key) != 32 {
-		db.Close()
-		t.Fatalf("主密钥无效: %v", err)
-	}
-	storedNodeID, err := os.ReadFile(filepath.Join(configDir, "node-id"))
-	if err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	nodeID := strings.TrimSpace(string(storedNodeID))
-	if nodeID == "" {
-		db.Close()
-		t.Fatal("ECS2 node-id 为空")
-	}
-	store, err := connectStore(t.Context(), db, key)
-	if err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	store.nodeID = nodeID
-	if err := store.verifyDatabase(t.Context(), cfg.Target); err != nil {
-		store.conn.Close()
-		db.Close()
-		t.Fatal(err)
-	}
-	store.conn.Close()
-	return db, nodeID, key, cfg.Target
-}
-
-func createECS2RouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte, databaseName, fixturePath string) {
+func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte, fixturePath string) {
 	t.Helper()
 	if !filepath.IsAbs(fixturePath) {
 		t.Fatal("夹具路径必须是绝对路径")
@@ -121,11 +56,14 @@ func createECS2RouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte,
 		{marker + " sol", "gpt-5.6-sol", "fixture-sol-key"},
 	}
 	proxyName := marker + " proxy"
-	fixture := ecs2RouteFixture{Version: 1, NodeID: nodeID, StationName: marker, ProxyName: proxyName}
+	fixture := localRouteFixture{Version: 1, NodeID: nodeID, StationName: marker, ProxyName: proxyName}
 	err = store.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		var original []byte
-		// Lock the shared route row before creating any object so a concurrent
-		// administrator change causes the whole fixture creation to roll back.
+		// The settings API joins routes from this singleton. A fresh workspace
+		// has not yet saved any relay settings or issued a client key.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_settings (id) VALUES (1) ON DUPLICATE KEY UPDATE id = id`); err != nil {
+			return err
+		}
 		original, err = lockCodexModelRoutes(ctx, tx)
 		if err != nil {
 			return err
@@ -282,43 +220,24 @@ func createECS2RouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte,
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("ECS2 夹具已创建: station=%d groups=%v connection=%d proxy=%s fixture=%s", fixture.StationID, fixture.GroupIDs, fixture.ConnectionID, fixture.ProxyID, fixturePath)
+	settings, err := store.codexRelaySettings()
+	if err != nil || len(settings.Routes) != len(models) {
+		t.Fatalf("本地路线夹具读取失败: routes=%d err=%v", len(settings.Routes), err)
+	}
 }
 
-func saveECS2FixturePassingWork(t *testing.T, store *store, db *sql.DB, groupID int64, model string) int64 {
-	t.Helper()
-	result, err := db.ExecContext(t.Context(), `INSERT INTO runs (station_id, station_name, base_url, model, created_at, status, html)
-		SELECT s.id, s.name, s.base_url, ?, ?, 'success', '<svg/>'
-		FROM station_groups g JOIN stations s ON s.id = g.station_id WHERE g.id = ?`, model, time.Now().UTC().Format(time.RFC3339Nano), groupID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runID, err := result.LastInsertId()
-	if err != nil || runID <= 0 {
-		t.Fatalf("创建夹具作品失败: run=%d err=%v", runID, err)
-	}
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO run_groups (run_id, group_id, group_name)
-		SELECT ?, id, name FROM station_groups WHERE id = ?`, runID, groupID); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.saveDetectionJudgment(runID, "pass"); err != nil {
-		t.Fatal(err)
-	}
-	return runID
-}
-
-func cleanupECS2RouteFixture(t *testing.T, db *sql.DB, nodeID, databaseName, fixturePath string) {
+func cleanupLocalRouteFixture(t *testing.T, db *sql.DB, nodeID, fixturePath string) {
 	t.Helper()
 	data, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fixture ecs2RouteFixture
+	var fixture localRouteFixture
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
 	if fixture.Version != 1 || fixture.NodeID != nodeID || fixture.StationID <= 0 || fixture.ConnectionID <= 0 || len(fixture.GroupIDs) != 2 || len(fixture.RunIDs) != len(fixture.GroupIDs) || fixture.ProxyID == "" {
-		t.Fatal("夹具 JSON 不完整或不属于当前 ECS2 节点")
+		t.Fatal("夹具 JSON 不完整或不属于当前本地节点")
 	}
 
 	ctx := t.Context()
@@ -434,6 +353,7 @@ func cleanupECS2RouteFixture(t *testing.T, db *sql.DB, nodeID, databaseName, fix
 	}
 	for _, groupID := range fixture.GroupIDs {
 		for _, statement := range []string{
+			"DELETE FROM codex_model_route_channels WHERE group_id=?",
 			"DELETE FROM station_group_generation_settings WHERE group_id=?",
 			"DELETE FROM station_group_models WHERE group_id=?",
 			"DELETE FROM station_group_secrets WHERE group_id=?",
@@ -502,7 +422,6 @@ func cleanupECS2RouteFixture(t *testing.T, db *sql.DB, nodeID, databaseName, fix
 	if err := os.Remove(fixturePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	t.Logf("ECS2 夹具已清理: station=%d groups=%v connection=%d proxy=%s", fixture.StationID, fixture.GroupIDs, fixture.ConnectionID, fixture.ProxyID)
 }
 
 func fixtureNullableBytesPointer(value []byte) *string {

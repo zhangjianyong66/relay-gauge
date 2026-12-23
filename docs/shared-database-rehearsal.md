@@ -71,36 +71,27 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o modelcheck 
 sha256sum modelcheck
 ```
 
-独立 MySQL 通过 Unix socket 提供给测试进程。按[MySQL 集成测试环境](mysql-test-environment.md)为测试准备专用账号。测试使用 `mysql` 和 `mysqldump`，在该实例创建随机名的库和授权账户。设置 `PELICAN_TEST_BACKUP_DIR` 并指向仓库之外的私有目录时，测试保留两份备份及分开保存的旧配置。运行日志记录备份时间、校验值和结构指纹。
+按[MySQL 集成测试环境](mysql-test-environment.md)运行 `full`，由编排器建立本轮私有临时 MySQL、Unix socket、随机库和授权账号。无需预设数据库连接。共库仅指本轮多个测试进程连接同一个临时库，模型请求使用模拟上游。演练还需要 `mysql` 和 `mysqldump`。如需保留两份备份和分开保存的旧配置，将 `PELICAN_TEST_BACKUP_DIR` 指向仓库之外的私有目录；否则省略该变量。运行日志记录备份时间、校验值和结构指纹。
 
 ```sh
-PELICAN_TEST_MYSQL_SOCKET=/path/to/disposable/mysql.sock \
-PELICAN_TEST_MYSQL_USER=modelcheck_test_admin \
-PELICAN_TEST_MYSQL_PASSWORD="${PELICAN_TEST_MYSQL_PASSWORD:?请先设置隔离测试账号密码}" \
 PELICAN_TEST_WORKBENCH_LEGACY=/path/to/legacy-modelcheck \
-PELICAN_TEST_WORKBENCH_A=/path/to/remote-candidate \
-PELICAN_TEST_WORKBENCH_B=/path/to/local-candidate \
+PELICAN_TEST_WORKBENCH_A=/path/to/candidate-a \
+PELICAN_TEST_WORKBENCH_B=/path/to/candidate-b \
 PELICAN_TEST_BACKUP_DIR=/path/to/private-backups \
-go test -count=1 -v -run 'Test(SharedDatabaseUpgradeAndRollback|SharedDatabaseProcesses|GroupGenerationConcurrency|RunResultRequiresOwnerAndRunningStatus)MySQL' ./...
+./scripts/test.sh full
 ```
 
 渠道管理下线的专项演练从仍支持渠道管理的双入口版本启动，使用同一测试库依次运行旧版、候选版和旧版。演练核对分组、模型清单、凭据密文、生成记录及作品预览，并验证旧版回退后能读取原目标配置。上面的共库升级演练继续检查生成与浏览器同步排空；历史版本的渠道切换实测记录见本页「升级与回退检查」。
 
 ```sh
-PELICAN_TEST_MYSQL_SOCKET=/path/to/disposable/mysql.sock \
-PELICAN_TEST_MYSQL_USER=modelcheck_test_admin \
-PELICAN_TEST_MYSQL_PASSWORD="${PELICAN_TEST_MYSQL_PASSWORD:?请先设置隔离测试账号密码}" \
 PELICAN_TEST_WORKBENCH_PRE_RETIREMENT=/path/to/modelcheck-before-retirement \
-go test -count=1 -v -run '^TestNewAPIChannelRetirementUpgradeAndRollbackMySQL$' ./internal/modelcheck
+./scripts/test.sh full
 ```
 
-共库行为的回归用例也可在同一独立 MySQL 上运行。真实 Codex CLI 用例另外读取 `MODELCHECK_TEST_CODEX` 指定的可执行文件。
+分别核对 `TestSharedDatabaseUpgradeAndRollbackMySQL` 和 `TestNewAPIChannelRetirementUpgradeAndRollbackMySQL` 是否实际执行，不能将缺少旧版时的跳过计为通过。并发检查另用 `./scripts/test.sh race`。如需验证[真实 Codex CLI](codex-cli.md#开发复验)，为一次 `full` 指定本机可执行文件：
 
 ```sh
-PELICAN_TEST_MYSQL_SOCKET=/path/to/disposable/mysql.sock \
-PELICAN_TEST_MYSQL_USER=modelcheck_test_admin \
-PELICAN_TEST_MYSQL_PASSWORD="${PELICAN_TEST_MYSQL_PASSWORD:?请先设置隔离测试账号密码}" \
-MODELCHECK_TEST_CODEX=/path/to/codex \
-go test -race -count=1 -run 'Test(SharedWorkspaceLogin|SharedCodexRelay|Responses|RelaySyncManagementConcurrency|SharedRelay)' ./...
-node --test ./web/*.test.cjs ./browser-extension/*.test.cjs
+MODELCHECK_TEST_CODEX=/path/to/codex ./scripts/test.sh full
 ```
+
+`full` 不含浏览器。另用 `./scripts/test.sh accept` 运行本机浏览器套件；它不代表上文双机历史场景已经重演。

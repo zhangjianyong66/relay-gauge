@@ -1,10 +1,10 @@
 # 项目知识索引
 
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
-- docs/test-environment.md — 所有分支默认使用 ECS2 独立服务和测试库，普通验收入口为 scripts/accept-ecs2.sh。
-- docs/test-framework.md — 查看自动化测试分层、编排器职责、隔离模型和后续 CI 设计方向。
+- docs/test-environment.md — 选择本机回归、浏览器验收和临时工作台调试入口，核对外部访问与在线价格授权边界。
+- docs/test-framework.md — 查看 affected 选测、浏览器验收与全仓回归的分工、跳过项和 CI 范围。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
-- docs/browser-extension-import-acceptance.md — 使用 ECS2 隔离工作台执行浏览器扩展真实站点验收、接口故障注入和 Key 清理。
+- docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。
 - docs/browser-extension-import-acceptance-report.md — 查看 ECS2 隔离工作台实测结果、官网 Key 清理记录和未完成事项。
 - docs/request-billing.md — 核对官方价格同步、调价确认、历史补算、全站单笔费用记录、账单适配器接口、匹配条件与实施验收场景。
 - docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
@@ -17,7 +17,8 @@
 - .trellis/spec/guides/go-package-boundaries.md — 核对渐进拆包的范围、构建入口和待决包边界。
 - .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
 - docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
-- docs/mysql-test-environment.md — 查询本机测试入口、临时 MySQL 并行回归、磁盘对照、ECS2 只读验收及隔离边界。
+- docs/mysql-test-environment.md — 查询私有临时 MySQL 的介质选择、并行回归、磁盘对照、隔离和清理规则。
+- docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
 - docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。

@@ -57,14 +57,11 @@ OPTIONAL_TESTS = {
     "TestGroupRankingsWriteGateMySQL": "benchmark",
     "TestGroupRankingsScaleMySQL": "benchmark",
     "TestGroupRankingsIncrementalMySQL": "benchmark",
-    "TestECS2Acceptance": "ecs2",
-    "TestECS2RouteFixture": "ecs2",
     "TestFetchOfficialPricesLive": "external_service",
     "TestStreamingUpgradeAndRollbackMySQL": "historical_binary",
     "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "historical_binary",
     "TestResponsesCodexCLI": "external_cli",
     "TestResponsesCodexHTTPSCatalogAndRouting": "external_cli",
-    "TestThreeSharedWorkbenchesMySQL": "historical_binary",
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
 

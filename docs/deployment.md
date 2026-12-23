@@ -1,6 +1,6 @@
 # 构建与部署 RelayGauge
 
-开发验收请先按 [ECS2 统一测试环境](test-environment.md) 部署候选版本。下文的本机和远端部署脚本会操作其他服务。
+开发验收使用[本机隔离测试环境](test-environment.md)：`./scripts/test.sh accept` 自动运行浏览器验收，`./scripts/test.sh serve` 启动临时工作台供手动调试。下文的本机和远端部署脚本操作常驻服务，不是测试入口。
 
 ## 公开仓库中的部署配置边界
 
@@ -32,10 +32,10 @@
 
 ## 构建
 
-在项目根目录用 Go 1.25.7 或更高版本运行测试并构建 Linux amd64 可执行文件。
+在项目根目录用 Go 1.25.7 或更高版本构建 Linux amd64 可执行文件。构建前的 `full` 需要[本机回归依赖](mysql-test-environment.md#运行条件和隔离)，不含浏览器验收。仅构建时执行第二条命令。
 
 ```bash
-go test ./...
+./scripts/test.sh full
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/modelcheck
 ```
 
@@ -69,7 +69,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 
 [部署脚本](../deploy/deploy-ecs2.sh) 通过 SSH 只管理 ECS2 主机。脚本使用 `MODELCHECK_REMOTE_HOST` 和 `MODELCHECK_REMOTE_USER` 连接远端，远端需要 root 权限。本地需要 Go、Bash、tar、sha256sum、awk 和 SSH。进入项目根目录执行以下命令。
 
-远端部署停止应用后仅检查配置指定的应用端口与旧端口，独立验收端口不在检查范围内。
+远端部署停止应用后仅检查配置指定的应用端口与旧端口。
 
 ```bash
 ./deploy/deploy-ecs2.sh --check
@@ -85,7 +85,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 
 ## 准备数据库配置
 
-为本地开发准备独立的 MySQL 数据库，在私有配置目录中创建以下文件。
+自部署工作台需准备独立的 MySQL 数据库，在私有配置目录中创建以下文件。临时测试工作台不复用这些配置。
 
 | 文件 | 内容 |
 | --- | --- |
@@ -272,7 +272,7 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
 
 站点出站升级后的共库滚动兼容和旧程序读取旧绑定表的回滚演练仍需在专用隔离库执行；旧版不读取 `station_egress_settings`，因此回退会丢失新路线语义，恢复新版本前应保持旧绑定表与旧配置快照。路线事件和测速快照可随新表留存。
 
-代理升级回退演练按 [MySQL 集成测试](mysql-test-environment.md) 的破坏性测试要求隔离，涉及实例级权限时需要专用 MySQL 实例，至少记录数据库迁移前后的旧代理表内容、节点 ID、站点开关、绑定表和一次经过外部代理的请求。当前仓库的 Go 和前端自动化测试不替代真实 MM 端口、真实订阅节点及完整升级回退演练。
+代理升级回退演练按 [MySQL 集成测试](mysql-test-environment.md) 使用私有临时实例，核对迁移前后的旧代理表、节点 ID、站点开关、绑定表和经受控代理访问模拟上游的请求，只记录脱敏结果。自动化测试不替代完整回退演练。涉及真实订阅或外部站点的操作须独立授权并手动执行，模型请求仍走模拟上游。
 
 ### 历史流程：回退到原 Python 版
 

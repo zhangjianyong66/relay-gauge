@@ -51,6 +51,7 @@ type ModelRoute struct {
 type Scenario struct {
 	Text                string    `json:"text,omitempty"`
 	Chunks              []string  `json:"chunks,omitempty"`
+	InitialDelayMS      int       `json:"initial_delay_ms,omitempty"`
 	DelayMS             int       `json:"delay_ms,omitempty"`
 	ErrorStatus         int       `json:"error_status,omitempty"`
 	ErrorMessage        string    `json:"error_message,omitempty"`
@@ -88,6 +89,22 @@ type RequestSummary struct {
 	ToolResult         bool   `json:"tool_result"`
 	AuthorizationValid bool   `json:"authorization_valid"`
 	ReceivedAt         string `json:"received_at"`
+}
+
+// ListenLoopback binds only a local TCP address, without relying on DNS.
+func ListenLoopback(address string) (net.Listener, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(host, "localhost") {
+		host = "127.0.0.1"
+	}
+	ip := net.ParseIP(host)
+	if !ip.IsLoopback() {
+		return nil, errors.New("测试上游只能监听本机回环地址")
+	}
+	return net.Listen("tcp", net.JoinHostPort(ip.String(), port))
 }
 
 // NewHandler validates cfg and returns an HTTP handler. It does not open a
@@ -178,6 +195,11 @@ type requestInput struct {
 }
 
 func (s *handlerState) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// Handle proxy requests locally, before dispatching any control endpoints.
+	if r.Method == http.MethodConnect || (r.URL.IsAbs() && !allowedProxyTarget(r.URL)) {
+		writeAPIError(w, http.StatusForbidden, "proxy_target_forbidden")
+		return
+	}
 	if r.URL.Path == "/__test/requests" {
 		s.serveRequestLog(w, r)
 		return
@@ -191,7 +213,9 @@ func (s *handlerState) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusUnauthorized, "invalid_api_key")
 			return
 		}
-		s.record(RequestSummary{ID: s.nextID("models"), Path: r.URL.Path, Stream: false,
+		requestID := s.nextID("models")
+		w.Header().Set("X-Request-Id", requestID)
+		s.record(RequestSummary{ID: requestID, Path: r.URL.Path, Stream: false,
 			AuthorizationValid: true, ReceivedAt: time.Now().UTC().Format(time.RFC3339Nano)})
 		models := make([]map[string]any, 0, len(s.config.Models))
 		for _, model := range s.config.Models {
@@ -244,6 +268,10 @@ func (s *handlerState) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.record(RequestSummary{ID: requestID, Path: r.URL.Path, Model: input.Model, Scenario: scenarioName,
 		Stream: input.Stream || r.Header.Get("Accept") == "text/event-stream", ToolResult: toolResult,
 		AuthorizationValid: true, ReceivedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+	if scenario.InitialDelayMS > 0 && !wait(r.Context(), time.Duration(scenario.InitialDelayMS)*time.Millisecond) {
+		return
+	}
+	w.Header().Set("X-Request-Id", requestID)
 	if scenario.ErrorStatus != 0 {
 		writeAPIErrorMessage(w, scenario.ErrorStatus, "upstream_error", scenario.ErrorMessage)
 		return
@@ -253,6 +281,11 @@ func (s *handlerState) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveJSON(w, r.URL.Path == "/v1/chat/completions", requestID, scenario, toolResult)
+}
+
+func allowedProxyTarget(target *url.URL) bool {
+	return target.Scheme == "http" && target.User == nil && strings.HasPrefix(target.EscapedPath(), "/v1/") &&
+		(target.Host == "generation.workbench.test" || target.Host == "relay.workbench.test")
 }
 
 func (s *handlerState) serveJSON(w http.ResponseWriter, chat bool, requestID string, scenario Scenario, toolResult bool) {
@@ -417,6 +450,9 @@ func (c Config) validate() error {
 		}
 	}
 	for name, scenario := range c.Scenarios {
+		if scenario.InitialDelayMS < 0 || scenario.InitialDelayMS > 60000 {
+			return fmt.Errorf("场景 %s 的 initial_delay_ms 超出范围", name)
+		}
 		if scenario.DelayMS < 0 || scenario.DelayMS > 60000 {
 			return fmt.Errorf("场景 %s 的 delay_ms 超出范围", name)
 		}

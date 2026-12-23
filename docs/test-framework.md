@@ -4,7 +4,7 @@
 
 测试框架要让开发者用一个稳定入口完成分层验证，测试数据与目标环境保持隔离，失败能给出可复核的场景与清理结果。测试范围可以随改动缩小，但无法证明安全的缩小必须退回到更完整的验证。
 
-常用入口和环境细节分别见[测试环境](test-environment.md)与[MySQL 集成测试](mysql-test-environment.md)。
+以下分层按[本机隔离测试迁移约定](test-environment.md#当前结论)说明。常用命令见[测试环境](test-environment.md)，数据库生命周期见[MySQL 集成测试](mysql-test-environment.md)。
 
 ## 当前分层
 
@@ -12,41 +12,54 @@
 | --- | --- | --- | --- |
 | 编排器回归 | `affected` 选测、MySQL 选择和框架入口行为 | `scripts/test_run_tests.py`，Python 标准库 | 每次测试命令运行前执行 |
 | 快速自动化 | 前端、扩展 Node 用例和不依赖测试库的 Go 用例 | `./scripts/test.sh quick` | 快速反馈，允许 Go 测试缓存 |
-| 改动范围 | 按文件选择 Node、Go 包或 modelcheck 专项 | `./scripts/test.sh affected` | 日常开发默认入口 |
-| 数据库集成 | Go 集成用例，每个用例建立随机库和账号 | `full`、`billing`、`relay`、`route`，默认使用临时 tmpfs MySQL | 验证真实 MySQL 行为和并发 |
-| 全仓回归 | 全部 Node 与 Go 包 | `./scripts/test.sh full` | 合并前或重要变更验收 |
-| 磁盘语义 | 全仓回归及持久化行为 | `./scripts/test.sh disk`，使用经身份校验的本机独立 MySQL | 检查真实落盘语义 |
+| 改动范围 | 按文件选择 Node、Go 包或专项；浏览器相关改动追加整套 `accept` | `./scripts/test.sh affected` | 日常开发默认入口 |
+| 数据库集成 | Go 集成用例，每个用例建立随机库和账号 | `full`、`billing`、`relay`、`route` | 验证真实 MySQL 行为和并发 |
+| 全仓回归 | 全部 Node 与 Go 包，不含浏览器 | `./scripts/test.sh full` | 合并前或重要变更验收 |
+| 磁盘语义 | 全仓回归及持久化行为 | `./scripts/test.sh disk`，强制私有磁盘临时实例 | 检查真实落盘语义 |
 | 竞态 | modelcheck 包 Go Race Detector | `./scripts/test.sh race` | 并发逻辑回归 |
-| 隔离工作台验收 | ECS2 服务、浏览器扩展、接口与页面流程 | `./scripts/accept-ecs2.sh` 和专项脚本 | 验证服务组合及浏览器行为 |
-| 外部条件验收 | 真实 Codex CLI、在线官方价格和旧版迁移等 | 单独设置环境变量的专项测试 | 只在条件齐备时执行，跳过必须单独报告 |
+| 浏览器验收 | 临时工作台、正式扩展包、模拟接口与页面流程 | `./scripts/test.sh accept` | 独立运行完整浏览器套件 |
+| 手动调试 | 输出临时地址、workspace 目录和密码文件路径 | `./scripts/test.sh serve` | 保持服务至 `Ctrl+C` 后清理 |
+| 条件回归 | 真实本机 CLI、旧版迁移等 | 为 `full` 显式提供所需可执行文件 | 按条件执行，跳过单列 |
 
-普通业务数据库测试使用一次运行专属的 MySQL 实例，并为每个 Go 测试生成独立随机数据库和账号。常驻 ECS2 库用于受控服务验收，不承担建库、账号或权限管理测试。磁盘服务与 tmpfs 实例互相独立。
+临时 MySQL 优先使用 tmpfs，不可用时自动选择私有磁盘临时目录。`disk` 只改变介质选择，绝不复用常驻服务。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
 
 ## 单一入口的职责
 
-`scripts/test.sh` 是人类调用入口，`scripts/run_tests.py` 负责范围选择、隔离环境、子进程编排、结果汇总和退出状态。Node 测试直接由 `node --test` 执行，Go 测试以 JSON 流读取状态和耗时。Go 测试通过 `newTestDatabase` 与存储真实数据库行为，数据库账号、随机库和清理归测试助手管理。
+`scripts/test.sh` 是统一入口，`scripts/run_tests.py` 负责范围选择、隔离环境、子进程编排、结果汇总和退出状态。Node 测试由 `node --test` 执行，Go 测试以 JSON 流读取状态和耗时。Go 测试通过 `newTestDatabase` 管理随机库、账号和清理。
 
 入口按以下顺序工作。
 
-1. 在非 dry-run 下先运行编排器回归。
-2. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围。
-3. 只要选中数据库测试，就创建并核验隔离 MySQL，或者核验显式选择的磁盘测试库。
-4. 执行 Node 和 Go 用例并统计通过、失败、跳过与阶段耗时。
+1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印选择后退出。
+2. 运行编排器回归及选中的 Node 测试。常规回归环境不继承数据库连接、部署配置、代理或 `MODELCHECK_LIVE_PRICE_TEST`。
+3. 按需创建并核验私有临时 MySQL，浏览器验收及手动调试另起本地模拟上游。
+4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
 6. 任一检查失败时返回非零状态。
 
 ## 已完成的框架加固
 
-- 为测试范围、归属声明和条件跳过增加 13 个 Python 回归用例。
+- 编排器回归覆盖范围选择、归属声明、条件跳过、环境过滤、socket 对端身份和失败时的清理报告。
 - 每次实际运行测试命令时执行编排器回归，`affected --dry-run` 保持只输出选择结果。
 - 修改测试编排器或 `test.sh` 时，`affected` 自动升级为全量 Node 与 Go 回归。
 - 未分类的 `internal/modelcheck` 改动选择完整 modelcheck 包和临时 MySQL，避免数据库用例在 quick 环境里被跳过。
 - 对 `scripts/` 下受影响的 Python 和 shell 文件执行解释器编译或 shell 语法检查。
 - 将 Go 测试域、专项过滤器和允许的条件跳过项集中到 [`scripts/test_manifest.py`](../scripts/test_manifest.py)，选测编排器从同一份声明读取。
 - 新增 `.github/workflows/ci.yml`，在 GitHub Actions 中并行运行快速检查和隔离 MySQL 全量回归，并上传 JSON 测试报告。
-- 为条件跳过项增加 `benchmark`、`ecs2`、`external_service`、`external_cli` 和 `historical_binary` 类别，JSON 报告会记录 `skip_category`。
+- JSON 报告通过 `skip_category` 区分条件跳过原因。`status` 表示整轮结果，`cleanup` 记录临时数据库清理情况；已运行的浏览器验收单列 `accept`。例如手动中断 `serve` 可同时得到 `status: interrupted` 和 `cleanup: pass`，不算验收通过。
 
 ## 验证基线
+
+### 2026-12-23 本机隔离验收
+
+`./scripts/test.sh full --parallel 4` 用时约 214 秒，编排器 19 项、Node 314 项、Go 828 项通过。Go 另有 8 项条件跳过：历史版本迁移 3 项、真实 CLI 2 项、性能基准 2 项、在线价格 1 项。该机的 tmpfs 无法初始化 mysqld，自动回退到本轮私有磁盘实例，数据库和账号清单复核通过。
+
+本次 `affected` 选中全仓回归并通过整套浏览器验收。`affected` 与 `disk --shuffle` 的 Go 用例名、结果和跳过类别均与 `full` 一致；`race` 的 456 项通过、8 项跳过与 `full` 中的工作台包一致。三轮并发运行，临时实例各自清理通过。
+
+`accept` 单独运行及两轮并行运行均通过，临时环境各自清理完成。`serve` 在 `Ctrl+C` 后记录为中断，清理通过，不计入自动验收。
+
+### 迁移前记录
+
+以下为本机验收迁移前的历史结果，旧环境变量和跳过项不作为当前运行要求。
 
 2026-12-23 在改动框架之前运行 `./scripts/test.sh full --parallel 4`。Node 310 项通过。Go 814 项通过，11 项因 ECS2、真实 CLI、迁移版本、性能基准或在线价格等额外条件跳过。临时 MySQL 的数据库和账号清理复核通过，总用时约 188 秒。跳过项没有计入通过。
 
@@ -56,15 +69,15 @@
 
 ### 测试归属声明
 
-测试域、路径模式、Go 包和专项过滤器已集中在 [`scripts/test_manifest.py`](../scripts/test_manifest.py)。路径与用例改名仍需同步这份声明，编排器回归会验证主要选择结果。公共入口、共享依赖或归属未知时继续扩大范围。
+Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../scripts/test_manifest.py)。浏览器选测由 [`affected_selection`](../scripts/run_tests.py) 单独判断，覆盖页面、扩展、工作台公共入口、验收脚本、首页夹具、模拟上游和线路探测等改动。`affected` 扩大到全仓范围时也追加整套 `accept`，直接运行 `full` 则不追加。路径与用例改名时同步核对两处规则和编排器回归。
 
 ### 跳过项契约
 
-现有 Go 测试通过环境变量决定是否跳过，框架对少数可选测试维护带类别的清单。报告把条件跳过标为性能基准、ECS2、外部服务、真实 CLI 或历史版本。数据库集成用例不得因缺配置而算作成功。
+现有 Go 测试通过环境变量决定是否跳过，框架对少数可选测试维护带类别的清单。性能基准、外部服务、真实 CLI 和历史版本等跳过项分开报告。数据库集成用例不得因缺配置而算作成功。[真实 CLI](codex-cli.md#开发复验)通过 `MODELCHECK_TEST_CODEX` 指定本机程序运行 `full`；[在线价格](test-environment.md#外部访问边界)只能单独运行指定的 Go 用例。
 
 ### 持续集成
 
-GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。先执行 Security checks：验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。通过后并行执行快速检查和隔离 MySQL 全量回归。全量任务在 runner 上创建私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。CI 通过 `MODELCHECK_TEST_ALLOW_NON_TMPFS=1` 允许私有实例使用 runner 的临时文件系统，这只放宽存储介质检查，不连接系统 MySQL、ECS2 或生产库。测试报告作为短期 artifact 保存。外部凭据与真实站点验收继续留在受控环境，不能作为普通 CI 写入任务。
+GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。先执行 Security checks：验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。通过后并行执行 `quick` 与 `full`。全量任务在 runner 上创建私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。测试报告作为短期 artifact 保存。CI 不含浏览器验收，不访问真实站点、在线价格或真实模型。需要浏览器结果时在本机执行 `accept`。
 
 ### 测试成本与信号
 
@@ -76,4 +89,4 @@ GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。�
 - 数据库用例只能连接身份核验通过的隔离实例，数据库和账号清理有前后清单复核。
 - 任何非预期跳过、未执行数据库用例、子进程失败或清理失败都会导致失败状态。
 - 修改范围规则时有针对性回归用例，未知范围采用保守策略。
-- 快速测试、全量测试、磁盘测试和 ECS2 验收的能力差异清楚标示，不把跳过当作通过。
+- 快速测试、全量测试、磁盘测试和浏览器验收的能力差异清楚标示，不把跳过或手动启动服务当作通过。

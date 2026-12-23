@@ -1,71 +1,46 @@
-# ECS2 统一测试环境
-
-测试层级、入口职责和框架设计见[测试框架](test-framework.md)。
+# 本机隔离测试环境
 
 ## 当前结论
 
-2026-12-17 确认，所有分支（含 main）的服务端功能、集成测试、前端页面、Chrome 扩展和真实站点验收默认使用 ECS2 独立 RelayGauge 服务和 MySQL 测试库。纯单元测试可在本机执行。常驻工作台和 Go 只读验收已接通，2026-12-18 确认分组写入和 Go 全仓回归可使用本机独立 MySQL 测试服务，详见 [MySQL 集成测试](mysql-test-environment.md)。
+2026-12-23 确认：所有分支（含 `main`）统一在本机用当前工作区、临时工作台和[私有临时 MySQL](mysql-test-environment.md)验收。无需部署、SSH 隧道或常驻测试账号。禁止把测试指向日常工作台、共享实例或生产库。此前远端验收的[实测报告](browser-extension-import-acceptance-report.md)仅作历史证据。
 
-| 项目 | 目标 |
-| --- | --- |
-| SSH 主机及服务 | `${MODELCHECK_REMOTE_HOST}` · `${MODELCHECK_BROWSER_TEST_SERVICE}` |
-| 本机入口 | `http://127.0.0.1:${MODELCHECK_BROWSER_TEST_LOCAL_PORT}/` |
-| 远端监听 | `127.0.0.1:${MODELCHECK_BROWSER_TEST_PORT}`，仅通过 SSH 隧道访问 |
-| 测试库 | `${MODELCHECK_BROWSER_TEST_DATABASE}` |
-| 工作台数据库账号 | `${MODELCHECK_BROWSER_TEST_DB_USER}@localhost` |
-| 远端程序和配置 | `${MODELCHECK_BROWSER_TEST_REMOTE_APP_DIR}`、`${MODELCHECK_BROWSER_TEST_REMOTE_CONFIG_DIR}` |
-| 本机凭据目录 | `${MODELCHECK_BROWSER_TEST_LOCAL_CONFIG_DIR}`，工作台登录密码文件为 `access-password` |
+## 选择命令
 
-测试服务独立使用配置、主密钥、节点 ID 和访问密码。禁止使用生产服务或生产数据库进行写入验收。目标身份不符或测试环境不可用时，停止相关操作，记录阻塞原因，禁止回退到生产环境。
+在仓库根目录以普通用户运行。依赖、专项测试与报告选项见 [MySQL 集成测试](mysql-test-environment.md#本机自动化回归)，选测规则与 CI 见[测试框架](test-framework.md)。
 
-需配置业务库名 `MODELCHECK_DATABASE` 以校验隔离，`MODELCHECK_BROWSER_TEST_LOCAL_CONFIG_DIR` 使用绝对路径。验收库名须以 `_test` 结尾，并与业务库不同。数据库名和专用账号可以不同，须与私有配置及登记的目标身份一致。直接运行 Python 夹具前，先在 Bash 中执行 `source deploy/load-config.sh`。
+| 目的 | 命令 | 浏览器范围 |
+| --- | --- | --- |
+| 日常开发 | `./scripts/test.sh affected` | 命中页面、扩展或其他浏览器验收相关改动时，除选中的回归外自动运行整套 `accept` |
+| 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果，不启动服务或浏览器 |
+| 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
+| 全仓回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 和 CI 均不含浏览器验收 |
+| 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理 |
+| 手动检查或调试 | `./scripts/test.sh serve` | 保持临时工作台运行，手动打开页面，不算自动验收通过 |
 
-## 本机自动化检查
+需要同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
 
-日常改动使用 `./scripts/test.sh affected`，根据改动只运行相关测试；需要快速编译和前端回归时使用 `./scripts/test.sh quick`。需要真实数据库的完整本机自动化回归使用 `./scripts/test.sh full`，脚本在 tmpfs 上创建独立 MySQL。专项、竞态检查、磁盘对照和跳过项说明见 [MySQL 集成测试](mysql-test-environment.md#本机自动化回归)。本机回归通过后，涉及工作台、浏览器扩展或真实站点的验收仍使用下方 ECS2 环境。
+## 浏览器自动验收
 
-GitHub Actions 运行同一套快速检查和全量回归。工作流只对 `main` 的直接推送和指向 `main` 的 Pull Request 触发：开发分支的直接推送不单独触发，Pull Request 创建或更新仍会执行合并前检查，合并进入 `main` 后由 `push` 再验证主分支。CI 全量任务在 runner 的私有临时目录创建独立 MySQL，并设置 `MODELCHECK_TEST_ALLOW_NON_TMPFS=1`。本机不要设置这个变量来绕过 tmpfs 检查，真实工作台和站点验收不在 CI 中执行。
+准备 Python Playwright 和配套 Chromium。`accept` 使用隔离的浏览器配置、合成数据和模拟接口。Chromium 禁用外部域名解析，模拟官网页面和 API 由 Playwright 本地响应；若扩展新标签页在拦截器就绪前发起导航，只对核验过的预期地址重放模拟页面。工作台进程通过本轮[模拟上游](test-upstream.md)读取模型目录。
 
-## 日常普通验收
+验收检查工作台 API、页面和正式扩展 ZIP，覆盖分组读取、重复读取与限流、首页在途请求状态、站点共享出口及刷新后的持久化。扩展故障注入和分项标准见[导入验收方案](browser-extension-import-acceptance.md)。缺少依赖或场景未执行时，不得用 Node 通过代替浏览器结果。
 
-在仓库根目录运行 `./scripts/accept-ecs2.sh`。需要 Linux、Go、配置文件中指定的 SSH 主机、ss、Python Playwright 和配套 Chromium。脚本仅在当前构建与运行版本一致时继续。确认没有其他验收正在使用测试服务后，可用 `./scripts/accept-ecs2.sh --deploy` 部署当前工作区并验收。
+## 手动调试
 
-脚本复用经核对的 `${MODELCHECK_BROWSER_TEST_LOCAL_PORT}` 隧道或临时建立隧道，另开仅本次使用的 MySQL socket。它核对数据库身份、工作台 API 与站点数量，在临时 Chromium 配置中加载正式 ZIP，模拟猫肥的分组列表、重复读取和限流。另开工作台页面模拟在途请求事件，检查「正在请求」列表的已用时间 30/60 秒与最近输出 5/10 秒阈值、边界、行底色及收到输出后的重新分级。结束时复核站点、分组和连接计数，关闭本次创建的隧道。不会发起真实官网请求、创建 Key 或保存导入数据。真实官网和写入场景另按验收方案执行。
-站点共享出口的合成数据页面验收运行 `./scripts/ecs2-route-fixture.sh test`。脚本核对隔离数据库身份和运行版本，创建一次性站点、分组、路由、假凭据和占位代理，使用独立 Chromium 检查共享路线、探测状态、关闭探测后的路线保留和刷新持久化，最后精确清理并复核站点、分组和连接数量。需要分步复测时可单独运行 `create [绝对路径]` 和 `cleanup [绝对路径]`；夹具 JSON 含清理 ID，权限为当前用户可读写，勿提交或分享。ECS2 `.invalid` 夹具不提供真实测速样本。
+1. 运行 `./scripts/test.sh serve`，保持终端打开。启动输出提供本次**临时回环地址、workspace 目录和密码文件路径**。只从该文件读取登录密码，不在日志或报告中展示密码。
+2. 用独立浏览器配置打开输出的地址。需要扩展时，从本次工作台下载并加载 ZIP，来源须与临时地址一致。可用 CDP 检查页面、请求状态和刷新结果，不复用日常登录态或固定端口。复核首页统计时，按[首页夹具说明](codex-overview-fixtures.md)使用本次 workspace 目录构造并清理数据。
+3. 完成后关闭测试页面，在运行 `serve` 的终端按 `Ctrl+C`，等待工作台、临时 MySQL 和 workspace 清理完成。异常退出时复核本轮资源，不按名称前缀批量删除。
 
-## 部署与访问
+## 外部访问边界
 
-在仓库根目录核对分支、提交及未提交改动。部署脚本构建当前工作区并重启测试服务，先确认没有其他验收任务正在使用它。仅复核已部署版本时执行一次 `--check` 即可。
-
-```bash
-git status --short --branch
-git rev-parse HEAD
-./deploy/deploy-ecs2-browser-test.sh --check
-./deploy/deploy-ecs2-browser-test.sh --deploy
-./deploy/deploy-ecs2-browser-test.sh --check
-```
-
-检查覆盖服务单元、数据库身份、运行进程、监听端口和登录页。检查还比对候选程序和运行进程的 SHA-256。退出码 3 表示版本不一致。部署前核对磁盘空间和回滚文件，版本相同时跳过重启。更新失败后检查回滚版本和健康状态，成功更新后保留最近三个备份。`--setup` 仅用于首次初始化。部署失败时检查脚本回滚结果和服务健康状态，不继续对旧版本验收新功能。
-
-复用已核实目标的隧道，或在独立终端运行以下命令并保持连接。
+- 模型请求一律走[模拟上游](test-upstream.md)。真实 Codex CLI 是本机客户端，不是外部模型授权；仅按[开发复验](codex-cli.md#开发复验)为一次 `full` 指定可执行文件。
+- 真实站点只能作为独立手动验收，事先明确授权目标、操作和清理范围。`serve` 只提供隔离工作台，不授予访问外站或创建 Key 的权限。无法隔离模型流量时停止该场景。
+- 常规回归清除 `MODELCHECK_LIVE_PRICE_TEST`，即使父进程已设置也不得触发在线价格请求。只有单独获准核查官方价格时，才运行下面这一条命令；不要全局导出该变量，也不要传给 `test.sh`：
 
 ```bash
-source deploy/load-config.sh
-ssh -NT -o ExitOnForwardFailure=yes \
-  -L 127.0.0.1:${MODELCHECK_BROWSER_TEST_LOCAL_PORT}:127.0.0.1:${MODELCHECK_BROWSER_TEST_PORT} \
-  "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}"
+MODELCHECK_LIVE_PRICE_TEST=1 go test -count=1 -v -run '^TestFetchOfficialPricesLive$' ./internal/modelcheck
 ```
-
-打开本机入口并登录测试工作台。此隧道仅转发 HTTP 服务，不提供 MySQL 连接。
-
-## 首页统计构造数据
-
-需要验收首页实时状态、时段统计、费用覆盖和趋势时，使用 [`docs/codex-overview-fixtures.md`](codex-overview-fixtures.md) 与 `scripts/seed-codex-overview-fixture.py`。脚本仅向 ECS2 浏览器验收库写入带隔离前缀的合成请求，可按前缀清理；不要直接向本机 `${MODELCHECK_LOCAL_PORT}` 工作台或生产库构造数据。
 
 ## 执行与收尾
 
-1. 记录测试前的数据基线和本次任务标记。普通读写使用常驻测试库，只操作本次测试数据。建删库、账号变更和破坏性迁移使用独立测试实例。ECS2 临时库须先具备受控权限和清理机制，涉及实例管理权限的测试禁止连接常驻测试实例。
-2. 按改动运行单元测试、相关集成用例及页面实测。核对正常结果、失败处理、重复操作、刷新后持久化和相邻功能回归。扩展按[导入验收方案](browser-extension-import-acceptance.md)执行。
-3. 对照请求、数据库结果和服务日志。可用 `ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_BROWSER_TEST_SERVICE" --since "'15 minutes ago'" --no-pager` 排查，按操作时间和编号筛选。报告中不保存密码、Cookie、Token、Key 原文或完整连接串。
-4. 按任务标记和对象 ID 清理本次临时数据，复核基线。保留常驻测试库、服务、凭据及既有数据。清理失败时停止后续写入，记录残留对象与位置。
-5. 报告列出版本和工作区差异、环境核验、命令、各场景预期与实际结果、清理情况。分别标注通过、失败、跳过和未覆盖，注明阻塞原因。可参考[扩展实测记录](browser-extension-import-acceptance-report.md)。
+记录工作区版本、命令、场景预期与实测、跳过原因和清理结果。分别标明通过、失败、跳过和未覆盖。清理失败时停止后续写入，核对本轮残留。报告不得包含真实地址、私有路径、密码、Cookie、Token、Key、完整请求响应或浏览器存储。

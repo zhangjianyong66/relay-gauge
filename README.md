@@ -82,7 +82,7 @@ flowchart LR
 ## 开发与部署
 
 - **构建与维护**：[部署指南](docs/deployment.md) · [服务日志](docs/logging.md) · [账单升级](docs/billing-upgrade.md) · [旧版渠道与回退](docs/new-api-channels.md) · [共库升级演练](docs/shared-database-rehearsal.md)
-- **开发与测试**：运行 `./scripts/test.sh quick` 做快速回归。完整验证见[测试框架](docs/test-framework.md)、[隔离测试环境](docs/test-environment.md)和[测试上游](docs/test-upstream.md)。
+- **开发与测试**：按[本机隔离测试说明](docs/test-environment.md)运行 `./scripts/test.sh affected`，浏览器相关改动自动跑整套 `accept`。`./scripts/test.sh full` 和 CI 不含浏览器；单独验收用 `./scripts/test.sh accept`，手动调试用 `./scripts/test.sh serve`，结束按 `Ctrl+C` 清理。详见[测试框架](docs/test-framework.md)、[临时 MySQL](docs/mysql-test-environment.md)和[模拟上游](docs/test-upstream.md)。
 
 ## 安全说明
 

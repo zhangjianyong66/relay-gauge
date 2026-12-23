@@ -758,7 +758,7 @@ test("the loopback workbench accepts only its configured port and active top-lev
   assert.deepEqual(await app.send("list", lease), { ok: false, code: "session_expired" });
 });
 
-test("the ECS2 acceptance tunnel accepts only its configured loopback root page", async () => {
+test("the local acceptance process accepts only its configured loopback root page", async () => {
   const local = "http://127.0.0.1:29081/";
   const app = browser(local);
   const sender = app.workspaceSender();

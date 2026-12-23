@@ -51,7 +51,6 @@ Managed by mini-trellis. Edits outside this block are preserved.
 
 ## 开发与验证
 
-- 根据改动影响范围自主选择必要的验证方式。测试环境和数据库隔离规则见 `docs/test-environment.md` 与 `docs/mysql-test-environment.md`。
-- 所有分支默认使用远端隔离测试环境，远端主机、服务和目录从私有部署配置读取；纯单元测试可在本机执行。
-- 需要验证本地服务时，main 分支允许使用 `deploy/deploy-local.sh --deploy` 部署验证。非 main 分支使用临时服务和独立测试数据库。
-- 本地服务地址和登录凭据路径由部署配置决定，默认本地监听回环地址。可使用 CDP 进行页面验证和调试，凭据不写入项目文档。
+- 所有分支（含 main）按 `docs/test-environment.md` 与 `docs/mysql-test-environment.md` 在本机隔离验证。不为测试部署或复用常驻服务、账号及数据库。临时 MySQL 优先 tmpfs，不可用时自动使用私有磁盘临时目录；`disk` 强制使用私有磁盘临时实例。
+- 日常用 `./scripts/test.sh affected`，浏览器相关改动自动运行整套 `accept`。`full` 和 CI 不含浏览器，单独验收用 `./scripts/test.sh accept`。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
+- 测试中的模型请求只走模拟上游。外部站点仅限另行授权的独立手动验收。真实 CLI 通过 `MODELCHECK_TEST_CODEX` 指定本机可执行程序运行 `full`。常规回归清除 `MODELCHECK_LIVE_PRICE_TEST`，真实在线价格仅限单独授权的指定 `go test` 用例。
