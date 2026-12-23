@@ -113,7 +113,7 @@
       }
     }
     const pageTitle = subpageTitle || navigation.get(page).textContent.trim();
-    document.title = "ModelCheck · " + pageTitle;
+    document.title = "RelayGauge · " + pageTitle;
     byId("page-crumb").textContent = pageTitle;
     if (groupsView && !detectionResume) byId("detection-back").hidden = true;
     currentPage = page;
@@ -826,7 +826,7 @@
       'model_provider = "modelcheck"',
       "",
       "[model_providers.modelcheck]",
-      'name = "ModelCheck"',
+      'name = "RelayGauge"',
       "base_url = " + JSON.stringify(baseURL.value),
       "model_catalog_url = " + JSON.stringify(baseURL.value + "/models"),
       'env_key = "MODELCHECK_API_KEY"',

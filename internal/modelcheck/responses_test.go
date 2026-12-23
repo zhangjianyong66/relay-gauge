@@ -150,7 +150,7 @@ func TestResponsesCodexCLI(t *testing.T) {
 			config := fmt.Sprintf(`model = "%s"
 model_provider = "modelcheck"
 [model_providers.modelcheck]
-name = "ModelCheck"
+name = "RelayGauge"
 base_url = "%s/v1"
 model_catalog_url = "%s/v1/models"
 env_key = "MODELCHECK_API_KEY"
@@ -192,7 +192,7 @@ stream_max_retries = 0
 					}
 				}
 				if !foundFixture || !foundAstraMetadata {
-					t.Fatalf("CLI did not load the ModelCheck model catalog after %d directory requests", catalogs.Load())
+					t.Fatalf("CLI did not load the RelayGauge model catalog after %d directory requests", catalogs.Load())
 				}
 			}
 			cmd := exec.CommandContext(ctx, bin, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")

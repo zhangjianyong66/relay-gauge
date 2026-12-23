@@ -1,6 +1,6 @@
 # 本地 OpenAI 兼容测试上游
 
-`cmd/test-upstream` 启动独立的 OpenAI 兼容模拟服务，提供 Responses API、Chat Completions、模型列表、可配置响应场景和脱敏请求摘要。它适合客户端联调和 ModelCheck 集成测试。服务只保存模型、路径、场景名、流式标记、工具结果标记、鉴权是否通过和接收时间，不保存请求正文、响应正文、密钥或工具参数。示例场景中的提示词、回复和工具参数均为合成数据。
+`cmd/test-upstream` 启动独立的 OpenAI 兼容模拟服务，提供 Responses API、Chat Completions、模型列表、可配置响应场景和脱敏请求摘要。它适合客户端联调和 RelayGauge 集成测试。服务只保存模型、路径、场景名、流式标记、工具结果标记、鉴权是否通过和接收时间，不保存请求正文、响应正文、密钥或工具参数。示例场景中的提示词、回复和工具参数均为合成数据。
 
 ## 启动
 
@@ -36,4 +36,4 @@ go run ./cmd/test-upstream -config testdata/test-upstream.json -listen 127.0.0.1
 - `DELETE /__test/requests` 清空摘要记录。
 - `GET /healthz` 返回服务健康状态。
 
-ModelCheck 集成测试可通过 `internal/testupstream.NewLoopbackTransport` 将虚拟 HTTPS 上游地址转发到本机服务。这个测试传输只接受 loopback 目标，并且只改写测试注入的 RoundTripper，不改变生产网络限制。
+RelayGauge 集成测试可通过 `internal/testupstream.NewLoopbackTransport` 将虚拟 HTTPS 上游地址转发到本机服务。这个测试传输只接受 loopback 目标，并且只改写测试注入的 RoundTripper，不改变生产网络限制。

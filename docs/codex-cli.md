@@ -1,6 +1,6 @@
-# Codex CLI 和 Chat Completions 客户端直连 ModelCheck
+# Codex CLI 和 Chat Completions 客户端直连 RelayGauge
 
-ModelCheck 独立转发 Codex CLI 和 Chat Completions 客户端的请求。工作台生成动画的排队、执行名额和作品记录只用于模型检测。
+RelayGauge 独立转发 Codex CLI 和 Chat Completions 客户端的请求。工作台生成动画的排队、执行名额和作品记录只用于模型检测。
 
 ## 保存模型路由并获取 Key
 
@@ -18,7 +18,7 @@ ModelCheck 独立转发 Codex CLI 和 Chat Completions 客户端的请求。工�
 在 Bash 中运行以下命令，按提示输入客户端 Key。
 
 ```bash
-read -rsp 'ModelCheck 客户端 Key: ' MODELCHECK_API_KEY && echo
+read -rsp 'RelayGauge 客户端 Key: ' MODELCHECK_API_KEY && echo
 export MODELCHECK_API_KEY
 ```
 
@@ -35,12 +35,14 @@ export MODELCHECK_API_KEY
 
 在客户端的 `~/.codex/config.toml` 中填写以下配置，将 `model` 改为已保存路由的模型名称。远程使用时，将两个 URL 的协议和域名一起换成目标工作台的 HTTPS 地址，分别保留 `/v1` 和 `/v1/models` 路径。
 
+`RelayGauge` 是显示名称。提供方标识仍为 `modelcheck`，环境变量仍为 `MODELCHECK_API_KEY`，已有配置无需因更名而修改。
+
 ```toml
 model = "gpt-5.5"
 model_provider = "modelcheck"
 
 [model_providers.modelcheck]
-name = "ModelCheck"
+name = "RelayGauge"
 base_url = "http://127.0.0.1:8769/v1"
 model_catalog_url = "http://127.0.0.1:8769/v1/models"
 env_key = "MODELCHECK_API_KEY"
@@ -78,7 +80,7 @@ model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 ```
 
-ModelCheck 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的 Codex CLI 目录值为 272000 和 872000。工具输出截断策略中的 10000 tokens 与模型上下文窗口是两个不同的配置。
+RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的 Codex CLI 目录值为 272000 和 872000。工具输出截断策略中的 10000 tokens 与模型上下文窗口是两个不同的配置。
 
 `gpt-6.3-astra` 仅列出已验证的 `medium` 和 `high` 两档。目录不指定默认档位，也不限制请求可传的值。客户端未发送 `reasoning.effort` 时，中转不会补写。未提供 `auto_compact_token_limit` 时，Codex CLI 按模型上下文窗口的 90% 推导自动压缩阈值。
 
@@ -86,7 +88,7 @@ ModelCheck 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提�
 
 ## 路由行为与旧配置迁移
 
-- 使用客户端 Key 访问 `GET /v1/models`，可查看各分组中已保存路由且分组可用的 GPT 文本模型。支持图像输入的文本模型遵循同一规则，ModelCheck 会转发 Responses 请求中的图像输入。
+- 使用客户端 Key 访问 `GET /v1/models`，可查看各分组中已保存路由且分组可用的 GPT 文本模型。支持图像输入的文本模型遵循同一规则，RelayGauge 会转发 Responses 请求中的图像输入。
 - `POST /v1/responses` 和 `POST /v1/chat/completions` 按请求的 `model` 使用对应分组的网关和专用 Key。Responses 请求指定 `"stream": true` 时使用 SSE，省略 `stream` 或指定 `false` 时返回完整 JSON；上游须支持对应模式。改绑后，各入口的新请求立即使用新分组，在途请求仍由原分组完成。模型未配置或分组不可用时，工作台直接返回错误。
 
 Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询参数和安全的非鉴权请求头也会转发。服务端始终使用所选分组的上游 Key，并自行设置内容类型和响应格式头。客户端 Authorization、API Key 类认证头、Cookie、Host、转发身份头及逐跳头不会透传。
@@ -137,7 +139,7 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 
 使用有效 Key 请求未配置的模型也会留下记录。模型目录查询、入口鉴权失败和降智检测均不进入此列表。若 Key 在入口鉴权通过后、路由查询前被撤销或轮换，该笔已开始的请求会收到 401，并留下失败记录。
 
-开始时间取 ModelCheck 收到该次请求的时刻。收到上游响应体第一个字节即计首字，包括流式创建事件。客户端在首字后断开仍保留该时间，首字前断开显示「—」。完整耗时计至该次中转结束，处理中显示「进行中」。Codex 执行工具后回传结果会产生下一笔独立请求，工具执行的间隔不计入两笔请求的耗时。
+开始时间取 RelayGauge 收到该次请求的时刻。收到上游响应体第一个字节即计首字，包括流式创建事件。客户端在首字后断开仍保留该时间，首字前断开显示「—」。完整耗时计至该次中转结束，处理中显示「进行中」。Codex 执行工具后回传结果会产生下一笔独立请求，工具执行的间隔不计入两笔请求的耗时。
 
 请求思考强度按客户端实际发送的值原样记录和展示。Responses 读取 `reasoning.effort`，Chat Completions 读取 `reasoning_effort`。新请求未发送该字段时显示「未指定」，开始采集前的记录显示「历史记录未采集」。单笔缓存率按缓存命中 Token ÷ 输入 Token 计算；输入缺报、异常或输入 Token 为 0 时显示「—」，缓存命中 Token 缺报时按 0 计算，并在详情标注缺报状态。请求列表把站点和分组合并为「站点 / 分组」；其中一项缺失时保留已知项，并显示相应缺失状态。详情仍将站点与分组分开展示。
 
