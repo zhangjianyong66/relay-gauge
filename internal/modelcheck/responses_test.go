@@ -136,6 +136,8 @@ func TestResponsesCodexCLI(t *testing.T) {
 				return up.Client().Transport.RoundTrip(out)
 			})
 			h.responses = responses.NewProxy(store.authorizeCodexKey, store.responsesUpstream, transport)
+			// Keep exercising the original exec_command protocol on the fallback catalog.
+			h.responses.SetCompatibilityCatalog(tc.name == "tool")
 			h.responses.SetTransportOverride(transport)
 			h.responses.SetRecorder(store.recordCodexRequest)
 			var catalogs atomic.Int32
@@ -158,6 +160,8 @@ wire_api = "responses"
 supports_websockets = false
 request_max_retries = 0
 stream_max_retries = 0
+[analytics]
+enabled = false
 `, model, proxy.URL, proxy.URL)
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 				t.Fatal(err)

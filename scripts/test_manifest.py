@@ -63,6 +63,7 @@ OPTIONAL_TESTS = {
     "TestStreamingUpgradeAndRollbackMySQL": "historical_binary",
     "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "historical_binary",
     "TestResponsesCodexCLI": "external_cli",
+    "TestAstraCLI": "external_cli",
     "TestResponsesCodexHTTPSCatalogAndRouting": "external_cli",
     "TestThreeSharedWorkbenchesMySQL": "historical_binary",
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",

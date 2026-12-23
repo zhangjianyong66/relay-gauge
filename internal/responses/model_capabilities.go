@@ -1,5 +1,30 @@
 package responses
 
+import (
+	_ "embed"
+	"encoding/json"
+	"maps"
+	"slices"
+)
+
+// Generated from OpenAI Codex, Apache-2.0. See catalog/NOTICE and catalog/LICENSE.
+//
+//go:embed catalog/astra.json
+var astraJSON []byte
+
+var astra struct {
+	Versions []string
+	Fields   map[string]any
+}
+
+func init() {
+	if err := json.Unmarshal(astraJSON, &astra); err != nil {
+		panic(err)
+	}
+	// Both audited CLIs derive the same base text from this literal template.
+	astra.Fields["base_instructions"] = astra.Fields["model_messages"].(map[string]any)["instructions_template"].(string)
+}
+
 // codexModelContext records the context limits advertised by the Codex CLI
 // 0.179.0 bundled model catalog. Keep slugs exact so gateway aliases cannot
 // silently inherit a window they may not support.
@@ -32,7 +57,7 @@ func HasCodexModelMetadata(model string) bool {
 	return ok
 }
 
-func modelCatalogEntry(model string, priority int) (map[string]any, bool) {
+func modelCatalogEntry(model string, priority int, version string) (map[string]any, bool) {
 	context, ok := codexModelContexts[model]
 	if !ok {
 		return nil, false
@@ -50,6 +75,9 @@ func modelCatalogEntry(model string, priority int) (map[string]any, bool) {
 	// Only advertise tested request options for the exact model. Leave the
 	// default unset so clients without an effort retain their existing behavior.
 	if model == "gpt-6.3-astra" {
+		if slices.Contains(astra.Versions, version) {
+			maps.Copy(entry, astra.Fields)
+		}
 		entry["supported_reasoning_levels"] = []map[string]string{
 			{"effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"},
 			{"effort": "high", "description": "Greater reasoning depth for complex problems"},

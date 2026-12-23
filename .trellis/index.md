@@ -18,6 +18,7 @@
 - .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
 - docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
 - docs/mysql-test-environment.md — 查询本机测试入口、临时 MySQL 并行回归、磁盘对照、ECS2 只读验收及隔离边界。
+- docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
 - docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。

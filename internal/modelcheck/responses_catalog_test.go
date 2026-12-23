@@ -38,7 +38,6 @@ func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	if os.Getenv("PELICAN_TEST_MYSQL_SOCKET") == "" {
 		t.Fatal("Codex acceptance requires a disposable MySQL socket")
 	}
-	t.Run("AstraEffort", func(t *testing.T) { checkAstraEffort(t, bin) })
 	store, db := openRelayTestStore(t)
 	const (
 		clientKey   = "fixture-client"
@@ -375,10 +374,15 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 	return models
 }
 
-// Exercise the CLI against an explicit loopback catalog without touching the user's cache.
-func checkAstraEffort(t *testing.T, bin string) {
+// Exercise an explicit loopback catalog without touching the user's cache or a database.
+func TestAstraCLI(t *testing.T) {
+	bin := os.Getenv("MODELCHECK_TEST_CODEX")
+	if bin == "" {
+		t.Skip("set MODELCHECK_TEST_CODEX to an audited codex executable")
+	}
+	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin) })
 	const model = "gpt-6.3-astra"
-	for _, effort := range []string{"medium", "high", ""} {
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", ""} {
 		name := effort
 		if name == "" {
 			name = "unset"
@@ -395,9 +399,16 @@ func checkAstraEffort(t *testing.T, bin string) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model {
 					t.Errorf("invalid CLI request: %v, model %q", err, body.Model)
 				}
+				want := effort
+				switch effort {
+				case "xhigh", "max", "ultra":
+					want = "high" // CLI caps these at the highest advertised effort.
+				case "persistent":
+					want = "disabled"
+				}
 				got := body.Reasoning.Effort
-				if (effort == "") != (got == nil) || (got != nil && *got != effort) {
-					t.Errorf("unexpected reasoning: %+v, want %q", body.Reasoning, effort)
+				if (want == "") != (got == nil) || (got != nil && *got != want) {
+					t.Errorf("unexpected CLI effort for %q, want %q", effort, want)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture-ok"}]}}
@@ -429,6 +440,8 @@ env_key = "FIXTURE_KEY"
 wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
+[analytics]
+enabled = false
 `, server.URL)
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
 				t.Fatal(err)
@@ -440,7 +453,7 @@ stream_max_retries = 0
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 			output, err := cmd.CombinedOutput()
 			if err != nil || calls.Load() != 1 || catalogs.Load() == 0 || !bytes.Contains(output, []byte("fixture-ok")) {
-				t.Fatalf("CLI %v, calls %d, catalogs %d: %s", err, calls.Load(), catalogs.Load(), output)
+				t.Fatalf("CLI %v, calls %d, catalogs %d", err, calls.Load(), catalogs.Load())
 			}
 		})
 	}
