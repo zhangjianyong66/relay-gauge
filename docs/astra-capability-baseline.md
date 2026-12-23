@@ -9,6 +9,8 @@ RelayGauge 只转发 Codex CLI 发来的请求，不能改写客户端运行时�
 
 合成 CLI 重试测试独立运行，显式设置 `request_max_retries = 0` 与 `stream_max_retries = 0`。请求阶段返回合成 HTTP 503、以及流发送 `response.created` 后提前断开的场景中，测试检查 CLI 均只发出一次 Responses 请求并以失败结束。该结论只适用于临时配置控制的 Codex CLI。RelayGauge 的每条请求记录有自己的请求编号，但目前不记录客户端重试计数或跨尝试关联，因此不能单靠服务端请求记录审计一个工具副作用的重试次数。工具与多代理组合测试分别计数编辑调用、读取调用、`spawn_agent` 调用和子代理请求，但当前完整 CLI 运行未通过，不能据此宣称工具闭环已验收。测试并逐个校验 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent` 和未设置档位在实际请求中的结果；当前未设置与 `persistent` 用例失败。超时测试分别覆盖首字前网络等待、流式空闲、总时限和客户端断开。Codex 合成 provider 配置将流空闲容忍设为 4 分钟，高于 RelayGauge 的 3 分钟空闲时限；HTTP 集成测试通过短暂 Go `WriteTimeout` 后延迟发送 Responses 终态，确认动态写截止时间不会截断该流。
 
+能力档位由 `MODELCHECK_CODEX_CAPABILITY_PROFILE` 选择：未设置及未知值回退 `stable`，`experimental` 只对已审核目录版本（0.179.0、0.180.0）补充版本专属字段，`compatible` 不声明 Astra reasoning/verbosity 能力。稳定档 HTTP 回归验证默认 high reasoning、medium verbosity；代理 HTTP 回归实际检查合成上游收到的 `reasoning.effort=high` 和 `text.verbosity=medium` 未被改写。此项证明 RelayGauge 的目录和透传行为，不证明真实 CLI 在所有设置下均发送这些字段。
+
 实际请求以观察到的上游请求为准。客户端 `reasoning.effort`、`text.verbosity`、模型 slug、图像 detail、工具定义和工具结果回传均在合成测试上检查。RelayGauge 不替客户端补写推理强度，也不根据目录值推断上游实际使用的推理预算。
 
 ## 复现命令

@@ -156,6 +156,82 @@ func TestResponsesStreamingOverridesShortHTTPWriteTimeout(t *testing.T) {
 	}
 }
 
+func TestResponsesCapabilityProfileHTTPSelectionAndFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, profile, version string
+		wantReasoning          bool
+		wantToolMode           bool
+	}{
+		{name: "default stable", version: "0.180.0", wantReasoning: true},
+		{name: "unknown falls back to stable", profile: "unrecognized", version: "0.180.0", wantReasoning: true},
+		{name: "experimental audited version", profile: "experimental", version: "0.180.0", wantReasoning: true, wantToolMode: true},
+		{name: "experimental unaudited version", profile: "experimental", version: "0.181.0", wantReasoning: true},
+		{name: "compatible hides Astra request capabilities", profile: "compatible", version: "0.180.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+				return responses.Upstream{Models: []string{"gpt-6.3-astra"}}, nil
+			}, nil)
+			if tc.profile != "" {
+				proxy.SetCapabilityProfile(tc.profile)
+			}
+			request := httptest.NewRequest(http.MethodGet, "/v1/models?client_version="+tc.version, nil)
+			request.Header.Set("Authorization", "Bearer cli-key")
+			response := httptest.NewRecorder()
+			proxy.ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("catalog status %d: %s", response.Code, response.Body.String())
+			}
+			var catalog struct {
+				Models []map[string]any `json:"models"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &catalog); err != nil || len(catalog.Models) != 1 {
+				t.Fatalf("invalid model catalog: %v, %s", err, response.Body.String())
+			}
+			entry := catalog.Models[0]
+			_, hasReasoning := entry["default_reasoning_level"]
+			_, hasToolMode := entry["tool_mode"]
+			if hasReasoning != tc.wantReasoning || hasToolMode != tc.wantToolMode {
+				t.Fatalf("profile %q version %q metadata: reasoning=%v tool_mode=%v", tc.profile, tc.version, hasReasoning, hasToolMode)
+			}
+			if tc.wantReasoning && (entry["default_reasoning_level"] != "high" || entry["default_verbosity"] != "medium") {
+				t.Fatalf("stable request defaults = %#v", entry)
+			}
+		})
+	}
+}
+
+func TestResponsesCapabilityFieldsReachSyntheticUpstreamUnchanged(t *testing.T) {
+	type observedFields struct {
+		Effort    string `json:"effort"`
+		Verbosity string `json:"verbosity"`
+	}
+	var observed struct {
+		Model     string         `json:"model"`
+		Reasoning observedFields `json:"reasoning"`
+		Text      observedFields `json:"text"`
+	}
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(request.Body).Decode(&observed); err != nil {
+			t.Errorf("decode forwarded request: %v", err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
+		`{"model":"gpt-6.3-astra","stream":true,"reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`))
+	request.Header.Set("Authorization", "Bearer cli-key")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || observed.Model != "gpt-6.3-astra" ||
+		observed.Reasoning.Effort != "high" || observed.Text.Verbosity != "medium" {
+		t.Fatalf("status %d; upstream observed model=%q effort=%q verbosity=%q", response.Code,
+			observed.Model, observed.Reasoning.Effort, observed.Text.Verbosity)
+	}
+}
+
 func TestResponsesUsesStationTransportSnapshot(t *testing.T) {
 	stationTransportUsed := false
 	h := responses.NewProxy(
