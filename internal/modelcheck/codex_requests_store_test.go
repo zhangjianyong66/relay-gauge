@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,6 +98,97 @@ func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 		if err != nil || !bytes.Contains(data, []byte(`"protocol":null`)) || bytes.Contains(data, []byte(`"station_id":`)) {
 			t.Fatalf("legacy request JSON = %q, error %v", data, err)
 		}
+	}
+}
+
+func TestCodexRequestAttemptAuditMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	s, db := openRelayTestStore(t)
+	started := time.Now().UTC()
+	for _, id := range []string{"attempt-audit-1", "attempt-audit-2"} {
+		record := responses.RequestRecord{
+			ID: id, Protocol: "responses", Model: "gpt-6.3-astra",
+			StartedAt: started, FinishedAt: started.Add(time.Second), Status: "success",
+			RetryGroup: "sha256:fixture", RetryAttempt: 1, ToolCallCount: 2, ToolResultCount: 2,
+			ContinuityStatus: "replayed_tool_history", FailureKind: "success",
+		}
+		if err := s.recordCodexRequest(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.recordCodexRequest(responses.RequestRecord{
+		ID: "attempt-audit-2", Protocol: "responses", Model: "gpt-6.3-astra",
+		StartedAt: started, FinishedAt: started.Add(time.Second), Status: "success",
+		RetryGroup: "sha256:fixture", RetryAttempt: 1, ToolCallCount: 2, ToolResultCount: 2,
+		ContinuityStatus: "replayed_tool_history", FailureKind: "success",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var group, status string
+	var attempt, calls, results int
+	if err := db.QueryRow(`SELECT retry_group, retry_attempt, tool_call_count, tool_result_count, continuity_status
+		FROM codex_relay_request_attempts WHERE request_id='attempt-audit-1'`).Scan(&group, &attempt, &calls, &results, &status); err != nil {
+		t.Fatal(err)
+	}
+	if group != "sha256:fixture" || attempt != 1 || calls != 2 || results != 2 || status != "replayed_tool_history" {
+		t.Fatalf("attempt audit = group %q attempt %d calls %d results %d status %q", group, attempt, calls, results, status)
+	}
+	if err := db.QueryRow(`SELECT retry_attempt FROM codex_relay_request_attempts WHERE request_id='attempt-audit-2'`).Scan(&attempt); err != nil || attempt != 2 {
+		t.Fatalf("second retry attempt = %d, error %v", attempt, err)
+	}
+	var attemptCount int
+	if err := db.QueryRow(`SELECT attempt_count FROM codex_relay_request_attempt_groups WHERE retry_group='sha256:fixture'`).Scan(&attemptCount); err != nil || attemptCount != 2 {
+		t.Fatalf("retry group count = %d, error %v", attemptCount, err)
+	}
+	items, err := s.listCodexRequests()
+	if err != nil || len(items) != 2 {
+		t.Fatalf("list request attempts = %d, error %v", len(items), err)
+	}
+	for _, item := range items {
+		if item.RetryGroup == nil || *item.RetryGroup != group || item.RetryAttempt < 1 || item.RetryAttempt > 2 ||
+			item.ToolCallCount != 2 || item.ToolResultCount != 2 || item.ContinuityStatus != status || item.FailureKind != "success" {
+			t.Fatalf("request audit view = %+v", item)
+		}
+	}
+}
+
+func TestCodexRequestAttemptAuditConcurrentMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	s, db := openRelayTestStore(t)
+	const attempts = 8
+	started := time.Now().UTC()
+	errCh := make(chan error, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			errCh <- s.recordCodexRequest(responses.RequestRecord{
+				ID: fmt.Sprintf("concurrent-attempt-%d", index), Protocol: "responses", Model: "gpt-6.3-astra",
+				StartedAt: started, FinishedAt: started.Add(time.Second), Status: "success",
+				RetryGroup: "sha256:concurrent-fixture", RetryAttempt: 1,
+				ContinuityStatus: "complete", FailureKind: "success",
+			})
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count, distinct, highest int
+	if err := db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT retry_attempt), MAX(retry_attempt)
+		FROM codex_relay_request_attempts WHERE retry_group='sha256:concurrent-fixture'`).Scan(&count, &distinct, &highest); err != nil {
+		t.Fatal(err)
+	}
+	if count != attempts || distinct != attempts || highest != attempts {
+		t.Fatalf("concurrent retry audit count/distinct/highest = %d/%d/%d, want %d/%d/%d", count, distinct, highest, attempts, attempts, attempts)
+	}
+	var groupCount int
+	if err := db.QueryRow(`SELECT attempt_count FROM codex_relay_request_attempt_groups WHERE retry_group='sha256:concurrent-fixture'`).Scan(&groupCount); err != nil || groupCount != attempts {
+		t.Fatalf("concurrent retry group count = %d, error %v", groupCount, err)
 	}
 }
 

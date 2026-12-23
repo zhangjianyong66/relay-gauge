@@ -8,7 +8,11 @@ Astra CLI 目录基线中，`context_window` 为 272000，`max_context_window` �
 
 RelayGauge 在模型目录请求时输出 `responses.context_capabilities` 结构化诊断，分别记录工作窗口、最大窗口、客户端默认压缩阈值及工具输出上限，并标注压缩阈值属于客户端侧默认推导值。它不代表实际生效阈值，因为 CLI 本地配置可能覆盖。`.codex/hooks/session-start.py` 的 4000 字符上限只约束项目启动上下文注入；超限会在运行诊断中标记，并保留 guidelines 与 ready 段。运行中的 MCP/工具输出裁剪及自动压缩仍由 CLI 执行，服务端不能改写已经执行的裁剪过程。
 
-合成 CLI 重试测试独立运行，显式设置 `request_max_retries = 0` 与 `stream_max_retries = 0`。请求阶段返回合成 HTTP 503、以及流发送 `response.created` 后提前断开的场景中，测试检查 CLI 均只发出一次 Responses 请求并以失败结束。该结论只适用于临时配置控制的 Codex CLI。RelayGauge 的每条请求记录有自己的请求编号，但目前不记录客户端重试计数或跨尝试关联，因此不能单靠服务端请求记录审计一个工具副作用的重试次数。工具与多代理组合测试分别计数编辑调用、读取调用、`spawn_agent` 调用和子代理请求。完整 `TestAstraCLI` 已通过请求级 fixture 校验 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent` 和未设置配置。
+Codex CLI 对未完整结束的 Responses 流会主动重连。包含工具定义的 Responses 流由 RelayGauge 缓冲至 `response.completed` 再交给客户端，因此失败流中的半截工具调用不会被客户端执行。超时、断流和上游失败被转换为明确失败终态。客户端仍可能重连，但缓冲保证失败响应里的工具调用不会被执行。非工具流仍按原行为转发。代理每个入站请求只向所选上游发送一次请求，不会在状态不明时自行重放模型或工具请求。
+
+每笔记录保存独立请求编号、RelayGauge 上游尝试数、工具调用数、工具结果数、连续性状态和失败类别。传入 `Idempotency-Key` 时，记录只保存其带客户端 Key 的 SHA-256 摘要，不记录原文。Codex CLI 没有在 Responses 请求上发送该头，但会在 `client_metadata.x-codex-turn-metadata.turn_id` 提供轮次编号。对同一轮中模型和输入完全相同的请求，RelayGauge 使用带客户端 Key 的 SHA-256 摘要作为关联组，相同组的终态请求通过事务递增尝试序号。后续请求若已包含工具调用结果，输入摘要会变化，工具历史中的调用与结果计数用于检查连续性。该关联方式覆盖相同请求输入的流重试，不把同一轮的不同模型步骤误算为重试。失败类别区分客户端取消、服务停止、上游业务错误、上游 HTTP 错误、可重试网络错误、超时、代理故障、流中断、格式错误及路由/配置错误。工具历史可能重复携带相同调用 ID，记录为恢复上下文状态，不据此拒绝请求。
+
+合成 CLI 用例在默认客户端重试设置下分别让 `exec` 和 `spawn_agent` 工具调用事件后上游流中断，并要求 CLI 成功结束、请求上下文未收到半截调用、子代理只实际启动一次且父代理最终收到子代理结果。`exec` 文件副作用恰好执行一次。请求阶段合成 HTTP 503 与无工具流中断的旧用例仍使用显式零重试，结论只适用于对应的临时 Codex CLI 配置。审计存储的 MySQL 合成测试覆盖同一关联组中的重复终态写入去重和并发尝试编号。Astra CLI 测试确认 Codex 复用同一轮次编号和请求输入重试，并验证失败请求与成功重试被归入同一哈希关联组。工具与多代理恢复闭环测试分别计数编辑调用、读取调用、`spawn_agent` 响应、子代理请求和父代理最终结果。该验证覆盖上游流中断后的重连，不代表 CLI 与 RelayGauge 之间连接在工具项后中断的行为。
 
 在 Codex CLI `0.179.0` 中，unset 的 `model_reasoning_effort` 会让 CLI 省略请求中的 `reasoning.effort` 字段，按选中模型目录的默认值处理。稳定目录声明 `default_reasoning_level=high`，因此该目录下的合成上游观测到 high；测试另将合成目录默认值改为 medium，确认 unset 会继续省略字段。配置值 `persistent` 则会实际发送 `reasoning.effort=disabled`，不随目录默认值变化。两者属于不同契约，不能把字段缺失解释成 disabled，也不能把目录默认值当作显式请求字段。该结论来自合成上游捕获的请求字段，适用于本节测试的 CLI 版本与 Astra 目录，不推断其他版本的解析行为。
 
@@ -40,7 +44,7 @@ MODELCHECK_TEST_CODEX="/path/to/codex-binary" go test -count=1 -run '^TestAstraC
 
 将变量指向 Codex CLI 可执行文件。若 `command -v codex` 返回依赖用户环境的启动脚本，应改用它启动的实际二进制。测试使用临时 `CODEX_HOME`、合成 Key、合成图像和临时工作目录。上游 fixture 只在内存检查请求字段，不保存完整请求或响应正文。测试失败信息不打印认证值、完整请求体或工具参数。
 
-2026-12-23 使用 Codex CLI `0.179.0` 运行合成端到端验收。独立的纯文本和请求/流重试场景通过，其中请求阶段合成 HTTP 503、以及 `response.created` 后提前断流，在关闭重试时各只产生一次 Responses 请求。`TestAstraCLI/tools` 使用实验档目录，验证 `multi_agent_version=v2` 与 20000-token 截断策略被 CLI 读取；合成 16000 词工具结果回到后续请求时，开头和结尾标记均保留，并完成文件读取、图像输入和子代理闭环。新增 `context_compaction` 场景按 244800-token 默认阈值附近的合成 usage 推进会话，观察到请求上下文从约 515 KB 降至约 49 KB，说明 CLI 发生了可观测压缩。该场景也记录压缩后原始工具头尾标记未保留，提醒调用方不能把压缩视为无损证据存储。完整 `TestAstraCLI` 通过全部档位，包含在合成上游实际观察 unset 省略 reasoning 字段、`persistent` 发送 disabled。文档只记录本机 CLI 与合成上游观察结果，不代表其他客户端、真实模型服务商的推理预算或子代理后端表现。
+2026-12-23 使用 Codex CLI `0.179.0` 运行合成端到端验收。`exec` 工具事件后断流时，CLI 发起流重连，RelayGauge 缓冲失败响应，没有把工具调用暴露给 CLI；恢复完成后 CLI 成功返回预期文本，文件副作用恰好执行一次。`spawn_agent` 工具事件后断流时也观察到 CLI 重连；RelayGauge 没有暴露半截调用，恢复后的完整调用只启动一个子代理，父代理收到子代理结果并成功完成。Responses 包测试验证成功工具结果在完整终态后转发，重放历史状态和失败分类也单独覆盖。独立的纯文本和请求/流重试场景通过，其中请求阶段合成 HTTP 503、以及 `response.created` 后提前断流，在关闭重试时各只产生一次 Responses 请求。`TestAstraCLI/tools` 使用实验档目录，验证 `multi_agent_version=v2` 与 20000-token 截断策略被 CLI 读取；合成 16000 词工具结果回到后续请求时，开头和结尾标记均保留，并完成文件读取、图像输入和子代理闭环。新增 `context_compaction` 场景按 244800-token 默认阈值附近的合成 usage 推进会话，观察到请求上下文从约 515 KB 降至约 49 KB，说明 CLI 发生了可观测压缩。该场景也记录压缩后原始工具头尾标记未保留，提醒调用方不能把压缩视为无损证据存储。完整 `TestAstraCLI` 通过全部档位，包含在合成上游实际观察 unset 省略 reasoning 字段、`persistent` 发送 disabled。文档只记录本机 CLI 与合成上游观察结果，不代表其他客户端、真实模型服务商的推理预算或子代理后端表现。
 
 ## 失败归因
 

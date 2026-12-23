@@ -60,6 +60,12 @@ type codexRelayRequestView struct {
 	Status                  string                     `json:"status"`
 	Error                   string                     `json:"error,omitempty"`
 	UpstreamRequest         *responses.UpstreamRequest `json:"upstream_request"`
+	RetryGroup              *string                    `json:"retry_group,omitempty"`
+	RetryAttempt            int                        `json:"retry_attempt,omitempty"`
+	ToolCallCount           int                        `json:"tool_call_count,omitempty"`
+	ToolResultCount         int                        `json:"tool_result_count,omitempty"`
+	ContinuityStatus        string                     `json:"continuity_status,omitempty"`
+	FailureKind             string                     `json:"failure_kind,omitempty"`
 }
 
 type codexRequestMoney struct {
@@ -206,6 +212,29 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 			VALUES (?, ?) ON DUPLICATE KEY UPDATE reasoning_effort = COALESCE(VALUES(reasoning_effort), reasoning_effort)`,
 			record.ID, record.ReasoningEffort); err != nil {
 			return false, fmt.Errorf("phase=write_reasoning_snapshot: %w", err)
+		}
+	}
+	if record.ContinuityStatus != "" || record.FailureKind != "" || record.RetryGroup != "" || record.RetryAttempt != 0 || record.ToolCallCount != 0 || record.ToolResultCount != 0 {
+		retryAttempt := record.RetryAttempt
+		if record.RetryGroup != "" && retryAttempt > 0 && !record.FinishedAt.IsZero() && !wasFinished {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_attempt_groups (retry_group, attempt_count, updated_at)
+				VALUES (?, 1, UTC_TIMESTAMP(6))
+				ON DUPLICATE KEY UPDATE attempt_count=attempt_count+1, updated_at=VALUES(updated_at)`, record.RetryGroup); err != nil {
+				return false, fmt.Errorf("phase=increment_request_attempt_group: %w", err)
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT attempt_count FROM codex_relay_request_attempt_groups WHERE retry_group=?`, record.RetryGroup).Scan(&retryAttempt); err != nil {
+				return false, fmt.Errorf("phase=read_request_attempt_group: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_attempts
+			(request_id, retry_group, retry_attempt, tool_call_count, tool_result_count, continuity_status, failure_kind)
+			VALUES (?, NULLIF(?, ''), ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE retry_group=COALESCE(NULLIF(VALUES(retry_group), ''), retry_group),
+			retry_attempt=GREATEST(retry_attempt, VALUES(retry_attempt)),
+			tool_call_count=GREATEST(tool_call_count, VALUES(tool_call_count)),
+			tool_result_count=GREATEST(tool_result_count, VALUES(tool_result_count)),
+			continuity_status=VALUES(continuity_status), failure_kind=COALESCE(NULLIF(VALUES(failure_kind), ''), failure_kind)`, record.ID, record.RetryGroup, retryAttempt, record.ToolCallCount, record.ToolResultCount, record.ContinuityStatus, record.FailureKind); err != nil {
+			return false, fmt.Errorf("phase=write_request_attempt: %w", err)
 		}
 	}
 	if record.Model != "" {
@@ -409,6 +438,7 @@ const (
 	codexRequestJoins = ` FROM codex_relay_requests r
 		LEFT JOIN codex_relay_request_stations s ON s.request_id = r.id` + codexRequestDetailsJoin +
 		` LEFT JOIN codex_relay_request_routes route_snapshot ON route_snapshot.request_id = r.id` +
+		` LEFT JOIN codex_relay_request_attempts attempt ON attempt.request_id = r.id` +
 		` LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id` + codexRequestBillingJoin
 	codexRequestStationID   = "COALESCE(s.station_id, d.station_id)"
 	codexRequestStationName = "IF(s.request_id IS NULL, d.station_name, s.station_name)"
@@ -448,7 +478,8 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			fees.request_id IS NOT NULL,
 			price_fill.version, price_fill.kind, DATE_FORMAT(price_fill.at, '%Y-%m-%dT%H:%i:%s.%fZ'),
 			price_fill.observed_at, price_fill.input_price, price_fill.output_price,
-			`+codexRequestStatus+`, COALESCE(r.error, ''), upstreams.upstream_id, upstreams.id_source, upstreams.id_status, upstreams.forwarding, upstreams.http_status`+codexRequestJoins+codexInterruptionJoin+`
+			`+codexRequestStatus+`, COALESCE(r.error, ''), upstreams.upstream_id, upstreams.id_source, upstreams.id_status, upstreams.forwarding, upstreams.http_status,
+			attempt.retry_group, COALESCE(attempt.retry_attempt, 0), COALESCE(attempt.tool_call_count, 0), COALESCE(attempt.tool_result_count, 0), COALESCE(attempt.continuity_status, ''), COALESCE(attempt.failure_kind, '')`+codexRequestJoins+codexInterruptionJoin+`
 		LEFT JOIN codex_relay_request_egress e ON e.request_id = r.id
 		LEFT JOIN codex_cache_estimates ce ON ce.request_id=r.id
  LEFT JOIN official_price_backfills price_fill ON price_fill.request_id = r.id
@@ -490,7 +521,8 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			&billingRequestID, &billingDetailID, &quotaPerUnit, &billingObtainedAt, &costSnapshotPresent,
 			&fillVersion, &fillKind, &fillAt, &fillObserved, &fillInput, &fillOutput,
 			&item.Status, &item.Error,
-			&upstreamID, &upstreamSource, &upstreamIDStatus, &upstreamForwarding, &upstreamHTTPStatus); err != nil {
+			&upstreamID, &upstreamSource, &upstreamIDStatus, &upstreamForwarding, &upstreamHTTPStatus,
+			&item.RetryGroup, &item.RetryAttempt, &item.ToolCallCount, &item.ToolResultCount, &item.ContinuityStatus, &item.FailureKind); err != nil {
 			return nil, err
 		}
 		if egressMode.Valid {

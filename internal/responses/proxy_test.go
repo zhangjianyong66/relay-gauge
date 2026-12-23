@@ -2,6 +2,7 @@ package responses_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -229,6 +230,160 @@ func TestResponsesCapabilityFieldsReachSyntheticUpstreamUnchanged(t *testing.T) 
 		observed.Reasoning.Effort != "high" || observed.Text.Verbosity != "medium" {
 		t.Fatalf("status %d; upstream observed model=%q effort=%q verbosity=%q", response.Code,
 			observed.Model, observed.Reasoning.Effort, observed.Text.Verbosity)
+	}
+}
+
+func TestProxyToolRequestRecordsOneUpstreamAttemptAndContinuity(t *testing.T) {
+	var upstreamCalls int
+	var records []responses.RequestRecord
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	proxy.SetRecorder(func(record responses.RequestRecord) error {
+		records = append(records, record)
+		return nil
+	})
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"tools":[{"type":"function","name":"write_file"}],"input":[{"type":"function_call","call_id":"call-1","name":"write_file"},{"type":"function_call_output","call_id":"call-1","output":"written"}]}`))
+	request.Header.Set("Authorization", "Bearer client-key")
+	request.Header.Set("Idempotency-Key", "operation-fixture")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || upstreamCalls != 1 || len(records) < 2 {
+		t.Fatalf("response=%d upstream calls=%d records=%d", response.Code, upstreamCalls, len(records))
+	}
+	final := records[len(records)-1]
+	if final.RetryAttempt != 1 || final.RetryGroup == "" || final.ToolCallCount != 1 || final.ToolResultCount != 1 || final.ContinuityStatus != "complete" || final.FailureKind != "success" {
+		t.Fatalf("continuity audit = %+v", final)
+	}
+	if strings.Contains(final.RetryGroup, "operation-fixture") {
+		t.Fatal("audit record stored the raw idempotency key")
+	}
+}
+
+func TestProxyToolStreamReturnsAtCompletedWithoutWaitingForEOF(t *testing.T) {
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: &terminalThenBlockBody{ctx: request.Context()}}, nil
+	}))
+	proxy.SetTimeouts(time.Second, 2*time.Second)
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"tools":[{"type":"function","name":"write_file"}]}`))
+	request.Header.Set("Authorization", "Bearer client-key")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "response.completed") {
+		t.Fatalf("status=%d response=%q", response.Code, response.Body.String())
+	}
+}
+
+type terminalThenBlockBody struct {
+	ctx  context.Context
+	done bool
+}
+
+func (body *terminalThenBlockBody) Read(destination []byte) (int, error) {
+	if !body.done {
+		body.done = true
+		return copy(destination, "data: {\"type\":\"response.completed\"}\n\n"), nil
+	}
+	<-body.ctx.Done()
+	return 0, body.ctx.Err()
+}
+
+func (*terminalThenBlockBody) Close() error { return nil }
+
+func TestRequestFailureKindsRemainDistinct(t *testing.T) {
+	for _, test := range []struct{ result, health, reason, want string }{
+		{"disconnected", "", "客户端取消", "client_cancel"},
+		{"error", "business", "上游业务拒绝", "upstream_business"},
+		{"error", "http", "上游返回 HTTP 503", "upstream_http"},
+		{"error", "connect", "无法连接上游", "network_retryable"},
+		{"error", "timeout", "等待上游超时", "network_timeout"},
+		{"error", "stream", "流提前结束", "stream_interrupted"},
+		{"interrupted", "", "中转服务停止", "service_interruption"},
+	} {
+		if got := responses.RequestFailureKind(test.result, test.health, test.reason); got != test.want {
+			t.Errorf("failure kind for %q/%q = %q, want %q", test.result, test.health, got, test.want)
+		}
+	}
+}
+
+func TestRequestRetryGroupUsesCodexTurnAndExactInput(t *testing.T) {
+	var records []responses.RequestRecord
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	proxy.SetRecorder(func(record responses.RequestRecord) error {
+		if !record.FinishedAt.IsZero() {
+			records = append(records, record)
+		}
+		return nil
+	})
+	run := func(input, turnID string, idempotencyKey string) {
+		t.Helper()
+		metadata, err := json.Marshal(map[string]string{"turn_id": turnID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientMetadata, err := json.Marshal(map[string]string{"x-codex-turn-metadata": string(metadata)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(map[string]any{"model": "gpt-6.3-astra", "input": json.RawMessage(input), "client_metadata": json.RawMessage(clientMetadata)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer client-key")
+		if idempotencyKey != "" {
+			request.Header.Set("Idempotency-Key", idempotencyKey)
+		}
+		proxy.ServeHTTP(httptest.NewRecorder(), request)
+	}
+	run(`"same prompt"`, "turn-fixture", "")
+	run(`"same prompt"`, "turn-fixture", "")
+	run(`["same prompt",{"type":"function_call_output","call_id":"call-1","output":"done"}]`, "turn-fixture", "")
+	run(`"same prompt"`, "other-turn", "")
+	run(`"same prompt"`, "turn-fixture", "explicit")
+	if len(records) != 5 {
+		t.Fatalf("recorded requests = %d, want 5", len(records))
+	}
+	first, retry, followUp, otherTurn, explicit := records[0].RetryGroup, records[1].RetryGroup, records[2].RetryGroup, records[3].RetryGroup, records[4].RetryGroup
+	if first == "" || first != retry {
+		t.Fatalf("same Codex turn input retry groups differ or are empty: %q / %q", first, retry)
+	}
+	if first == followUp || first == otherTurn {
+		t.Fatal("different request step or turn was grouped with a stream retry")
+	}
+	if explicit == first || explicit == "" {
+		t.Fatalf("explicit idempotency key group = %q, want distinct non-empty group", explicit)
+	}
+}
+
+func TestProxyToolContinuityMarksRepeatedHistoryWithoutReplaying(t *testing.T) {
+	var upstreamCalls int
+	var record responses.RequestRecord
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	proxy.SetRecorder(func(next responses.RequestRecord) error { record = next; return nil })
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"function_call","call_id":"call-1"},{"type":"function_call","call_id":"call-1"},{"type":"function_call_output","call_id":"call-1"},{"type":"function_call_output","call_id":"call-1"}]}`))
+	request.Header.Set("Authorization", "Bearer client-key")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || upstreamCalls != 1 || record.ContinuityStatus != "replayed_tool_history" || record.ToolCallCount != 2 || record.ToolResultCount != 2 {
+		t.Fatalf("status=%d upstream calls=%d record=%+v", response.Code, upstreamCalls, record)
 	}
 }
 

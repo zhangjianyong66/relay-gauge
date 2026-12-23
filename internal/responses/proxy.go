@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,6 +118,12 @@ type RequestRecord struct {
 	FinishedAt        time.Time
 	Status            string
 	Error             string
+	FailureKind       string
+	RetryGroup        string
+	RetryAttempt      int
+	ToolCallCount     int
+	ToolResultCount   int
+	ContinuityStatus  string
 	InputTokens       *int64
 	InputUsageStatus  *string
 	OutputTokens      *int64
@@ -273,6 +280,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				result, reason = "interrupted", ErrServiceStopping.Error()
 			}
 			entry.Status, entry.Error, entry.FinishedAt = result, reason, time.Now().UTC()
+			entry.FailureKind = RequestFailureKind(result, healthKind, reason)
 			p.publishRecord(entry)
 			attrs := []any{"event", "codex.request_completed", "request_id", entry.ID,
 				"protocol", entry.Protocol, "model", entry.Model, "status", entry.Status,
@@ -340,6 +348,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		capabilityRequested = input.ReasoningEffort != nil
 	}
 	entry.Model = input.Model
+	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
 	upstream, err := p.lookup(key, input.Model)
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
@@ -358,6 +367,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRelayLookupError(w, err, input.Model)
 		return
 	}
+	continuity := inspectToolContinuity(body)
+	entry.ToolCallCount = continuity.Calls
+	entry.ToolResultCount = continuity.Results
+	entry.ContinuityStatus = continuity.Status
 	if upstream.Health != nil {
 		defer func() {
 			upstream.Health(HealthResult{Outcome: result, Kind: healthKind, HTTPStatus: healthStatus, Reason: reason})
@@ -416,6 +429,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.idleTimeout < p.totalTimeout {
 		idleWatch.start()
 	}
+	entry.RetryAttempt = 1 // RelayGauge sends at most one upstream attempt per inbound request.
 	response, err := transport.RoundTrip(request)
 	if upstream.Observe != nil {
 		defer func() {
@@ -519,6 +533,85 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
+	if !chat && len(input.Tools) > 0 {
+		w.Header().Set("X-Should-Retry", "false")
+	}
+	if !chat && len(input.Tools) > 0 {
+		// Do not expose a tool call until the upstream confirms the complete
+		// Responses turn. Some clients retry an incomplete stream and would
+		// otherwise execute a tool item from both the failed and retried turn.
+		var payload bytes.Buffer
+		var toolEvents responseEvents
+		var terminal, terminalReason string
+		var readErr error
+		var buf [32 << 10]byte
+		for {
+			n, err := bodyReader.Read(buf[:])
+			if n > 0 {
+				if payload.Len()+n > openai.MaxResponseBytes {
+					readErr = fmt.Errorf("tool response exceeds size limit")
+					break
+				}
+				_, _ = payload.Write(buf[:n])
+				terminal, terminalReason = toolEvents.read(buf[:n], &entry, false)
+				if terminal != "" {
+					break
+				}
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+		if readErr == nil && payload.Len() <= openai.MaxResponseBytes {
+			if terminal == "success" {
+				if _, writeErr := w.Write(payload.Bytes()); writeErr == nil {
+					writeErr = writer.Flush()
+					if writeErr == nil {
+						result, reason = "success", ""
+						if track {
+							p.publishLive(entry)
+						}
+						return
+					}
+				}
+			}
+			if terminalReason != "" {
+				healthKind = "business"
+				reason = terminalReason
+			} else if r.Context().Err() != nil {
+				result, reason = "disconnected", "客户端在接收事件流时断开。"
+				return
+			} else if requestCtx.Err() != nil {
+				healthKind, reason = p.timeoutFailure(requestCtx)
+			} else {
+				healthKind, reason = "stream", "上游在成功终态前结束事件流。"
+			}
+		} else if readErr != nil {
+			if r.Context().Err() != nil {
+				result, reason = "disconnected", "客户端在接收事件流时断开。"
+				return
+			}
+			if requestCtx.Err() != nil {
+				healthKind, reason = p.timeoutFailure(requestCtx)
+			} else {
+				healthKind, reason = "stream", "读取上游工具响应失败。"
+			}
+		} else {
+			healthKind, reason = "format", "上游工具响应超过大小限制。"
+		}
+		result = "error"
+		if err := writer.Flush(); err != nil {
+			result, reason = "disconnected", "客户端在接收事件流时断开。"
+			return
+		}
+		if healthKind == "upstream_idle_timeout" || healthKind == "upstream_timeout" {
+			writeSSEError(w, healthKind, reason)
+		} else {
+			writeSSEFailure(w, "upstream_stream_error", reason)
+		}
+		return
+	}
 	if err := writer.Flush(); err != nil {
 		result, reason = "disconnected", "客户端在接收事件流时断开。"
 		return
@@ -576,12 +669,95 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requestRetryGroup correlates explicit idempotency keys and exact replayed
+// Codex requests. Codex keeps turn_id stable across a turn's stream retry, so
+// combining it with model and input separates retries from later model steps
+// whose history now contains tool results. The digest is keyed with the client
+// credential and never stores request content or the raw turn identifier.
+func requestRetryGroup(clientKey, idempotencyKey string, body []byte) string {
+	if value := strings.TrimSpace(idempotencyKey); value != "" && len(value) <= 256 {
+		digest := sha256.Sum256([]byte(clientKey + "\x00idempotency\x00" + value))
+		return fmt.Sprintf("sha256:%x", digest[:])
+	}
+	var request struct {
+		Model          string            `json:"model"`
+		Input          json.RawMessage   `json:"input"`
+		ClientMetadata map[string]string `json:"client_metadata"`
+	}
+	if json.Unmarshal(body, &request) != nil || len(request.Input) == 0 {
+		return ""
+	}
+	var turnMetadata struct {
+		TurnID string `json:"turn_id"`
+	}
+	if json.Unmarshal([]byte(request.ClientMetadata["x-codex-turn-metadata"]), &turnMetadata) != nil || turnMetadata.TurnID == "" {
+		return ""
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(clientKey))
+	_, _ = hash.Write([]byte("\x00codex-turn-input\x00"))
+	_, _ = hash.Write([]byte(turnMetadata.TurnID))
+	_, _ = hash.Write([]byte("\x00"))
+	_, _ = hash.Write([]byte(request.Model))
+	_, _ = hash.Write([]byte("\x00"))
+	_, _ = hash.Write(request.Input)
+	return fmt.Sprintf("sha256:%x", hash.Sum(nil))
+}
+
+func RequestFailureKind(result, healthKind, reason string) string {
+	if result == "success" {
+		return "success"
+	}
+	if result == "interrupted" || result == "disconnected" && strings.Contains(reason, "服务停止") {
+		return "service_interruption"
+	}
+	if result == "disconnected" {
+		return "client_cancel"
+	}
+	switch healthKind {
+	case "business":
+		return "upstream_business"
+	case "http":
+		return "upstream_http"
+	case "connect":
+		return "network_retryable"
+	case "timeout":
+		return "network_timeout"
+	case "proxy":
+		return "proxy_failure"
+	case "stream":
+		return "stream_interrupted"
+	case "upstream_idle_timeout", "upstream_timeout":
+		return healthKind
+	case "format":
+		return "invalid_upstream_response"
+	}
+	if strings.Contains(reason, "路由") || strings.Contains(reason, "分组") || strings.Contains(reason, "中转") {
+		return "routing_or_configuration"
+	}
+	return "invalid_request"
+}
+
 func writeSSEError(w http.ResponseWriter, code, message string) {
 	payload, err := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": message}})
 	if err != nil {
 		return
 	}
 	_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func writeSSEFailure(w http.ResponseWriter, code, message string) {
+	payload, err := json.Marshal(map[string]any{
+		"type":     "response.failed",
+		"response": map[string]any{"status": "failed", "error": map[string]string{"code": code, "message": message}},
+	})
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", payload)
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}

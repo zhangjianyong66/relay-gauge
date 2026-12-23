@@ -54,7 +54,8 @@ func checkAstraTools(t *testing.T, bin string) {
 	if base == "" {
 		t.Fatal("missing bundled Astra instructions")
 	}
-	var parent, child, patchCalls, readCalls, spawnCalls atomic.Int32
+	var parent, child, patchCalls, readCalls, spawnCalls, waitCalls atomic.Int32
+	requestRecords := make(chan responses.RequestRecord, 32)
 	var catalogVersion, catalogAgentVersion atomic.Value
 	var catalogTruncationLimit atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,15 +148,25 @@ func checkAstraTools(t *testing.T, bin string) {
 			if spawn != 1 || wait != 1 {
 				t.Errorf("collaboration declarations: spawn=%d wait=%d", spawn, wait)
 			}
-			finish("spawn", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn", "arguments": `{"task_name":"check","message":"fixture-worker","fork_turns":"none"}`})
+			_, _ = io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"spawn","arguments":"{\"task_name\":\"check\",\"message\":\"fixture-worker\",\"fork_turns\":\"none\"}"}}`+"\n\n")
 		case 4:
-			if outputs["spawn"] == "" {
-				t.Error("missing spawn result")
+			if outputs["spawn"] != "" {
+				t.Error("incomplete spawn call escaped RelayGauge and was executed before retry")
 			}
-			finish("wait", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait", "arguments": `{"timeout_ms":10000}`})
+			// The preceding spawn item was withheld because its Responses stream
+			// ended before response.completed. The client retries and now receives
+			// one complete spawn call.
+			spawnCalls.Add(1)
+			finish("spawn", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn", "arguments": `{"task_name":"check","message":"fixture-worker","fork_turns":"none"}`})
 		case 5:
+			if outputs["spawn"] == "" {
+				t.Error("parent continuation is missing the recovered spawn result")
+			}
+			waitCalls.Add(1)
+			finish("wait", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait", "arguments": `{"timeout_ms":10000}`})
+		case 6:
 			if outputs["wait"] == "" || !bytes.Contains(body, []byte("child-ok")) {
-				t.Errorf("missing child result: wait=%t child=%t", outputs["wait"] != "", bytes.Contains(body, []byte("child-ok")))
+				t.Errorf("missing recovered child result: wait=%t child=%t", outputs["wait"] != "", bytes.Contains(body, []byte("child-ok")))
 			}
 			reply("parent-ok")
 		default:
@@ -167,6 +178,15 @@ func checkAstraTools(t *testing.T, bin string) {
 	proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
 		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
 	}, upstream.Client().Transport)
+	proxy.SetRecorder(func(record responses.RequestRecord) error {
+		if !record.FinishedAt.IsZero() {
+			select {
+			case requestRecords <- record:
+			default:
+			}
+		}
+		return nil
+	})
 	proxy.SetCapabilityProfile("experimental")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
@@ -217,7 +237,6 @@ env_key = "FIXTURE_KEY"
 wire_api = "responses"
 stream_idle_timeout_ms = 240000
 request_max_retries = 0
-stream_max_retries = 0
 `, server.URL)
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
@@ -239,9 +258,45 @@ stream_max_retries = 0
 	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" || catalogTruncationLimit.Load() != 20_000 {
 		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q, truncation limit %d; want 0.179.0, v2, and 20000", gotCatalogVersion, gotAgentVersion, catalogTruncationLimit.Load())
 	}
-	if !bytes.Contains(out, []byte("parent-ok")) || parent.Load() != 5 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 1 {
-		t.Fatalf("expected one patch, read, spawn, and child request across five parent requests, got parent=%d child=%d patch=%d read=%d spawn=%d parent result=%t",
-			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), bytes.Contains(out, []byte("parent-ok")))
+	if !bytes.Contains(out, []byte("parent-ok")) || parent.Load() != 6 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 2 || waitCalls.Load() != 1 {
+		t.Fatalf("expected recovered multi-agent loop to execute patch/read once, request spawn twice, start one child, and wait once, got parent=%d child=%d patch=%d read=%d spawn responses=%d wait=%d parent result=%t",
+			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), waitCalls.Load(), bytes.Contains(out, []byte("parent-ok")))
+	}
+	retryGroups := map[string][]responses.RequestRecord{}
+	for {
+		select {
+		case record := <-requestRecords:
+			if record.RetryGroup != "" {
+				retryGroups[record.RetryGroup] = append(retryGroups[record.RetryGroup], record)
+			}
+		default:
+			goto recordsDrained
+		}
+	}
+recordsDrained:
+	var replayed int
+	for group, groupRecords := range retryGroups {
+		if len(groupRecords) != 2 {
+			continue
+		}
+		errorCount, successCount := 0, 0
+		for _, record := range groupRecords {
+			if record.Status == "error" {
+				errorCount++
+			}
+			if record.Status == "success" {
+				successCount++
+			}
+		}
+		if errorCount == 1 && successCount == 1 {
+			replayed++
+			if !strings.HasPrefix(group, "sha256:") {
+				t.Errorf("retry correlation group exposed an unexpected value: %q", group)
+			}
+		}
+	}
+	if replayed != 1 {
+		t.Fatalf("correlated failed/successful Responses attempts = %d, want 1", replayed)
 	}
 }
 
@@ -409,5 +464,74 @@ func TestAstraRetriesDisabled(t *testing.T) {
 	}
 	for _, failure := range []string{"request", "stream"} {
 		t.Run(failure, func(t *testing.T) { checkAstraRetriesDisabled(t, bin, failure) })
+	}
+}
+
+func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
+	bin := os.Getenv("MODELCHECK_TEST_CODEX")
+	if bin == "" {
+		t.Skip("set MODELCHECK_TEST_CODEX to an audited codex executable")
+	}
+	const model = "gpt-6.3-astra"
+	const callID = "once"
+	const toolCommand = `text(await tools.exec_command({cmd:"printf x >> side-effect-count.txt"}))`
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Input []struct {
+				Type   string `json:"type"`
+				CallID string `json:"call_id"`
+			} `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode synthetic request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		attempt := requests.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		toolItem := fmt.Sprintf("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":%q,\"input\":%q}}\n\n", callID, toolCommand)
+		switch attempt {
+		case 1:
+			_, _ = io.WriteString(w, toolItem)
+		case 2:
+			_, _ = io.WriteString(w, toolItem+"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"tool\",\"usage\":{\"input_tokens\":20,\"output_tokens\":2,\"total_tokens\":22}}}\n\n")
+		default:
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"retry-safe\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"done\",\"usage\":{\"input_tokens\":25,\"output_tokens\":2,\"total_tokens\":27}}}\n\n")
+		}
+	}))
+	defer upstream.Close()
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, upstream.Client().Transport)
+	proxy.SetCapabilityProfile("experimental")
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	home := t.TempDir()
+	cfg := fmt.Sprintf("model = %q\nmodel_provider = \"fixture\"\nmodel_reasoning_effort = \"high\"\nmodel_verbosity = \"medium\"\n[model_providers.fixture]\nname = \"Fixture\"\nbase_url = %q\nmodel_catalog_url = %q\nenv_key = \"FIXTURE_KEY\"\nwire_api = \"responses\"\n[analytics]\nenabled = false\n", model, server.URL+"/v1", server.URL+"/v1/models")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run the synthetic task")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Codex CLI did not complete the recovered tool task: %v\noutput: %s", err, output)
+	}
+	if got := requests.Load(); got != 3 {
+		t.Fatalf("upstream request count = %d, want 3 (interrupted turn, recovered tool turn, final answer)", got)
+	}
+	if !bytes.Contains(output, []byte("retry-safe")) {
+		t.Fatalf("CLI output does not contain the expected final answer: %s", output)
+	}
+	count, err := os.ReadFile(filepath.Join(home, "side-effect-count.txt"))
+	if err != nil {
+		t.Fatalf("read side-effect counter: %v", err)
+	}
+	if string(count) != "x" {
+		t.Fatalf("side-effect execution count = %q, want exactly one execution", count)
 	}
 }
