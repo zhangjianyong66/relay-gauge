@@ -389,6 +389,7 @@ func TestAstraCLI(t *testing.T) {
 		t.Fatalf("TestAstraCLI reasoning contract is audited for Codex CLI 0.179.0, got %q", version)
 	}
 	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin) })
+	t.Run("concurrent_agents", func(t *testing.T) { checkAstraConcurrentAgents(t, bin) })
 	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
 	const model = "gpt-6.3-astra"
 	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", ""} {

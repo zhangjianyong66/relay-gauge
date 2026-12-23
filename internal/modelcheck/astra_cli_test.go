@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -368,6 +369,115 @@ func (w *dropAfterSpawnToolItemWriter) Flush() {
 	}
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
+	}
+}
+
+func checkAstraConcurrentAgents(t *testing.T, bin string) {
+	t.Helper()
+	const model = "gpt-6.3-astra"
+	home := t.TempDir()
+	var parentRequests, childRequests, spawnCalls, waitCalls atomic.Int32
+	var startedChildren atomic.Int32
+	childrenReady := make(chan struct{})
+	var releaseChildren sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read concurrent-agent request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		finish := func(item any, id string) {
+			encoded, _ := json.Marshal(item)
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":30,\"output_tokens\":3,\"total_tokens\":33}}}\n\n", encoded, id)
+		}
+		reply := func(value, id string) {
+			finish(map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": value}}}, id)
+		}
+		if r.Header.Get("X-OpenAI-Subagent") != "" {
+			childRequests.Add(1)
+			if startedChildren.Add(1) == 2 {
+				releaseChildren.Do(func() { close(childrenReady) })
+			}
+			select {
+			case <-childrenReady:
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Second):
+				t.Error("concurrent children were not active together")
+				reply("child-timeout", "child-timeout")
+				return
+			}
+			name := "child-one"
+			if bytes.Contains(body, []byte("fixture-child-two")) {
+				name = "child-two"
+			}
+			reply(name+"-result", name)
+			return
+		}
+		parentRequests.Add(1)
+		outputs := map[string]string{}
+		var request struct {
+			Input []struct {
+				Type   string          `json:"type"`
+				CallID string          `json:"call_id"`
+				Output json.RawMessage `json:"output"`
+				Name   string          `json:"name"`
+			} `json:"input"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Errorf("decode parent request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for _, item := range request.Input {
+			if item.Output != nil {
+				outputs[item.CallID] = string(item.Output)
+			}
+		}
+		switch {
+		case outputs["spawn-one"] == "":
+			spawnCalls.Add(1)
+			finish(map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn-one", "arguments": `{"task_name":"one","message":"fixture-child-one","fork_turns":"none"}`}, "spawn-one")
+		case outputs["spawn-two"] == "":
+			spawnCalls.Add(1)
+			finish(map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn-two", "arguments": `{"task_name":"two","message":"fixture-child-two","fork_turns":"none"}`}, "spawn-two")
+		case outputs["wait-one"] == "":
+			waitCalls.Add(1)
+			finish(map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait-one", "arguments": `{"timeout_ms":10000}`}, "wait-one")
+		case outputs["wait-two"] == "":
+			waitCalls.Add(1)
+			finish(map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait-two", "arguments": `{"timeout_ms":10000}`}, "wait-two")
+		default:
+			if !bytes.Contains(body, []byte("child-one-result")) || !bytes.Contains(body, []byte("child-two-result")) {
+				t.Errorf("parent request did not preserve both child results: child-one=%t child-two=%t", bytes.Contains(body, []byte("child-one-result")), bytes.Contains(body, []byte("child-two-result")))
+			}
+			reply("merged-two-child-results", "final")
+		}
+	}))
+	defer upstream.Close()
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, upstream.Client().Transport)
+	proxy.SetCapabilityProfile("experimental")
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	cfg := fmt.Sprintf("model = %q\nmodel_provider = \"fixture\"\nmodel_reasoning_effort = \"high\"\nmodel_verbosity = \"medium\"\n[model_providers.fixture]\nname = \"Fixture\"\nbase_url = %q\nmodel_catalog_url = %q\nenv_key = \"FIXTURE_KEY\"\nwire_api = \"responses\"\n[analytics]\nenabled = false\n", model, server.URL+"/v1", server.URL+"/v1/models")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run two independent child tasks concurrently and merge both results")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Codex CLI did not complete concurrent child recovery: %v\noutput: %s", err, output)
+	}
+	if !bytes.Contains(output, []byte("merged-two-child-results")) || parentRequests.Load() != 5 || childRequests.Load() != 2 || spawnCalls.Load() != 2 || waitCalls.Load() != 2 || startedChildren.Load() != 2 {
+		t.Fatalf("concurrent agent result = %t parent=%d child=%d spawn=%d wait=%d active_children=%d", bytes.Contains(output, []byte("merged-two-child-results")), parentRequests.Load(), childRequests.Load(), spawnCalls.Load(), waitCalls.Load(), startedChildren.Load())
 	}
 }
 
