@@ -182,7 +182,7 @@ func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 
 	config := fmt.Sprintf(`model_provider = "modelcheck"
 [model_providers.modelcheck]
-name = "ModelCheck"
+name = "RelayGauge"
 base_url = "%s/v1"
 env_key = "MODELCHECK_API_KEY"
 wire_api = "responses"
@@ -264,7 +264,7 @@ func newCodexFixtureHTTPS(t *testing.T, handler http.Handler) (*httptest.Server,
 	t.Helper()
 	now := time.Now()
 	ca := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ModelCheck test CA"},
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "RelayGauge test CA"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
 	}
@@ -358,7 +358,7 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 		t.Fatalf("missing Codex app-server response %d: %v\n%s", id, scanner.Err(), &stderr)
 		return nil
 	}
-	send(`{"method":"initialize","id":1,"params":{"clientInfo":{"name":"modelcheck-test","title":"ModelCheck Test","version":"1.0"}}}`)
+	send(`{"method":"initialize","id":1,"params":{"clientInfo":{"name":"modelcheck-test","title":"RelayGauge Test","version":"1.0"}}}`)
 	receive(1)
 	send(`{"method":"initialized"}`)
 	send(`{"method":"model/list","id":2,"params":{"limit":100}}`)

@@ -742,6 +742,9 @@ test("client access starts collapsed and copies the base URL and selected Codex 
   page.configModel.value = secondaryModel;
   page.configModel.dispatchEvent(new Event("change"));
   assert.match(page.config.textContent, /model = "gpt-5-mini"/);
+  assert.match(page.config.textContent, /^model_provider = "modelcheck"$/m);
+  assert.match(page.config.textContent, /^\[model_providers\.modelcheck\]\nname = "RelayGauge"$/m);
+  assert.match(page.config.textContent, /^env_key = "MODELCHECK_API_KEY"$/m);
   assert.match(page.config.textContent, /model_catalog_url = "https:\/\/fixture\.example\/v1\/models"/);
   page.node("codex-config-copy").click();
   await settle();

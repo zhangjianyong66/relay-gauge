@@ -1,4 +1,4 @@
-# 构建与部署 ModelCheck
+# 构建与部署 RelayGauge
 
 开发验收请先按 [ECS2 统一测试环境](test-environment.md) 部署候选版本。下文的本机和远端部署脚本会操作其他服务。
 
@@ -94,7 +94,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 | `master-key` | 32 字节随机数的十六进制编码。仅为全新数据库生成，例如使用 `openssl rand -hex 32`。 |
 | `node-id` | 正常启动时自动生成的节点标识。可写的 `config-dir` 直接保存该文件；systemd 部署通过 `LoadCredential` 传入持久源文件。重启和升级时保留。 |
 
-每个 ModelCheck 节点的 `config-dir` 应单独保存。本机部署脚本从 `modelcheck.service` 的 `-config-dir` 参数读取配置目录，并在该目录中核对数据库配置、主密钥和节点 ID。首次单独安装服务时，在启动前于 `$MODELCHECK_CONFIG_DIR` 创建该文件；可运行以下命令生成 16 字节随机 ID。
+每个 RelayGauge 节点的 `config-dir` 应单独保存。本机部署脚本从 `modelcheck.service` 的 `-config-dir` 参数读取配置目录，并在该目录中核对数据库配置、主密钥和节点 ID。首次单独安装服务时，在启动前于 `$MODELCHECK_CONFIG_DIR` 创建该文件；可运行以下命令生成 16 字节随机 ID。
 
 工作台设置中的上游代理地址和站点开关保存在共享 MySQL，并按此节点 ID 隔离。部署服务无需新增代理配置文件或 systemd 凭据。每个运行节点必须能连接自己工作台设置中填写的代理地址；升级创建的代理配置表由服务启动时初始化，数据库账户需保留上文列出的库级权限。
 

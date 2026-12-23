@@ -33,7 +33,7 @@ const (
 
 var (
 	ErrServiceStopping = errors.New("中转服务停止，请求已中断。")
-	ErrUnauthorized    = errors.New("ModelCheck 客户端 Key 无效。")
+	ErrUnauthorized    = errors.New("RelayGauge 客户端 Key 无效。")
 	ErrUnavailable     = errors.New("当前中转分组不可用或不支持该模型。")
 	ErrUnconfigured    = errors.New("模型未配置中转分组。")
 )

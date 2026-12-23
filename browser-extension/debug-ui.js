@@ -35,7 +35,7 @@ document.querySelector("#export").addEventListener("click", () => {
   const blob = new Blob([JSON.stringify(logs, null, 2)], { type: "application/json" });
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = `modelcheck-extension-logs-${new Date().toISOString().replaceAll(":", "-")}.json`;
+  link.download = `relaygauge-extension-logs-${new Date().toISOString().replaceAll(":", "-")}.json`;
   link.click();
   URL.revokeObjectURL(link.href);
 });
