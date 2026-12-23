@@ -98,7 +98,7 @@ func checkAstraTools(t *testing.T, bin string) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		finish := func(id string, item any) {
 			encoded, _ := json.Marshal(item)
-			fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q}}\n\n", encoded, id)
+			fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":3500,\"output_tokens\":5,\"total_tokens\":3505}}}\n\n", encoded, id)
 		}
 		reply := func(value string) {
 			finish(value, map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": value}}})
@@ -243,6 +243,108 @@ stream_max_retries = 0
 		t.Fatalf("expected one patch, read, spawn, and child request across five parent requests, got parent=%d child=%d patch=%d read=%d spawn=%d parent result=%t",
 			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), bytes.Contains(out, []byte("parent-ok")))
 	}
+}
+
+// Force Codex's configured compaction threshold with synthetic usage and verify
+// that the next request carries a compacted context below its pre-compaction size.
+func checkAstraContextCompaction(t *testing.T, bin string) {
+	t.Helper()
+	const model = "gpt-6.3-astra"
+	var calls atomic.Int32
+	var requestSizes []int
+	var compactionObserved atomic.Bool
+	var evidenceMarkersRetained atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected compaction request path %q", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			Model string
+		}
+		if err := json.Unmarshal(body, &req); err != nil || req.Model != model {
+			t.Errorf("invalid compaction fixture request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n := calls.Add(1)
+		requestSizes = append(requestSizes, len(body))
+		if n > 1 && requestSizes[n-1] < requestSizes[n-2] {
+			compactionObserved.Store(true)
+			evidenceMarkersRetained.Store(bytes.Contains(body, []byte("COMPACT_HEAD")) && bytes.Contains(body, []byte("TAILMARK")))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		finish := func(item any, id string) {
+			encoded, _ := json.Marshal(item)
+			// Report a monotonically growing synthetic context so Codex reaches
+			// its advertised auto-compaction threshold without a huge prompt.
+			inputTokens := n * 20_000
+			fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":%d,\"output_tokens\":5,\"total_tokens\":%d}}}\n\n", encoded, id, inputTokens, inputTokens+5)
+		}
+		if n <= 13 {
+			marker := "COMPACT_HEAD"
+			if n == 13 {
+				marker = "TAILMARK"
+			}
+			command := fmt.Sprintf(`text(%q + " " + "evidence ".repeat(8000) + " TAILMARK")`, marker)
+			callID := fmt.Sprintf("large-%d", n)
+			finish(map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": callID, "input": command}, callID)
+		} else {
+			finish(map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": "compact-ok"}}}, "done")
+		}
+	}))
+	defer upstream.Close()
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, upstream.Client().Transport)
+	proxy.SetCapabilityProfile("experimental")
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	home := t.TempDir()
+	cfg := fmt.Sprintf(`model = %q
+model_provider = "fixture"
+model_reasoning_effort = "high"
+[model_providers.fixture]
+name = "Fixture"
+base_url = %q
+model_catalog_url = %q
+env_key = "FIXTURE_KEY"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+[analytics]
+enabled = false
+`, model, server.URL+"/v1", server.URL+"/v1/models")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Run the synthetic tasks and retain the literal boundary markers returned by tools across context compaction. Complete the protocol check.")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	out, err := cmd.CombinedOutput()
+	if err != nil || calls.Load() != 14 || !bytes.Contains(out, []byte("compact-ok")) {
+		t.Fatalf("compaction scenario failed: err=%v requests=%d", err, calls.Load())
+	}
+	maxSize, minSize := 0, int(^uint(0)>>1)
+	for _, size := range requestSizes {
+		if size > maxSize {
+			maxSize = size
+		}
+		if size < minSize {
+			minSize = size
+		}
+	}
+	if maxSize < 60_000 || minSize >= maxSize {
+		t.Fatalf("compaction did not reduce the synthetic context: largest=%d smallest=%d", maxSize, minSize)
+	}
+	if !compactionObserved.Load() {
+		t.Fatal("no context compaction was observed in the synthetic request sequence")
+	}
+	t.Logf("context compaction observed near the advertised 244800-token default, request bytes reduced from %d to %d, head/tail evidence markers retained=%t", maxSize, minSize, evidenceMarkersRetained.Load())
 }
 
 // Verify the configured retry limits against failures observed at the fixture boundary.

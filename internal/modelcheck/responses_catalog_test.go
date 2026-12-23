@@ -380,7 +380,16 @@ func TestAstraCLI(t *testing.T) {
 	if bin == "" {
 		t.Skip("set MODELCHECK_TEST_CODEX to an audited codex executable")
 	}
+	versionOutput, err := exec.Command(bin, "--version").Output()
+	if err != nil {
+		t.Fatalf("read Codex CLI version: %v", err)
+	}
+	version := strings.TrimSpace(string(versionOutput))
+	if version != "codex-cli 0.179.0" {
+		t.Fatalf("TestAstraCLI reasoning contract is audited for Codex CLI 0.179.0, got %q", version)
+	}
 	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin) })
+	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
 	const model = "gpt-6.3-astra"
 	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", ""} {
 		name := effort
@@ -405,10 +414,18 @@ func TestAstraCLI(t *testing.T) {
 					want = "high" // CLI caps these at the highest advertised effort.
 				case "persistent":
 					want = "disabled"
+				case "":
+					// With a synthetic medium catalog default, unset must remain
+					// omitted so the request uses the selected model's default.
+					want = ""
 				}
 				got := body.Reasoning.Effort
 				if (want == "") != (got == nil) || (got != nil && *got != want) {
-					t.Errorf("unexpected CLI effort for %q, want %q", effort, want)
+					actual := "<unset>"
+					if got != nil {
+						actual = *got
+					}
+					t.Errorf("unexpected CLI effort for %q, want %q, got %q", effort, want, actual)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture-ok"}]}}
@@ -424,7 +441,40 @@ data: {"type":"response.completed","response":{"id":"resp_test"}}
 				}
 				return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
 			}, upstream.Client().Transport)
-			server := httptest.NewServer(proxy)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if (effort != "" && effort != "persistent") || r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+					proxy.ServeHTTP(w, r)
+					return
+				}
+				recorder := httptest.NewRecorder()
+				proxy.ServeHTTP(recorder, r)
+				var catalog struct {
+					Models []map[string]any `json:"models"`
+				}
+				if err := json.Unmarshal(recorder.Body.Bytes(), &catalog); err != nil {
+					t.Errorf("decode synthetic model catalog: %v", err)
+					recorder.Result().Write(w)
+					return
+				}
+				for _, entry := range catalog.Models {
+					if entry["slug"] == model {
+						entry["default_reasoning_level"] = "medium"
+					}
+				}
+				body, err := json.Marshal(catalog)
+				if err != nil {
+					t.Errorf("encode synthetic model catalog: %v", err)
+					recorder.Result().Write(w)
+					return
+				}
+				for key, values := range recorder.Header() {
+					for _, value := range values {
+						w.Header().Add(key, value)
+					}
+				}
+				w.WriteHeader(recorder.Code)
+				_, _ = w.Write(body)
+			}))
 			defer server.Close()
 			home := t.TempDir()
 			cfg := fmt.Sprintf("model = %q\n", model)
