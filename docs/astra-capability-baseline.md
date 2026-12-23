@@ -35,7 +35,7 @@ MODELCHECK_TEST_CODEX="/path/to/codex-binary" go test -count=1 -run '^TestAstraC
 
 将变量指向 Codex CLI 可执行文件。若 `command -v codex` 返回依赖用户环境的启动脚本，应改用它启动的实际二进制。测试使用临时 `CODEX_HOME`、合成 Key、合成图像和临时工作目录。上游 fixture 只在内存检查请求字段，不保存完整请求或响应正文。测试失败信息不打印认证值、完整请求体或工具参数。
 
-2026-12-23 使用 Codex CLI `0.179.0` 运行合成端到端验收。独立的纯文本和请求/流重试场景通过，其中请求阶段合成 HTTP 503、以及 `response.created` 后提前断流，在关闭重试时各只产生一次 Responses 请求。组合工具与多代理场景仍未通过完整验收：运行中未观察到预期的原始指令/图像输入，工具结果断言未通过，且目录响应缺少 `multi_agent_version=v2`；推理档位中的未设置与 `persistent` 用例也与预期不同。不能把组合场景中的调用计数视为工具闭环通过。该文档只记录合成 CLI 与 RelayGauge 的观察结果，不代表其他客户端、上游服务、真实模型服务商的推理预算或子代理后端表现。后续修复这些失败后再更新为通过结论。
+2026-12-23 使用 Codex CLI `0.179.0` 运行合成端到端验收。独立的纯文本和请求/流重试场景通过，其中请求阶段合成 HTTP 503、以及 `response.created` 后提前断流，在关闭重试时各只产生一次 Responses 请求。`go test -count=1 -run '^TestAstraCLI$' ./internal/modelcheck` 仍未完整通过：`unset` 与 `persistent` 档位断言失败（跟进工单 [#276](https://github.com/zhangjianyong66/relay-gauge/issues/276)）；组合工具场景未观察到预期的原始指令/图像输入，工具结果断言未通过，且目录响应缺少 `multi_agent_version=v2`（跟进工单 [#277](https://github.com/zhangjianyong66/relay-gauge/issues/277)）。不能把组合场景中的调用计数视为工具闭环通过，也不能据此把图像、多代理和长任务上下文验收标记为通过。该文档只记录合成 CLI 与 RelayGauge 的观察结果，不代表其他客户端、上游服务、真实模型服务商的推理预算或子代理后端表现。
 
 ## 失败归因
 
