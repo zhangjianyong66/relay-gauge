@@ -5,14 +5,14 @@
 - **已确认的方向**：用户选择首期采用 Go 原生网络传输，不复用 Mihomo 核心。协议首期范围只包括经过逐项实现、许可、HTTP(S) 出站和配置映射核查的子集，其余协议后续加入。
 - **2026-12-16 已确认并实现**。自用或内部部署允许进程内嵌入 Xray-core v1.260206.0（MPL-2.0，传递依赖 sing v0.5.1 为 GPL-3.0-or-later）。保留已有 HTTP、HTTPS、SOCKS5，增加 VLESS TCP、WebSocket + TLS、REALITY + Vision。纯 TCP 一并导入，首次绑定或测速前提示风险并确认。使用条件见 [代理管理](../../docs/relay-stations.md#工作台设置与上游代理)。
 - **验证边界**。见 `internal/proxyprotocol/vless_test.go` 的三种本地 HTTPS 转发用例。第三方节点在线状态未逐个验证。标准 Go race 构建的 checkptr 检查在该版本 Vision 的 unsafe 指针转换中失败。
-- **首期清单已确认**：ModelCheck 首期正式支持 HTTP、TLS 包装的 HTTP 和 SOCKS5。Mihomo `v1.19.35` 有此前候选的全部 11 种 outbound adapter；sing-box `v1.14.9` 的版本化协议源码包含其他主要类型，但没有 SSR outbound。上述引擎能力不能证明独立 Go 协议库组合已满足当前约束。
+- **首期清单已确认**：RelayGauge 首期正式支持 HTTP、TLS 包装的 HTTP 和 SOCKS5。Mihomo `v1.19.35` 有此前候选的全部 11 种 outbound adapter；sing-box `v1.14.9` 的版本化协议源码包含其他主要类型，但没有 SSR outbound。上述引擎能力不能证明独立 Go 协议库组合已满足当前约束。
 - **Go HTTP 桥接需要适配**：`net/http.Transport.DialContext` 返回 `net.Conn` 并接收网络与目标地址。Mihomo adapter 接收其专有 `Metadata` 并返回其 `Conn`，需做目标映射和连接适配，不能直接赋值。
-- **分发许可待评估**：Mihomo `v1.19.35` 和 sing-box `v1.14.9` 根目录许可证均为 GPL-3.0。若以核心库形式分发，需先确认与 ModelCheck 分发方式的兼容性。仅检查模块声明不足以确定全部传递依赖的许可证。
+- **分发许可待评估**：Mihomo `v1.19.35` 和 sing-box `v1.14.9` 根目录许可证均为 GPL-3.0。若以核心库形式分发，需先确认与 RelayGauge 分发方式的兼容性。仅检查模块声明不足以确定全部传递依赖的许可证。
 - **工具链边界**：当前项目 `go.mod` 声明 Go 1.25.7；sing-box `v1.14.9/go.mod` 声明 Go 1.26.0，直接引入该版本会要求评估升级项目构建和部署工具链。
 
 ## 独立协议候选
 
-- **HTTP 与 SOCKS5**：Go 1.25 标准库 `net/http.Transport.Proxy` 原生接受 `http`、`https`、`socks5` 和 `socks5h` 代理 URL。SOCKS5 认证可从 URL userinfo 取得，HTTP 代理认证会生成 `Proxy-Authorization`。标准 transport 负责 HTTP CONNECT 与 HTTPS TLS 握手。它们是当前最直接的首期候选，但仍需 ModelCheck 自身的节点配置映射、脱敏和端到端测试。
+- **HTTP 与 SOCKS5**：Go 1.25 标准库 `net/http.Transport.Proxy` 原生接受 `http`、`https`、`socks5` 和 `socks5h` 代理 URL。SOCKS5 认证可从 URL userinfo 取得，HTTP 代理认证会生成 `Proxy-Authorization`。标准 transport 负责 HTTP CONNECT 与 HTTPS TLS 握手。它们是当前最直接的首期候选，但仍需 RelayGauge 自身的节点配置映射、脱敏和端到端测试。
 - **Shadowsocks（SS）候选**：`github.com/shadowsocks/go-shadowsocks2` 是 Apache-2.0 模块，声明 Go 1.23，Go module proxy 列出 v0.1.5。`core.PickCipher` 提供 AES-128-GCM、AES-256-GCM 和 ChaCha20-IETF-Poly1305。它提供流加密 `net.Conn` 包装，但没有与项目请求上下文直接匹配的完整 `ContextDialer`；接入仍须实现可取消的上游连接、SS 地址头和目标 HTTPS 端到端测试。当前不能将 SS 标记为已支持。
 - **SSR 候选**：`github.com/v2rayA/shadowsocksR` 源码采用 MIT，但 README 明确说明不支持 AEAD；client 只有非 context 的 `Dial`，且本轮没有验证版本化发布或 Go module proxy 版本。它不足以证明与本项目接受的 SSR 节点配置兼容。
 - **首期历史评估（VMess、VLESS、Trojan）**：Xray-core 为 MPL-2.0，当前主分支要求 Go 1.27，且是完整核心而非已验证的独立 `ContextDialer`。较旧标签的 Go 版本较低，但本轮未确认其 Mihomo 配置字段、传输/TLS profile 和项目 HTTP 出站兼容性。

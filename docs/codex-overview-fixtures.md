@@ -7,7 +7,7 @@
 按[手动调试步骤](test-environment.md#手动调试)在仓库根目录运行 `./scripts/test.sh serve`，保持该终端打开。另开终端进入仓库根目录，将下方占位符替换为启动输出中的 **workspace 目录**，不是实例根目录或密码文件。每次重新启动都要更新路径。
 
 ```bash
-export MODELCHECK_TEST_WORKSPACE='<本次 serve 输出的 workspace 目录>'
+export RELAYGAUGE_TEST_WORKSPACE='<本次 serve 输出的 workspace 目录>'
 python3 scripts/seed-codex-overview-fixture.py status
 ```
 
@@ -43,7 +43,7 @@ python3 scripts/seed-codex-overview-fixture.py seed --hold-active 300
 ```bash
 python3 scripts/seed-codex-overview-fixture.py clean
 python3 scripts/seed-codex-overview-fixture.py status
-unset MODELCHECK_TEST_WORKSPACE
+unset RELAYGAUGE_TEST_WORKSPACE
 ```
 
 `clean` 仅按本组完整请求 ID 清理关联数据。确认各组计数归零后，在 `serve` 终端按 `Ctrl+C`，等待临时工作台和实例回收。

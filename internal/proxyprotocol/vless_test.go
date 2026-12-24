@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"modelcheck/internal/proxysub"
+	"relaygauge/internal/proxysub"
 
 	"github.com/xtls/xray-core/app/proxyman"
 	xnet "github.com/xtls/xray-core/common/net"

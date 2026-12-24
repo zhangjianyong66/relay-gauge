@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"modelcheck/internal/openai"
-	"modelcheck/internal/relaytransport"
+	"relaygauge/internal/openai"
+	"relaygauge/internal/relaytransport"
 )
 
 const DedicatedKeyPrefix = "model-check-"

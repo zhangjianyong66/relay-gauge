@@ -4,7 +4,7 @@
 
 规划仅保留自动批量生成。手动批量生成已取消，现有手动单次生成保持不变。
 
-以下规则已实现，覆盖请求筛选、设置 API、自动调度及历史与通知。验证用例见 `internal/modelcheck/auto_pelican_scheduler_test.go`、`auto_pelican_test.go` 和 `recent_codex_targets_test.go`。操作说明见 [自动鹈鹕测试](../../../docs/relay-stations.md#自动鹈鹕测试)。
+以下规则已实现，覆盖请求筛选、设置 API、自动调度及历史与通知。验证用例见 `internal/relaygauge/auto_pelican_scheduler_test.go`、`auto_pelican_test.go` 和 `recent_codex_targets_test.go`。操作说明见 [自动鹈鹕测试](../../../docs/relay-stations.md#自动鹈鹕测试)。
 
 - 请求与目标：每轮只统计最近一个检查间隔内成功的 Codex CLI 中转请求，排除自动检测自身。没有符合条件的请求则跳过。按中转站、分组、模型组合去重，每个组合生成一张「鹈鹕骑自行车」测试图。
 - 开关与计时：全局开关默认关闭，间隔默认 5 分钟，预设 5、10、15、30、60、120 分钟，并支持 5–1440 分钟的自定义整数。开启、开启期间调整间隔或服务重启后仍开启时，均等待一个完整间隔再首次检查。关闭后停止检查并取消尚未开始的自动任务，正在生成的任务继续完成。

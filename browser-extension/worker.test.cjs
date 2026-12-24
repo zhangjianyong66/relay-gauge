@@ -8,7 +8,7 @@ const { createContext, runInContext } = require("node:vm");
 
 const source = readFileSync(require.resolve("./worker.js"), "utf8");
 const debugSource = readFileSync(require.resolve("./debug-log.js"), "utf8");
-const debugLogsKey = "modelcheck-debug-logs";
+const debugLogsKey = "relaygauge-debug-logs";
 const workspace = "https://workbench.example/";
 const neko = { site_id: "neko", origin: "https://www.999555999.com" };
 const shuai = { site_id: "shuai", origin: "https://api.shuaiapi.com" };
@@ -97,7 +97,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
         async update(id, update) { Object.assign(tabs.get(id), update); },
         async sendMessage(id, message) {
           messages.push({ id, message });
-          if (message.type === "modelcheck-site" && siteOperationFailure === "dispatch") {
+          if (message.type === "relaygauge-site" && siteOperationFailure === "dispatch") {
             throw new Error("Could not establish connection. Receiving end does not exist.");
           }
           if (message.action === "list") return typeof list === "function" ? list(id, message) : list;
@@ -144,7 +144,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
     if (!internal.some(callback => callback(message, who, resolve))) reject(new Error("message rejected"));
   });
   const send = (action, data = {}, who = sender) => new Promise((resolve, reject) => {
-    const listened = external({ type: "modelcheck-browser-relay", action, ...data }, who,
+    const listened = external({ type: "relaygauge-browser-relay", action, ...data }, who,
       response => resolve(JSON.parse(JSON.stringify(response))));
     if (!listened) reject(new Error("message rejected"));
   });
@@ -155,7 +155,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
     workspaceSender() { return { ...sender, documentId: workbench.documentId }; },
     authorize(action, tab, recovery = false) {
       return sendInternal({
-        type: "modelcheck-site-authorization", action, workspace_tab_id: workbench.id, recovery,
+        type: "relaygauge-site-authorization", action, workspace_tab_id: workbench.id, recovery,
       }, { id: "test", url: tab.url, frameId: 0, documentLifecycle: "active", tab });
     },
     setList(response) { list = response; },
@@ -190,7 +190,7 @@ test("debug logging stores response shapes and known metadata without arbitrary 
   let contentMessage;
   const content = createContext({ chrome: { runtime: { sendMessage(message) { contentMessage = message; } } } });
   runInContext(debugSource, content);
-  content.modelCheckDebugLog({
+  content.relayGaugeDebugLog({
     operation_id: operationID, event: "request", method: "POST", stage: "request",
     path: "/api/user/auth/refresh?session=" + sentinel, duration_ms: 17, status: 200,
     result: "unexpected response: " + sentinel,
@@ -203,7 +203,7 @@ test("debug logging stores response shapes and known metadata without arbitrary 
   assert.equal(JSON.stringify(contentMessage).includes(sentinel), false);
   await app.sendInternal(contentMessage, sender);
   await app.sendInternal({
-    type: "modelcheck-debug-log", operation_id: operationID, event: "request",
+    type: "relaygauge-debug-log", operation_id: operationID, event: "request",
     stage: sentinel, result: sentinel, path: "/" + sentinel,
     request_data: { type: "object", fields: 2, data: sentinel, [sentinel]: 1 },
     response_data: { type: "string", text: sentinel },
@@ -235,7 +235,7 @@ test("derives request stages from the allowlisted endpoint and method", async ()
   ];
   for (const [method, path] of routes) {
     await app.sendInternal({
-      type: "modelcheck-debug-log", operation_id: webcrypto.randomUUID(), event: "request",
+      type: "relaygauge-debug-log", operation_id: webcrypto.randomUUID(), event: "request",
       stage: "request", method, path, result: "success",
     }, sender);
   }
@@ -828,35 +828,35 @@ test("same-origin throttle survives worker restart and a new import", async () =
 test("rate permits persist across worker restarts and honor Retry-After zero with pacing", async () => {
   const app = browser();
   const sender = { id: "test", url: generic.origin + "/keys", frameId: 0 };
-  const first = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const first = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin }, sender);
   assert.equal(first.ok, true);
-  const limited = await app.sendInternal({ type: "modelcheck-rate-control", action: "result",
+  const limited = await app.sendInternal({ type: "relaygauge-rate-control", action: "result",
     site_id: "newapi", origin: generic.origin, permit: first.permit, outcome: "site_rate_limited",
     retry_after_valid: true, retry_after_ms: 0 }, sender);
   assert.equal(limited.ok, false);
   assert.ok(limited.retry_until <= Date.now());
 
   app.restartWorker();
-  const next = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const next = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin }, sender);
   assert.equal(next.ok, true);
   assert.equal(next.rate_level, 1);
-  await app.sendInternal({ type: "modelcheck-rate-control", action: "result", site_id: "newapi",
+  await app.sendInternal({ type: "relaygauge-rate-control", action: "result", site_id: "newapi",
     origin: generic.origin, permit: next.permit, outcome: "success" }, sender);
 });
 
 test("rate permits persist explicit quota resets and label sensitive-operation limits", async () => {
   const app = browser();
   const sender = { id: "test", url: generic.origin + "/keys", frameId: 0 };
-  const first = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const first = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin, stage: "create" }, sender);
-  const limited = await app.sendInternal({ type: "modelcheck-rate-control", action: "result",
+  const limited = await app.sendInternal({ type: "relaygauge-rate-control", action: "result",
     site_id: "newapi", origin: generic.origin, permit: first.permit, outcome: "quota_exhausted",
     retry_after_valid: true, retry_after_ms: 30000, limited_stage: "create" }, sender);
   assert.equal(limited.limited_stage, "create");
   app.restartWorker();
-  const blocked = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const blocked = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin, stage: "reveal" }, sender);
   assert.equal(blocked.code, "site_rate_limited");
   assert.equal(blocked.limited_stage, "create");

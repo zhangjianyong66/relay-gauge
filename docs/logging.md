@@ -11,19 +11,19 @@ Go 服务统一使用标准库 `log/slog` 输出一行一个 JSON 对象到标�
 本机用户服务：
 
 ```bash
-journalctl --user -u modelcheck.service --since today --no-pager -o json
+journalctl --user -u relaygauge.service --since today --no-pager -o json
 ```
 
 ECS2 MC 服务：
 
 ```bash
-ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_MC_SERVICE" --since today --no-pager -o json
+ssh "${RELAYGAUGE_REMOTE_USER:-root}@${RELAYGAUGE_REMOTE_HOST}" journalctl -u "$RELAYGAUGE_MC_SERVICE" --since today --no-pager -o json
 ```
 
 过滤请求记录保存失败事件：
 
 ```bash
-journalctl --user -u modelcheck.service --since today --no-pager -o cat | jq -R 'fromjson? | select(.event == "codex.request_record_write_failed")'
+journalctl --user -u relaygauge.service --since today --no-pager -o cat | jq -R 'fromjson? | select(.event == "codex.request_record_write_failed")'
 ```
 
 重点检查 `request_id`、`phase`、`storage_phase`、`error_type`、`mysql_code` 和 `sqlstate`。其中 `phase` 表示代理调用所处的大阶段，`storage_phase` 表示存储事务内失败的操作。HTTP 错误的 `request_id` 是 HTTP 关联编号；Codex 事件另含中转请求 `request_id`。

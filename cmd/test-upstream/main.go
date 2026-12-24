@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"os"
 
-	"modelcheck/internal/logging"
-	"modelcheck/internal/testupstream"
+	"relaygauge/internal/logging"
+	"relaygauge/internal/testupstream"
 )
 
 func main() {

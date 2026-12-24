@@ -65,7 +65,7 @@ function browser(handler, { siteOrigin = origin, page = "/keys", legacyID = 42, 
   });
   function send(message) {
     return new Promise(resolve => listener({
-      type: "modelcheck-site", site_id: "newapi", origin: siteOrigin, ...message,
+      type: "relaygauge-site", site_id: "newapi", origin: siteOrigin, ...message,
     }, { id: "extension" }, result => resolve(JSON.parse(JSON.stringify(result)))));
   }
   return { send, calls, lockNames, location, authNotice: data => authNotice({ data }) };

@@ -1,6 +1,6 @@
 "use strict";
 
-const logStorageKey = "modelcheck-debug-logs";
+const logStorageKey = "relaygauge-debug-logs";
 const logsTable = document.querySelector("#logs");
 const statusText = document.querySelector("#status");
 let logs = [];

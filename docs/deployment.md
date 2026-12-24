@@ -4,7 +4,7 @@
 
 ## 公开仓库中的部署配置边界
 
-个人域名、远端主机名、DNS 目标、部署目录、服务端口、证书目录、数据库名称和凭据目录属于私有部署配置，不写入仓库，统一通过 `deploy/config.example.env` 中的环境变量或私有配置文件提供。浏览器扩展下载时按当前工作台来源生成精确的 `externally_connectable` 和后台来源白名单，也可通过 `MODELCHECK_EXTENSION_WORKSPACE_ORIGINS` 显式指定多个来源。
+个人域名、远端主机名、DNS 目标、部署目录、服务端口、证书目录、数据库名称和凭据目录属于私有部署配置，不写入仓库，统一通过 `deploy/config.example.env` 中的环境变量或私有配置文件提供。浏览器扩展下载时按当前工作台来源生成精确的 `externally_connectable` 和后台来源白名单，也可通过 `RELAYGAUGE_EXTENSION_WORKSPACE_ORIGINS` 显式指定多个来源。
 
 ## 敏感信息检查
 
@@ -17,7 +17,7 @@
 # ./scripts/install-security-hooks.sh --tool-only  # 仅安装扫描工具（不修改 Git）
 ```
 
-如需私有检查，先在仓库外创建 `${XDG_CONFIG_HOME:-$HOME/.config}/modelcheck/sensitive-patterns.json`，仅本人可读写（0600）。格式为非空 JSON 字符串数组，例如 `["private-host.example.invalid"]`。只填需要拦截的非凭据标识，**不要将真实密钥或密码存成匹配规则**。按字面值检查路径、内容和提交说明；配置后缺失、损坏或权限不符都会阻止检查通过。通过 `git config --get core.hooksPath` 在本机核对 `.githooks`，检查输出应显示已加载的规则类型。`./scripts/install-security-hooks.sh --uninstall` 仅移除本工具添加的当前工作树设置，保留私有文件和工具；切换模式时先卸载再安装。
+如需私有检查，先在仓库外创建 `${XDG_CONFIG_HOME:-$HOME/.config}/relaygauge/sensitive-patterns.json`，仅本人可读写（0600）。格式为非空 JSON 字符串数组，例如 `["private-host.example.invalid"]`。只填需要拦截的非凭据标识，**不要将真实密钥或密码存成匹配规则**。按字面值检查路径、内容和提交说明；配置后缺失、损坏或权限不符都会阻止检查通过。通过 `git config --get core.hooksPath` 在本机核对 `.githooks`，检查输出应显示已加载的规则类型。`./scripts/install-security-hooks.sh --uninstall` 仅移除本工具添加的当前工作树设置，保留私有文件和工具；切换模式时先卸载再安装。
 
 | 命令 | 范围 |
 | --- | --- |
@@ -36,7 +36,7 @@
 
 ```bash
 ./scripts/test.sh full
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/modelcheck
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o relaygauge ./cmd/relaygauge
 ```
 
 ## 使用部署脚本
@@ -45,15 +45,15 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 
 `deploy-local.sh` 和 `deploy-ecs2.sh` 的 `--check`、`--deploy`、`--rollback` 都向标准错误输出当前阶段、各阶段耗时和总耗时（毫秒，使用 GNU date）。失败时可查看失败阶段和自动回滚耗时。ECS2 本地总耗时已包含上传和远端执行，远端另列接收解包耗时与升级脚本明细，排查时无需相加。
 
-已配置好 Linux amd64 本地入口时，可使用[本地部署脚本](../deploy/deploy-local.sh)。脚本只提供 `--check`、`--deploy` 和 `--rollback`。`--check` 要求当前用户的 `modelcheck.service` 和 `${MODELCHECK_LOCAL_TUNNEL_SERVICE}` 正在运行，并且不会停止或启动服务。部署和回滚由操作者明确运行，操作期间保持 `${MODELCHECK_LOCAL_TUNNEL_SERVICE}` 运行。脚本需要 Go、Bash、curl、flock、systemctl、ss、pgrep、sha256sum 和 install，无需 sudo。
+已配置好 Linux amd64 本地入口时，可使用[本地部署脚本](../deploy/deploy-local.sh)。脚本只提供 `--check`、`--deploy` 和 `--rollback`。`--check` 要求当前用户的 `relaygauge.service` 和 `${RELAYGAUGE_LOCAL_TUNNEL_SERVICE}` 正在运行，并且不会停止或启动服务。部署和回滚由操作者明确运行，操作期间保持 `${RELAYGAUGE_LOCAL_TUNNEL_SERVICE}` 运行。脚本需要 Go、Bash、curl、flock、systemctl、ss、pgrep、sha256sum 和 install，无需 sudo。
 
-脚本从服务单元配置定位程序，并核对配置指定的数据库。程序可以安装在 `~/.local/bin/modelcheck` 等位置。部署锁、临时构建目录和旧程序留存副本放在程序所在目录。
+脚本从服务单元配置定位程序，并核对配置指定的数据库。程序可以安装在 `~/.local/bin/relaygauge` 等位置。部署锁、临时构建目录和旧程序留存副本放在程序所在目录。
 
-先复制 `deploy/config.example.env` 到私有配置文件（例如 `$XDG_CONFIG_HOME/modelcheck/deploy.env`）并填写远端主机、域名、目录、端口、证书目录和凭据目录。脚本以 Bash 加载该文件，请仅使用自己控制的文件并限制读取权限。无配置文件时也可直接导出同名环境变量；两者同时存在时以文件中的赋值为准。配置文件不应提交到仓库。可用 `MODELCHECK_DEPLOY_CONFIG` 指定其他路径。手动执行下文引用变量的命令前，先运行 `source deploy/load-config.sh`。
+先复制 `deploy/config.example.env` 到私有配置文件（例如 `$XDG_CONFIG_HOME/relaygauge/deploy.env`）并填写远端主机、域名、目录、端口、证书目录和凭据目录。脚本以 Bash 加载该文件，请仅使用自己控制的文件并限制读取权限。无配置文件时也可直接导出同名环境变量；两者同时存在时以文件中的赋值为准。配置文件不应提交到仓库。可用 `RELAYGAUGE_DEPLOY_CONFIG` 指定其他路径。手动执行下文引用变量的命令前，先运行 `source deploy/load-config.sh`。
 
-远端打包使用 `MODELCHECK_REMOTE_WORK_ROOT` 指定已存在的绝对目录，路径各段仅用英文字母、数字、点、下划线、加号或短横线，不含 `.` 或 `..` 相对路径段。
+远端打包使用 `RELAYGAUGE_REMOTE_WORK_ROOT` 指定已存在的绝对目录，路径各段仅用英文字母、数字、点、下划线、加号或短横线，不含 `.` 或 `..` 相对路径段。
 
-本机脚本使用 `MODELCHECK_LOCAL_PORT` 和 `MODELCHECK_LOCAL_TUNNEL_SERVICE` 核对端口及依赖服务。在项目根目录运行以下命令。
+本机脚本使用 `RELAYGAUGE_LOCAL_PORT` 和 `RELAYGAUGE_LOCAL_TUNNEL_SERVICE` 核对端口及依赖服务。在项目根目录运行以下命令。
 
 ```bash
 ./deploy/deploy-local.sh --check
@@ -67,7 +67,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 
 ## 部署 ECS2 的 MC 入口
 
-[部署脚本](../deploy/deploy-ecs2.sh) 通过 SSH 只管理 ECS2 主机。脚本使用 `MODELCHECK_REMOTE_HOST` 和 `MODELCHECK_REMOTE_USER` 连接远端，远端需要 root 权限。本地需要 Go、Bash、tar、sha256sum、awk 和 SSH。进入项目根目录执行以下命令。
+[部署脚本](../deploy/deploy-ecs2.sh) 通过 SSH 只管理 ECS2 主机。脚本使用 `RELAYGAUGE_REMOTE_HOST` 和 `RELAYGAUGE_REMOTE_USER` 连接远端，远端需要 root 权限。本地需要 Go、Bash、tar、sha256sum、awk 和 SSH。进入项目根目录执行以下命令。
 
 远端部署停止应用后仅检查配置指定的应用端口与旧端口。
 
@@ -81,7 +81,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 
 如需迁移旧站点，应先核实私有配置中的服务、站点与证书，再执行升级。
 
-候选启动失败时 ECS2 脚本自动恢复 MC 健康版本和部署前的旧服务状态。若恢复版本未通过健康检查，MC 服务保持停止。用 `ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_MC_SERVICE" -n 100 --no-pager` 查看日志。
+候选启动失败时 ECS2 脚本自动恢复 MC 健康版本和部署前的旧服务状态。若恢复版本未通过健康检查，MC 服务保持停止。用 `ssh "${RELAYGAUGE_REMOTE_USER:-root}@${RELAYGAUGE_REMOTE_HOST}" journalctl -u "$RELAYGAUGE_MC_SERVICE" -n 100 --no-pager` 查看日志。
 
 ## 准备数据库配置
 
@@ -94,13 +94,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o modelcheck ./cmd/mod
 | `master-key` | 32 字节随机数的十六进制编码。仅为全新数据库生成，例如使用 `openssl rand -hex 32`。 |
 | `node-id` | 正常启动时自动生成的节点标识。可写的 `config-dir` 直接保存该文件；systemd 部署通过 `LoadCredential` 传入持久源文件。重启和升级时保留。 |
 
-每个 RelayGauge 节点的 `config-dir` 应单独保存。本机部署脚本从 `modelcheck.service` 的 `-config-dir` 参数读取配置目录，并在该目录中核对数据库配置、主密钥和节点 ID。首次单独安装服务时，在启动前于 `$MODELCHECK_CONFIG_DIR` 创建该文件；可运行以下命令生成 16 字节随机 ID。
+每个 RelayGauge 节点的 `config-dir` 应单独保存。本机部署脚本从 `relaygauge.service` 的 `-config-dir` 参数读取配置目录，并在该目录中核对数据库配置、主密钥和节点 ID。首次单独安装服务时，在启动前于 `$RELAYGAUGE_CONFIG_DIR` 创建该文件；可运行以下命令生成 16 字节随机 ID。
 
 工作台设置中的上游代理地址和站点开关保存在共享 MySQL，并按此节点 ID 隔离。部署服务无需新增代理配置文件或 systemd 凭据。每个运行节点必须能连接自己工作台设置中填写的代理地址；升级创建的代理配置表由服务启动时初始化，数据库账户需保留上文列出的库级权限。
 
 ```bash
-openssl rand -hex 16 > $MODELCHECK_CONFIG_DIR/node-id
-chmod 600 $MODELCHECK_CONFIG_DIR/node-id
+openssl rand -hex 16 > $RELAYGAUGE_CONFIG_DIR/node-id
+chmod 600 $RELAYGAUGE_CONFIG_DIR/node-id
 ```
 
 若将可写的本机配置目录复制到新节点，先从新节点的副本中删除旧 `node-id`，再启动服务以生成新标识。
@@ -113,10 +113,10 @@ systemd 服务从 `LoadCredential` 源文件读取节点 ID，不能在只读凭
 
 ```bash
 set -euo pipefail
-node_id_tmp=$(mktemp $MODELCHECK_CONFIG_DIR/node-id.XXXXXXXX)
+node_id_tmp=$(mktemp $RELAYGAUGE_CONFIG_DIR/node-id.XXXXXXXX)
 openssl rand -hex 16 > "$node_id_tmp"
 chmod 600 "$node_id_tmp"
-mv -T "$node_id_tmp" $MODELCHECK_CONFIG_DIR/node-id
+mv -T "$node_id_tmp" $RELAYGAUGE_CONFIG_DIR/node-id
 ```
 
 ### 登记数据库身份
@@ -141,7 +141,7 @@ mv -T "$node_id_tmp" $MODELCHECK_CONFIG_DIR/node-id
 在独立测试库首次登记，或升级已有库并已停止旧服务时，从可信入口运行以下命令。
 
 ```bash
-./modelcheck -config-dir /path/to/private-config -init-db-identity
+./relaygauge -config-dir /path/to/private-config -init-db-identity
 ```
 
 登记会核对服务器、库名和授权账户，取得数据库初始化锁，用主密钥逐条核验旧库的站点 Key、分组 Key、中转站会话、待确认的 Key 及 New API 管理令牌，再写入单行数据库身份和校验密文。空库和仅含旧版明文的库以本次登记的密钥建立校验依据。重复执行会核对已有记录。备份时保留身份表、私有配置和原主密钥。
@@ -151,9 +151,9 @@ mv -T "$node_id_tmp" $MODELCHECK_CONFIG_DIR/node-id
 本地通过 SSH 连接配置的远端主机时，先在可信端核实 MySQL socket 路径（可查询 `SELECT @@socket;`）。以下示例在当前用户的私有目录创建转发 socket。完成后保持此 SSH 会话运行。
 
 ```bash
-install -d -m 700 "$XDG_RUNTIME_DIR/modelcheck"
+install -d -m 700 "$XDG_RUNTIME_DIR/relaygauge"
 ssh -NT -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 \
-  -L "$XDG_RUNTIME_DIR/modelcheck/mysql.sock:$MODELCHECK_REMOTE_MYSQL_SOCKET" "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}"
+  -L "$XDG_RUNTIME_DIR/relaygauge/mysql.sock:$RELAYGAUGE_REMOTE_MYSQL_SOCKET" "${RELAYGAUGE_REMOTE_USER:-root}@${RELAYGAUGE_REMOTE_HOST}"
 ```
 
 将本地 `mysql.json` 的 `unix_socket` 填为上述本地 socket 展开后的绝对路径。已有库继续使用首次登记时的 `expected_target` 和原 `master-key`。
@@ -163,7 +163,7 @@ ssh -NT -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 \
 在终端执行以下只读核对。已有工作台运行时也可执行。
 
 ```bash
-./modelcheck -config-dir /path/to/private-config -check-db
+./relaygauge -config-dir /path/to/private-config -check-db
 ```
 
 Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由 systemd 收集到 journald。可在手动启动时添加 `-log-level debug|info|warn|error` 调整级别。服务日志查询方式和字段约定见[结构化日志](logging.md)。
@@ -171,10 +171,10 @@ Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由
 普通启动在同一条 MySQL 连接上执行相同核对，通过后才监听并初始化数据库。多个新版后端启动时依次执行迁移，每个后端在自己的工作连接上持有独立的运行锁。首次升级会将旧版遗留的未完成任务标记为失败。缺少身份记录、目标不符或无法解密校验密文时，启动日志会指明失败的核对项。
 
 ```bash
-./modelcheck -listen 127.0.0.1:8769 -config-dir /path/to/private-config
+./relaygauge -listen 127.0.0.1:8769 -config-dir /path/to/private-config
 ```
 
-如需一个扩展包支持多个工作台，在**运行工作台的进程**中设置 `MODELCHECK_EXTENSION_WORKSPACE_ORIGINS`（逗号分隔，包含协议和必要的端口，不允许通配符）。使用 systemd 时应在私有服务配置中设置，部署客户端的环境不会自动传给服务。变更后需重新下载并加载扩展，生成的 ZIP 包含配置的工作台地址，不应作为公开发布附件。
+如需一个扩展包支持多个工作台，在**运行工作台的进程**中设置 `RELAYGAUGE_EXTENSION_WORKSPACE_ORIGINS`（逗号分隔，包含协议和必要的端口，不允许通配符）。使用 systemd 时应在私有服务配置中设置，部署客户端的环境不会自动传给服务。变更后需重新下载并加载扩展，生成的 ZIP 包含配置的工作台地址，不应作为公开发布附件。
 
 在 HTTPS 反向代理后运行时添加 `-secure-cookie`，并让反向代理保留 `Host`、覆盖 `X-Real-IP`。
 
@@ -186,13 +186,13 @@ Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由
 
 | 配置项 | 用途 |
 | --- | --- |
-| `MODELCHECK_REMOTE_HOST`、`MODELCHECK_REMOTE_USER` | 远端连接身份 |
-| `MODELCHECK_MC_DOMAIN`、`MODELCHECK_LEGACY_DOMAIN`、`MODELCHECK_DNS_TARGET` | 工作台域名和 DNS 核验目标 |
-| `MODELCHECK_MC_APP_DIR`、`MODELCHECK_LEGACY_APP_DIR`、`MODELCHECK_CONFIG_DIR` | 应用和凭据目录 |
-| `MODELCHECK_NGINX_CONF`、`MODELCHECK_NGINX_SITE_DIR`、`MODELCHECK_CERT_DIR` | 反向代理和证书位置 |
-| `MODELCHECK_MC_PORT`、`MODELCHECK_LEGACY_PORT`、`MODELCHECK_REMOTE_MYSQL_SOCKET` | 监听端口和数据库连接端点 |
+| `RELAYGAUGE_REMOTE_HOST`、`RELAYGAUGE_REMOTE_USER` | 远端连接身份 |
+| `RELAYGAUGE_MC_DOMAIN`、`RELAYGAUGE_LEGACY_DOMAIN`、`RELAYGAUGE_DNS_TARGET` | 工作台域名和 DNS 核验目标 |
+| `RELAYGAUGE_MC_APP_DIR`、`RELAYGAUGE_LEGACY_APP_DIR`、`RELAYGAUGE_CONFIG_DIR` | 应用和凭据目录 |
+| `RELAYGAUGE_NGINX_CONF`、`RELAYGAUGE_NGINX_SITE_DIR`、`RELAYGAUGE_CERT_DIR` | 反向代理和证书位置 |
+| `RELAYGAUGE_MC_PORT`、`RELAYGAUGE_LEGACY_PORT`、`RELAYGAUGE_REMOTE_MYSQL_SOCKET` | 监听端口和数据库连接端点 |
 
-`${MODELCHECK_DB_USER}@localhost` 对 `${MODELCHECK_DATABASE}` 使用库级 `CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES` 权限。库名在 MySQL `GRANT` 语句中必须转义下划线，以精确授权给目标库。当前服务运行时只使用这些权限，不授予 `GRANT OPTION`、管理级权限或 `DROP`。启动和 `-check-db` 会核对所需库级权限，缺少时会在监听 HTTP 端口前给出具体缺项。
+`${RELAYGAUGE_DB_USER}@localhost` 对 `${RELAYGAUGE_DATABASE}` 使用库级 `CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES` 权限。库名在 MySQL `GRANT` 语句中必须转义下划线，以精确授权给目标库。当前服务运行时只使用这些权限，不授予 `GRANT OPTION`、管理级权限或 `DROP`。启动和 `-check-db` 会核对所需库级权限，缺少时会在监听 HTTP 端口前给出具体缺项。
 
 新环境或权限修复时，由管理员通过私有数据库连接执行以下授权。下面仅为示例，请替换库名和账号。数据库名中的 `\_` 用于匹配字面下划线。
 
@@ -202,13 +202,13 @@ ON `example\_database`.*
 TO 'example_user'@'localhost';
 ```
 
-核对授权范围可运行 `SHOW GRANTS FOR 'example_user'@'localhost';`。不要将数据库权限改为公网账户授权。MySQL 配置应只将 ${MODELCHECK_MYSQL_PORT} 和 ${MODELCHECK_MYSQL_X_PORT} 绑定到 `127.0.0.1`，并在云安全组中禁止公网访问这两个端口。可用 `ss -ltnp | grep -E ":(${MODELCHECK_MYSQL_PORT}|${MODELCHECK_MYSQL_X_PORT})\b"` 核对监听地址，并从外部网络探测远端公网地址。
+核对授权范围可运行 `SHOW GRANTS FOR 'example_user'@'localhost';`。不要将数据库权限改为公网账户授权。MySQL 配置应只将 ${RELAYGAUGE_MYSQL_PORT} 和 ${RELAYGAUGE_MYSQL_X_PORT} 绑定到 `127.0.0.1`，并在云安全组中禁止公网访问这两个端口。可用 `ss -ltnp | grep -E ":(${RELAYGAUGE_MYSQL_PORT}|${RELAYGAUGE_MYSQL_X_PORT})\b"` 核对监听地址，并从外部网络探测远端公网地址。
 
 - `stations` 保存站点配置，`station_groups` 保存分组配置，`station_group_secrets` 保存每组 API Key 的 AES-256-GCM 密文，`station_group_models` 保存分组最近一次成功查询的模型列表。
 - `codex_relay_settings` 保存客户端 Key 的鉴权摘要。新版启动时自动创建 `codex_client_secret`，使用原主密钥以 AES-256-GCM 加密保存新生成、轮换或首次从旧配置导入的客户端 Key。两表应一起备份和恢复。只在新版入口生成或轮换的 Key 才会同时写入密文。 [查看客户端 Key](codex-cli.md#保存模型路由并获取-key)
 - `model_settings` 保存工作台的全局默认 GPT 模型。
 - `runs` 保存请求时的配置快照、时间、状态和错误信息，`run_groups` 保存分组名和倍率快照，`runs.html` 保存成功生成的完整 HTML。`run_detection` 按作品编号保存人工判断和超时标记，与作品一同备份。新版启动时自动新建 `run_generation_metrics`，按任务编号保存流式进度、耗时、正文字数、输出 Token 和失败分类，备份时一并保留。旧版可继续读写原有表，旧版受理的任务没有流式指标。
-- `$MODELCHECK_CONFIG_DIR/` 存放 MySQL 连接配置、初始访问密码、加密主密钥和节点 ID。systemd 以只读凭据将配置文件交给服务。节点 ID 用于区分共享数据库的节点设置，与每次启动生成的运行编号分开保存。复制该目录部署新节点前，需从副本删除 `node-id`。数据库备份需要安全保存此目录，以便恢复中转站 API Key 和 New API 管理令牌。
+- `$RELAYGAUGE_CONFIG_DIR/` 存放 MySQL 连接配置、初始访问密码、加密主密钥和节点 ID。systemd 以只读凭据将配置文件交给服务。节点 ID 用于区分共享数据库的节点设置，与每次启动生成的运行编号分开保存。复制该目录部署新节点前，需从副本删除 `node-id`。数据库备份需要安全保存此目录，以便恢复中转站 API Key 和 New API 管理令牌。
 - 各运行入口使用同一套访问控制策略，访问密码摘要和同一来源的连续失败记录保存在共享数据库。五分钟内连续输错十次后，所有入口都会限制后续尝试。通过工作台「修改访问密码」保存后，各入口的新登录均使用新密码。会话保存在各进程内，有效期 12 小时，重启的入口需要重新登录。
 - 每次启动会生成独立的运行编号，`run_owners` 记录每个新任务由哪次运行受理。正常停机时，该次运行的未完成任务显示「执行实例已停止」，其他入口继续执行自己的任务。
 - 工作进程丢失 MySQL 工作会话时退出，由 systemd 重新拉起。健康入口确认另一入口的 MySQL 运行锁已释放后，会将该次运行遗留的排队及执行中任务标记为失败，释放分组和名额。所有入口都停止时，由下次启动补记。已完成作品可继续预览，失败任务可手动重试。
@@ -218,8 +218,8 @@ TO 'example_user'@'localhost';
 在有远端 SSH 访问权限的终端运行以下命令。如需迁移，须核对旧服务是否已停用。
 
 ```bash
-ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" systemctl status "$MODELCHECK_MC_SERVICE" --no-pager
-ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_MC_SERVICE" -n 50 --no-pager
+ssh "${RELAYGAUGE_REMOTE_USER:-root}@${RELAYGAUGE_REMOTE_HOST}" systemctl status "$RELAYGAUGE_MC_SERVICE" --no-pager
+ssh "${RELAYGAUGE_REMOTE_USER:-root}@${RELAYGAUGE_REMOTE_HOST}" journalctl -u "$RELAYGAUGE_MC_SERVICE" -n 50 --no-pager
 ```
 
 ### 中转趋势查询索引
@@ -280,9 +280,9 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
 
 ## 分组排名可选迁移
 
-服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `MODELCHECK_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。
+服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `RELAYGAUGE_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。
 
-1. 共享库迁移前核对授权、实例 UUID、库名、数据库身份、空间、已有对象和可恢复备份。先在独立临时 MySQL 演练安装及回滚，分别运行 `MODELCHECK_RANKING_WRITES=1 scripts/test.sh billing` 和 `MODELCHECK_TEST_INTERPOLATE=1 MODELCHECK_RANKING_WRITES=1 scripts/test.sh billing`，每种写入 P95 增幅均须 ≤10%。详见[性能报告](group-ranking-performance.md)。
+1. 共享库迁移前核对授权、实例 UUID、库名、数据库身份、空间、已有对象和可恢复备份。先在独立临时 MySQL 演练安装及回滚，分别运行 `RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing` 和 `RELAYGAUGE_TEST_INTERPOLATE=1 RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing`，每种写入 P95 增幅均须 ≤10%。详见[性能报告](group-ranking-performance.md)。
 2. **安装和移除列都要安排所有写入节点空闲的窗口**，排空请求、后台写入和长事务。即时 DDL 仍会获取元数据锁、隐式提交，跨表事务可遇 MySQL 1412。新版请求记录在语句失败回滚后最多重试三次，旧节点无此保护。设置会话 lock_wait_timeout 和 innodb_lock_wait_timeout 为 3 秒。由持久迁移管理员在已初始化的目标库执行 [ranking-install.sql](../deploy/ranking-install.sql)，保持应用账号权限。先确认支持不可见列和 INSTANT 增删列、修改默认值，实测为 MySQL 8.4。失败时停止，逐项核对已建对象后处理，勿直接重跑。
 3. 既有 v1 排名安装按空闲窗口执行 [ranking-upgrade-v2.sql](../deploy/ranking-upgrade-v2.sql)，它停用服务并递增价格 epoch，触发 v2 全量重建；v1 窗口行格式不能提供 80% 缓存基准。首次安装 `ranking-install.sql` 已直接写入版本 2。核对四张辅助表、七列 ranking_changed 及 13 个触发器（七个删除和六个价格变更）。列无二级索引。旧行初值 NULL，新写入自动标记。触发器定义者失效或辅助表不可写可能导致业务事务失败。脚本最后打开 enabled，serving 初始关闭。此时启动本地新版，每批最多回填 500 笔或处理 500 个事件。后台断点续跑，完成时核对事实数和小时统计。
 
@@ -295,7 +295,7 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
      WHERE TABLE_SCHEMA=DATABASE() AND COLUMN_NAME='ranking_changed';
    ```
 
-4. ready 后用 `go run ./cmd/modelcheck -config-dir "$HOME/.config/modelcheck" -check-rankings` 在同一只读快照对照 7 天、30 天、全部历史和热门模型过关路由。四项 equal 均为 true 才执行下列切换，核对影响一行，再复测首次打开、刷新、路由、自然写入及错误日志。
+4. ready 后用 `go run ./cmd/relaygauge -config-dir "$HOME/.config/relaygauge" -check-rankings` 在同一只读快照对照 7 天、30 天、全部历史和热门模型过关路由。四项 equal 均为 true 才执行下列切换，核对影响一行，再复测首次打开、刷新、路由、自然写入及错误日志。
 
    ```sql
    UPDATE group_ranking_meta SET serving=1

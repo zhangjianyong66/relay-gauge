@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Load private deployment settings without storing them in the repository.
 
-MODELCHECK_DEPLOY_CONFIG=${MODELCHECK_DEPLOY_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/modelcheck/deploy.env}
+RELAYGAUGE_DEPLOY_CONFIG=${RELAYGAUGE_DEPLOY_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/relaygauge/deploy.env}
 load_deploy_config() {
   # Scope allexport to this function, including when sourced in an interactive shell.
   local -
   set -a
   # shellcheck disable=SC1090
-  source "$MODELCHECK_DEPLOY_CONFIG"
+  source "$RELAYGAUGE_DEPLOY_CONFIG"
 }
-if [[ -f $MODELCHECK_DEPLOY_CONFIG ]]; then
+if [[ -f $RELAYGAUGE_DEPLOY_CONFIG ]]; then
   load_deploy_config
 fi
 
@@ -24,11 +24,11 @@ require_deploy_vars() {
 }
 
 prepare_remote_work_root() {
-  MODELCHECK_REMOTE_WORK_ROOT=${MODELCHECK_REMOTE_WORK_ROOT%/}
+  RELAYGAUGE_REMOTE_WORK_ROOT=${RELAYGAUGE_REMOTE_WORK_ROOT%/}
   # This path is interpolated into an SSH command before the settings file arrives.
-  [[ $MODELCHECK_REMOTE_WORK_ROOT =~ ^(/[a-zA-Z0-9._+-]+)+$ &&
-     /${MODELCHECK_REMOTE_WORK_ROOT#/}/ != */../* && /${MODELCHECK_REMOTE_WORK_ROOT#/}/ != */./* ]] || {
-    echo "MODELCHECK_REMOTE_WORK_ROOT 必须是无空格、无相对路径段的绝对目录。" >&2
+  [[ $RELAYGAUGE_REMOTE_WORK_ROOT =~ ^(/[a-zA-Z0-9._+-]+)+$ &&
+     /${RELAYGAUGE_REMOTE_WORK_ROOT#/}/ != */../* && /${RELAYGAUGE_REMOTE_WORK_ROOT#/}/ != */./* ]] || {
+    echo "RELAYGAUGE_REMOTE_WORK_ROOT 必须是无空格、无相对路径段的绝对目录。" >&2
     return 1
   }
 }
@@ -38,7 +38,7 @@ render_deploy_template() {
   awk '
     {
       line = $0
-      while (match(line, /__MODELCHECK_[A-Z0-9_]+__/)) {
+      while (match(line, /__RELAYGAUGE_[A-Z0-9_]+__/)) {
         name = substr(line, RSTART + 2, RLENGTH - 4)
         if (ENVIRON[name] == "") {
           print "缺少部署配置 " name > "/dev/stderr"

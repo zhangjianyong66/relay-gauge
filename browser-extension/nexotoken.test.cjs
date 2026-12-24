@@ -36,7 +36,7 @@ function harness({ controlled = false, token = "nexo-session", routes = {}, onFe
     },
   });
   const send = message => new Promise(resolve => {
-    const accepted = listener({ type: "modelcheck-site", site_id: "nexotoken", origin, action: "list", ...message },
+    const accepted = listener({ type: "relaygauge-site", site_id: "nexotoken", origin, action: "list", ...message },
       { id: "extension" }, result => resolve(JSON.parse(JSON.stringify(result))));
     if (!accepted) resolve(null);
   });

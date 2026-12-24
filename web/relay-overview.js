@@ -2573,7 +2573,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const costs = [["估算费用", requestEstimate(item)]];
     const calc = item.estimate_basis;
     if (calc) {
-      if (window.modelCheckQuoteStatus?.(item.station_id)?.deviation) costs.push(["偏差提示", "报价可能已变化，请核查站点报价。", true]);
+      if (window.relayGaugeQuoteStatus?.(item.station_id)?.deviation) costs.push(["偏差提示", "报价可能已变化，请核查站点报价。", true]);
       else if (calc.check_quote) costs.push(["偏差提示", "请核查分组报价和站点计费规则。核价仅影响后续请求。", true]);
       const warnings = {
         cache_usage_missing: "未取得缓存用量，全部输入按普通输入价估算。",
@@ -2643,10 +2643,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         view.origin.onReturn();
       }));
     }
-    if (item.station_id && calc && window.modelCheckSyncQuote) {
+    if (item.station_id && calc && window.relayGaugeSyncQuote) {
       buttons.push(button("核查站点报价", () => {
         abandonDialog();
-        window.modelCheckSyncQuote(item.station_id);
+        window.relayGaugeSyncQuote(item.station_id);
       }));
     }
     if (item.group_name || item.group_id) {

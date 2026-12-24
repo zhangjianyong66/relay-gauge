@@ -42,9 +42,9 @@ MySQL 撤回库级授权后，既有连接可能继续持有该授权，直到�
 
 共享站点锁和三站点并发另用独立 MySQL、两份应用实例及可阻塞的测试上游验证。批量与手动同步按先后等待，分组只创建一把专用 Key。
 
-手动导入、快捷同步和批量更新共用[站点锁](../internal/modelcheck/relay_station_lock.go)。获取锁时记录 MySQL 连接 ID。每次写入前，在持锁连接上串行校验归属并执行事务，断线时由 MySQL 回滚。后台定时检查、浏览器心跳和同一站点的新请求通过连接池中的另一条连接核对持锁 ID 和工作实例锁，避免打断正在保存的分组。其他实例接管后，旧任务不能继续写入。
+手动导入、快捷同步和批量更新共用[站点锁](../internal/relaygauge/relay_station_lock.go)。获取锁时记录 MySQL 连接 ID。每次写入前，在持锁连接上串行校验归属并执行事务，断线时由 MySQL 回滚。后台定时检查、浏览器心跳和同一站点的新请求通过连接池中的另一条连接核对持锁 ID 和工作实例锁，避免打断正在保存的分组。其他实例接管后，旧任务不能继续写入。
 
-[延迟回归](../internal/modelcheck/relay_station_lock_test.go)在隔离 MySQL 连接上模拟 30、36、42、55 毫秒读取延迟，逐组同步猫肥 Neko API 的三个测试分组并核对官方报价。另用长事务覆盖多次后台检查，用[断线回归](../internal/modelcheck/relay_sync_shared_test.go)验证在途写入回滚和跨实例接管。
+[延迟回归](../internal/relaygauge/relay_station_lock_test.go)在隔离 MySQL 连接上模拟 30、36、42、55 毫秒读取延迟，逐组同步猫肥 Neko API 的三个测试分组并核对官方报价。另用长事务覆盖多次后台检查，用[断线回归](../internal/relaygauge/relay_sync_shared_test.go)验证在途写入回滚和跨实例接管。
 
 渠道切换用两个上述候选进程、同一 TLS 模拟 New API 和独立 MySQL 8.4.13 实测。后台先写时，另一入口的手动切换在 2 毫秒内收到 HTTP 409，两端回读都是分组 A。手动先切到 B 时，后台恢复后重新检查归属，两个入口都读到 B，测试上游没有收到迟到的 A 配置。
 
@@ -67,14 +67,14 @@ MySQL 撤回库级授权后，既有连接可能继续持有该授权，直到�
 本轮候选二进制使用 Go 1.25.0（linux/amd64）构建。
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o modelcheck ./cmd/modelcheck
-sha256sum modelcheck
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o relaygauge ./cmd/relaygauge
+sha256sum relaygauge
 ```
 
 按[MySQL 集成测试环境](mysql-test-environment.md)运行 `full`，由编排器建立本轮私有临时 MySQL、Unix socket、随机库和授权账号。无需预设数据库连接。共库仅指本轮多个测试进程连接同一个临时库，模型请求使用模拟上游。演练还需要 `mysql` 和 `mysqldump`。如需保留两份备份和分开保存的旧配置，将 `PELICAN_TEST_BACKUP_DIR` 指向仓库之外的私有目录；否则省略该变量。运行日志记录备份时间、校验值和结构指纹。
 
 ```sh
-PELICAN_TEST_WORKBENCH_LEGACY=/path/to/legacy-modelcheck \
+PELICAN_TEST_WORKBENCH_LEGACY=/path/to/legacy-relaygauge \
 PELICAN_TEST_WORKBENCH_A=/path/to/candidate-a \
 PELICAN_TEST_WORKBENCH_B=/path/to/candidate-b \
 PELICAN_TEST_BACKUP_DIR=/path/to/private-backups \
@@ -84,14 +84,14 @@ PELICAN_TEST_BACKUP_DIR=/path/to/private-backups \
 渠道管理下线的专项演练从仍支持渠道管理的双入口版本启动，使用同一测试库依次运行旧版、候选版和旧版。演练核对分组、模型清单、凭据密文、生成记录及作品预览，并验证旧版回退后能读取原目标配置。上面的共库升级演练继续检查生成与浏览器同步排空；历史版本的渠道切换实测记录见本页「升级与回退检查」。
 
 ```sh
-PELICAN_TEST_WORKBENCH_PRE_RETIREMENT=/path/to/modelcheck-before-retirement \
+PELICAN_TEST_WORKBENCH_PRE_RETIREMENT=/path/to/relaygauge-before-retirement \
 ./scripts/test.sh full
 ```
 
 分别核对 `TestSharedDatabaseUpgradeAndRollbackMySQL` 和 `TestNewAPIChannelRetirementUpgradeAndRollbackMySQL` 是否实际执行，不能将缺少旧版时的跳过计为通过。并发检查另用 `./scripts/test.sh race`。如需验证[真实 Codex CLI](codex-cli.md#开发复验)，为一次 `full` 指定本机可执行文件：
 
 ```sh
-MODELCHECK_TEST_CODEX=/path/to/codex ./scripts/test.sh full
+RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh full
 ```
 
 `full` 不含浏览器。另用 `./scripts/test.sh accept` 运行本机浏览器套件；它不代表上文双机历史场景已经重演。

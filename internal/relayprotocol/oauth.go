@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"modelcheck/internal/openai"
-	"modelcheck/internal/relaytransport"
+	"relaygauge/internal/openai"
+	"relaygauge/internal/relaytransport"
 )
 
 const relayMCPResourcePath = "/api/v1/mcp"

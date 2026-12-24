@@ -1,8 +1,8 @@
 "use strict";
 
 (() => {
-  if (globalThis.modelCheckDebugLogInstalled) return;
-  globalThis.modelCheckDebugLogInstalled = true;
+  if (globalThis.relayGaugeDebugLogInstalled) return;
+  globalThis.relayGaugeDebugLogInstalled = true;
 
   const stages = new Set(["start", "end", "request", "account", "groups", "models", "keys", "prepare",
     "injection", "dispatch"]);
@@ -92,13 +92,13 @@
     return output;
   }
 
-  globalThis.modelCheckDebug = { requestMetadata, checkedSummary };
-  globalThis.modelCheckDebugLog = entry => {
+  globalThis.relayGaugeDebug = { requestMetadata, checkedSummary };
+  globalThis.relayGaugeDebugLog = entry => {
     try {
       const requestData = summarize(entry.request_data);
       const responseData = summarize(entry.response_data);
       chrome.runtime.sendMessage({
-        type: "modelcheck-debug-log", operation_id: entry.operation_id, event: entry.event,
+        type: "relaygauge-debug-log", operation_id: entry.operation_id, event: entry.event,
         ...requestMetadata(entry),
         ...(requestData ? { request_data: requestData } : {}),
         ...(responseData ? { response_data: responseData } : {}),

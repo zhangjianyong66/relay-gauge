@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"modelcheck/internal/gptmodel"
+	"relaygauge/internal/gptmodel"
 )
 
 const (

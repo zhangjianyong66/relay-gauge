@@ -1,0 +1,24 @@
+[Unit]
+Description=RelayGauge MC 模型退化检测工作台
+After=network.target mysql.service
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+LoadCredential=mysql.json:__RELAYGAUGE_CONFIG_DIR__/mysql.json
+LoadCredential=access-password:__RELAYGAUGE_CONFIG_DIR__/access-password
+LoadCredential=master-key:__RELAYGAUGE_CONFIG_DIR__/master-key
+LoadCredential=node-id:__RELAYGAUGE_CONFIG_DIR__/node-id
+ExecStart=__RELAYGAUGE_MC_APP_DIR__/relaygauge -listen 127.0.0.1:__RELAYGAUGE_MC_PORT__ -config-dir %d -secure-cookie
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

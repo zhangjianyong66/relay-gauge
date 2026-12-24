@@ -12,7 +12,7 @@ if (recovery) allow.textContent = "授权访问";
 
 function send(action) {
   return chrome.runtime.sendMessage({
-    type: "modelcheck-site-authorization",
+    type: "relaygauge-site-authorization",
     action,
     workspace_tab_id: workspaceTabID,
     recovery,

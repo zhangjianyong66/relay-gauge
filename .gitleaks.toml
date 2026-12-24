@@ -1,4 +1,4 @@
-title = "ModelCheck public repository"
+title = "RelayGauge public repository"
 
 [extend]
 useDefault = true
@@ -31,7 +31,7 @@ regex = '''(?:/|[A-Za-z]:\\)((?:home|Users)[/\\][A-Za-z0-9._-]+[/\\])'''
 [[rules]]
 id = "deployment-identity"
 description = "Literal SSH target or remote deployment name"
-regex = '''(?im)^\s*(?:(?:export\s+)?MODELCHECK_(?:REMOTE_HOST|MC_DOMAIN|LEGACY_DOMAIN|DNS_TARGET|BROWSER_TEST_HOST)=|(?:ssh|scp)\s+)["']?(?:[\w.-]+@)?[a-z0-9][a-z0-9._-]{2,}(?:["'\s]|$)'''
+regex = '''(?im)^\s*(?:(?:export\s+)?RELAYGAUGE_(?:REMOTE_HOST|MC_DOMAIN|LEGACY_DOMAIN|DNS_TARGET|BROWSER_TEST_HOST)=|(?:ssh|scp)\s+)["']?(?:[\w.-]+@)?[a-z0-9][a-z0-9._-]{2,}(?:["'\s]|$)'''
 [[rules.allowlists]]
 regexes = ['''(?i)\b(?:example\.(?:com|org|net)|localhost|127\.0\.0\.1|[\w.-]+\.(?:invalid|example)|192\.0\.2\.\d+|198\.51\.100\.\d+|203\.0\.113\.\d+)\b''']
 

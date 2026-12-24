@@ -2,7 +2,7 @@
 /.scratch/
 __pycache__/
 .venv/
-/modelcheck
+/relaygauge
 *.out
 *.tmp
 *.cache
@@ -12,7 +12,7 @@ __pycache__/
 coverage/
 
 # Private deployment settings
-.modelcheck/
+.relaygauge/
 mysql.json
 access-password
 database-password
@@ -20,7 +20,7 @@ master-key
 node-id
 
 # Downloaded bundles carry private workbench origins.
-modelcheck-browser-extension*.zip
+relaygauge-browser-extension*.zip
 browser-extension.zip
 
 # Local deployment secrets, credentials and diagnostics

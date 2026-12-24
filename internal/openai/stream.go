@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"modelcheck/internal/sse"
+	"relaygauge/internal/sse"
 )
 
 var (

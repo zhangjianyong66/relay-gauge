@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://127.0.0.1:" + str(int(os.environ["MODELCHECK_TEST_PORT"])) + "/"
+BASE = "http://127.0.0.1:" + str(int(os.environ["RELAYGAUGE_TEST_PORT"])) + "/"
 SITE = "https://www.999555999.com/"
-CONFIG = Path(os.environ["MODELCHECK_TEST_WORKSPACE"])
+CONFIG = Path(os.environ["RELAYGAUGE_TEST_WORKSPACE"])
 calls = Counter()
 blocked = False
 
@@ -132,7 +132,7 @@ with TemporaryDirectory() as tmp, sync_playwright() as pw:
     def send(action, **extra):
         return page.evaluate("""payload => chrome.runtime.sendMessage(
           'edeohaoiifolceckohblbpaacjehfjaa', payload)""", {
-            "type": "modelcheck-browser-relay", "action": action, "site_id": "neko",
+            "type": "relaygauge-browser-relay", "action": action, "site_id": "neko",
             "origin": SITE.rstrip("/"), **extra,
         })
 

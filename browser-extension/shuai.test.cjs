@@ -34,7 +34,7 @@ function harness(overrides = {}, withCache = false) {
   runInNewContext(controller + "\n" + source, {
     URL, Response, AbortController, DOMException, setTimeout, clearTimeout,
     chrome: { runtime: { id: "extension", onMessage: { addListener(fn) { listener = fn; } } } },
-    modelCheckDebugLog(entry) { debugLogs.push(entry); },
+    relayGaugeDebugLog(entry) { debugLogs.push(entry); },
     location: { origin, pathname: "/keys" },
     localStorage: { getItem: () => "42" },
     navigator: { locks: { request: async (lock, _, callback) => {
@@ -62,7 +62,7 @@ function harness(overrides = {}, withCache = false) {
     },
   });
   const send = (message = {}) => new Promise(resolve => listener(
-    { type: "modelcheck-site", origin, action: "list", ...message },
+    { type: "relaygauge-site", origin, action: "list", ...message },
     { id: "extension" }, result => resolve(JSON.parse(JSON.stringify(result))),
   ));
   const prepare = (message = {}) => send({

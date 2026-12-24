@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"modelcheck/internal/relaytransport"
+	"relaygauge/internal/relaytransport"
 )
 
 func TestRelayImportURLs(t *testing.T) {

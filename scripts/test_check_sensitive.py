@@ -32,7 +32,7 @@ class SensitiveTests(unittest.TestCase):
         self.cmd('git', 'config', 'user.email', 'fixture@example.com')
         self.secret = secrets.token_hex(18)
         self.fixture = self.repo / 'note.md'
-        self.private = self.home / 'config/modelcheck/sensitive-patterns.json'
+        self.private = self.home / 'config/relaygauge/sensitive-patterns.json'
         self.private.parent.mkdir(parents=True)
         self.private.write_text('["' + self.secret + '"]')
         self.private.chmod(0o600)
@@ -55,15 +55,15 @@ class SensitiveTests(unittest.TestCase):
             'sk-' + self.secret, 'Authorization: Bearer ' + self.secret,
             'mysql://fixture:' + self.secret + '@localhost/db',
             '-----BEGIN ' + 'PRIVATE KEY-----', '/home/' + self.secret + '/data',
-            'DB_PASSWORD=' + self.secret, 'MODELCHECK_REMOTE_HOST=' + self.secret]))
+            'DB_PASSWORD=' + self.secret, 'RELAYGAUGE_REMOTE_HOST=' + self.secret]))
         output = self.cmd(SCAN, 'working', status=1)
         for rule in ('literal-api-token', 'authorization-header', 'credential-url',
                      'private-key-header', 'database-password', 'local-user-directory', 'deployment-identity'):
             self.assertIn(rule, output)
 
     def test_public_examples_and_ignored_personal_records(self):
-        self.fixture.write_text('https://api.example.com/v1\nMODELCHECK_MC_DOMAIN=mc.example\n'
-                                'MODELCHECK_REMOTE_HOST=${TEST_HOST}\nhttp://127.0.0.1:8000')
+        self.fixture.write_text('https://api.example.com/v1\nRELAYGAUGE_MC_DOMAIN=mc.example\n'
+                                'RELAYGAUGE_REMOTE_HOST=${TEST_HOST}\nhttp://127.0.0.1:8000')
         self.cmd(SCAN, 'working')
         self.cmd('git', 'check-ignore', '.trellis/workspace/person/journal-1.md')
         self.cmd('git', 'check-ignore', '.trellis/workspace/index.md', status=1)

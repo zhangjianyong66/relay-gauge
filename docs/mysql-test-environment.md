@@ -15,7 +15,7 @@
 | `route` | Codex 模型路由、渠道健康、Responses 和 Chat Completions 故障切换专项 | 私有临时实例 |
 | `full` | 全部 Node 和 Go 包，不运行浏览器 | 私有临时实例 |
 | `disk` | 与 `full` 相同，用于磁盘持久化和耗时对照 | 强制使用私有磁盘临时实例 |
-| `race` | `internal/modelcheck` 整包运行 Go Race Detector | 私有临时实例 |
+| `race` | `internal/relaygauge` 整包运行 Go Race Detector | 私有临时实例 |
 | `accept` | 自动运行整套本机浏览器验收 | 临时工作台和私有临时实例 |
 | `serve` | 手动调试，按 `Ctrl+C` 清理，详见[操作步骤](test-environment.md#手动调试) | 临时工作台和私有临时实例 |
 
@@ -40,13 +40,13 @@
 ```bash
 ./scripts/test.sh affected
 ./scripts/test.sh affected --base origin/main --dry-run
-./scripts/test.sh route --parallel 4 --shuffle --report /tmp/modelcheck-route.json
+./scripts/test.sh route --parallel 4 --shuffle --report /tmp/relaygauge-route.json
 ./scripts/test.sh quick
-./scripts/test.sh full --parallel 4 --shuffle --report /tmp/modelcheck-run1.json
+./scripts/test.sh full --parallel 4 --shuffle --report /tmp/relaygauge-run1.json
 ./scripts/test.sh disk --parallel 4 --shuffle
 ./scripts/test.sh race --shuffle
 ```
 
-`affected` 默认比较 `HEAD`，同时纳入暂存、未暂存和未跟踪文件；`--base` 可指定分支基线，`--dry-run` 只打印选择结果。无法归类的 `internal/modelcheck` 改动用私有临时 MySQL 跑完整包，避免数据库测试静默跳过。
+`affected` 默认比较 `HEAD`，同时纳入暂存、未暂存和未跟踪文件；`--base` 可指定分支基线，`--dry-run` 只打印选择结果。无法归类的 `internal/relaygauge` 改动用私有临时 MySQL 跑完整包，避免数据库测试静默跳过。
 
 `--shuffle` 随机排列 Go 测试并输出各包种子。`--report` 指向新文件，记录 Go 用例名称、状态、跳过原因和耗时，以及建库授权、启动存储、构建、子进程启动、删库和删除账号的计时。MySQL 的 CREATE TABLE 累计耗时与启动存储计时存在重叠。父子测试和并行测试耗时也可能重叠，端到端用时以脚本最后一行为准。比较配置时先核对实际存储介质、用例名和状态，再对比相同环境下多轮耗时中位数。

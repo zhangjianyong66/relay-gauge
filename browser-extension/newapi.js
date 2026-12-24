@@ -2,8 +2,8 @@
 
 (() => {
   const origin = location.origin;
-  if (window.top !== window || !origin.startsWith("https://") || globalThis.modelCheckNewAPIInstalled) return;
-  globalThis.modelCheckNewAPIInstalled = true;
+  if (window.top !== window || !origin.startsWith("https://") || globalThis.relayGaugeNewAPIInstalled) return;
+  globalThis.relayGaugeNewAPIInstalled = true;
 
   const managementPaths = ["/keys", "/console/token"];
   const yyAPI = origin === "https://www.yyapi.cloud";
@@ -48,7 +48,7 @@
   }
 
   function siteFetch(input, options) {
-    return globalThis.modelCheckRequestControl ? globalThis.modelCheckRequestControl.fetch(input, options) : fetch(input, options);
+    return globalThis.relayGaugeRequestControl ? globalThis.relayGaugeRequestControl.fetch(input, options) : fetch(input, options);
   }
 
   function numericID(value) {
@@ -156,7 +156,7 @@
       outcome = error?.message || "request_failed";
       throw error;
     } finally {
-      globalThis.modelCheckDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage,
+      globalThis.relayGaugeDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage,
         method, path, request_data: body, response_data: result?.data ?? result,
         duration_ms: Date.now() - started, status: response?.status, result: outcome });
     }
@@ -349,7 +349,7 @@
   }
 
   function logRecovery(result) {
-    globalThis.modelCheckDebugLog?.({ event: "request", operation_id: operationID, stage: "prepare", result });
+    globalThis.relayGaugeDebugLog?.({ event: "request", operation_id: operationID, stage: "prepare", result });
   }
 
   async function recoveryKeys(session) {
@@ -421,14 +421,14 @@
 
   async function operate(message) {
     operationID = message.operation_id;
-    globalThis.modelCheckSiteID = "newapi";
-    globalThis.modelCheckRequestControl?.begin(operationID,
+    globalThis.relayGaugeSiteID = "newapi";
+    globalThis.relayGaugeRequestControl?.begin(operationID,
       message.retry_missing === true || (message.action === "list" && message.refresh_groups !== false), { deadline: message.deadline });
     const page = location.pathname;
     if (!managementPaths.includes(page)) fail("login_required", "account");
     const preparing = message.action === "prepare";
     const session = await currentSession(page, message.retry_missing === true || (!preparing && message.refresh_groups !== false));
-    globalThis.modelCheckRequestControl?.bindAccount(session.id);
+    globalThis.relayGaugeRequestControl?.bindAccount(session.id);
     const account = await accountIdentity(session.id);
     if (preparing) {
       if (account.account_id !== message.account_id || account.official_account_id !== message.official_account_id) {
@@ -460,8 +460,8 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    const respond = result => reply(globalThis.modelCheckRequestControl?.finish(result) ?? result);
-    if (sender.id !== chrome.runtime.id || message?.type !== "modelcheck-site" || message.site_id !== "newapi") return false;
+    const respond = result => reply(globalThis.relayGaugeRequestControl?.finish(result) ?? result);
+    if (sender.id !== chrome.runtime.id || message?.type !== "relaygauge-site" || message.site_id !== "newapi") return false;
     if (message.retry_missing !== undefined && (message.retry_missing !== true || message.action !== "prepare" ||
         message.recovery_only !== true || message.key_id !== undefined)) {
       respond({ ok: false, code: "invalid_request" });

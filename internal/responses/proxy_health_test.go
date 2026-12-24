@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"modelcheck/internal/responses"
+	"relaygauge/internal/responses"
 )
 
 func TestProxyReportsRouteHealthByFailureClass(t *testing.T) {

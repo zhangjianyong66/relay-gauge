@@ -52,7 +52,7 @@ function harness(overrides = {}, location = { origin, pathname: "/keys" }) {
   let token = "mock-session-token";
   runInNewContext(source, {
     chrome: { runtime: { id: "extension", onMessage: { addListener(fn) { listener = fn; } } } },
-    modelCheckDebugLog(entry) { debugLogs.push(entry); },
+    relayGaugeDebugLog(entry) { debugLogs.push(entry); },
     window, location,
     localStorage: { getItem(key) { return key === "auth_token" ? token : null; } },
     crypto: webcrypto, TextEncoder, URLSearchParams, AbortSignal,
@@ -75,7 +75,7 @@ function harness(overrides = {}, location = { origin, pathname: "/keys" }) {
     },
   });
   const send = (message = {}) => new Promise(resolve => listener(
-    { type: "modelcheck-site", origin: location.origin, site_id: "sub2api", version: "v0.2.28", action: "list", ...message },
+    { type: "relaygauge-site", origin: location.origin, site_id: "sub2api", version: "v0.2.28", action: "list", ...message },
     { id: "extension" }, result => setImmediate(() => resolve(JSON.parse(JSON.stringify(result)))),
   ));
   const prepare = (message = {}) => send({

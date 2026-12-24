@@ -2,7 +2,7 @@
 
 ## 当前结论
 
-- **2026-12-22 已确认**：ModelCheck 的 Responses 模型目录按 Codex CLI `rust-v0.179.0` 内置目录为精确 slug 提供 `context_window` 与 `max_context_window`。未登记模型或自定义别名不得保存为 Codex 路由；历史路由遇到缺少元数据的模型时，`GET /v1/models` 返回明确错误，不推断窗口值。
+- **2026-12-22 已确认**：RelayGauge 的 Responses 模型目录按 Codex CLI `rust-v0.179.0` 内置目录为精确 slug 提供 `context_window` 与 `max_context_window`。未登记模型或自定义别名不得保存为 Codex 路由；历史路由遇到缺少元数据的模型时，`GET /v1/models` 返回明确错误，不推断窗口值。
 - **2026-12-22 已实现**：`gpt-6.3-astra` 返回 Codex CLI 目录值 `272000`/`872000`。目录不提供 `auto_compact_token_limit`，Codex CLI 按工作上下文窗口的 90% 推导自动压缩阈值。
 - **2026-12-24 已核实**：Codex CLI `rust-v0.179.0` 将 `request_max_retries` 与 `stream_max_retries` 分别定义为 HTTP 请求重试和断流后的流重连。Responses 请求中的 `turn_id` 可供 RelayGauge 关联相同轮次的相同输入，但源码没有把它定义为服务端幂等键。端到端用例中恢复后只启动一个子代理的结论仅适用于已测版本、任务和断线时序，不构成通用的仅执行一次保证。
 
@@ -24,29 +24,29 @@
 
 ```toml
 model = "<可用模型名>"
-model_provider = "modelcheck"
+model_provider = "relaygauge"
 
-[model_providers.modelcheck]
-name = "ModelCheck"
-base_url = "https://modelcheck.example/v1"
-env_key = "MODELCHECK_API_KEY"
+[model_providers.relaygauge]
+name = "RelayGauge"
+base_url = "https://relaygauge.example/v1"
+env_key = "RELAYGAUGE_API_KEY"
 wire_api = "responses"
 supports_websockets = false
 ```
 
-运行前在进程环境设置 `MODELCHECK_API_KEY`。禁用 WebSocket 使首次验收固定走 `POST /v1/responses`，不要求 Responses WebSocket 路径。HTTP API 客户端会在 `base_url` 后附加 `/responses`，并发送 `Accept: text/event-stream`。请求体 `stream` 为 `true`，含 `model`、`input`、`tools`、`tool_choice`、`parallel_tool_calls`、`reasoning`、`store`、`include`、`text` 等字段；可选项随模型和配置不同而变化。验收不应要求可选字段具有固定值。
+运行前在进程环境设置 `RELAYGAUGE_API_KEY`。禁用 WebSocket 使首次验收固定走 `POST /v1/responses`，不要求 Responses WebSocket 路径。HTTP API 客户端会在 `base_url` 后附加 `/responses`，并发送 `Accept: text/event-stream`。请求体 `stream` 为 `true`，含 `model`、`input`、`tools`、`tool_choice`、`parallel_tool_calls`、`reasoning`、`store`、`include`、`text` 等字段；可选项随模型和配置不同而变化。验收不应要求可选字段具有固定值。
 
 普通的后续对话请求每轮仍向 Responses 端点发 POST，请求输入包含 CLI 维护的对话内容。若模型返回 function call，CLI 完成本地工具执行后会再提交一次 Responses 请求。可检查 `input` 中存在 `type: "function_call_output"`，`call_id` 与前次 function call 一致，并包含工具输出。服务端应依据请求的当前 `input` 和自身状态处理对话，不应假设必须依赖服务端保留的 `previous_response_id`。
 
 模型目录请求不是普通对话的协议闭环必需项，但 CLI 的实际启动行为需区分配置：显式设置 `model_catalog_url` 时会使用该地址；对有效 HTTPS 的自定义 provider，0.175.0 默认也会将 provider 的 `/models` 作为模型目录进行刷新，并发送 `client_version` 查询参数和 provider 鉴权。HTTP 本地 fixture 不会自动启用这个 HTTPS 网关目录探测。本次本地验收使用 loopback HTTP，因而只观察到 Responses 请求。部署到 HTTPS 后，应预期可能有额外的 `GET /models?client_version=<版本>`，其 JSON 响应形如 `{ "models": [...] }`。即使显式设置 `model`，HTTPS 自定义 provider 目录刷新仍可能发生。真实 CLI 的 HTTPS 目录验收见下文。
 
-2026-12-21 用 Codex CLI 0.179.0、独立 `CODEX_HOME` 和模拟上游对照了 `gpt-6.3-astra`。本机 HTTP 未指定目录时未观察到目录 GET，未配置强度时 CLI 发送 `low`。显式使用无默认强度的 ModelCheck 目录时，省略配置不会发送 `reasoning.effort`。无论目录档位为空还是列出 `medium`、`high`，显式配置这两档均能原样到达模拟上游。不能从空档位推断客户端丢弃参数，也不能由此判断真实模型的推理预算。见 [CLI 回归测试](../../internal/modelcheck/responses_catalog_test.go) 和 [接入说明](../../docs/codex-cli.md#配置-gpt-63-astra-的推理强度)。
+2026-12-21 用 Codex CLI 0.179.0、独立 `CODEX_HOME` 和模拟上游对照了 `gpt-6.3-astra`。本机 HTTP 未指定目录时未观察到目录 GET，未配置强度时 CLI 发送 `low`。显式使用无默认强度的 RelayGauge 目录时，省略配置不会发送 `reasoning.effort`。无论目录档位为空还是列出 `medium`、`high`，显式配置这两档均能原样到达模拟上游。不能从空档位推断客户端丢弃参数，也不能由此判断真实模型的推理预算。见 [CLI 回归测试](../../internal/relaygauge/responses_catalog_test.go) 和 [接入说明](../../docs/codex-cli.md#配置-gpt-63-astra-的推理强度)。
 
 ### 上下文窗口目录字段
 
-ModelCheck 固定依据 Codex CLI `rust-v0.179.0` 的 [models.json](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/models-manager/models.json) 登记当前可识别的精确 GPT 文本模型 slug 及上下文窗口。该版本 `gpt-6.3-astra` 的 `context_window` 为 272000，`max_context_window` 为 872000。Codex CLI 的 [ModelInfo 实现](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models.rs) 先用 `context_window` 作为解析后的工作窗口，缺省时才退回 `max_context_window`；`auto_compact_token_limit` 缺省时按解析窗口的 90% 推导。项目的 `truncation_policy.limit = 10000` 是另一项工具输出限制。
+RelayGauge 固定依据 Codex CLI `rust-v0.179.0` 的 [models.json](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/models-manager/models.json) 登记当前可识别的精确 GPT 文本模型 slug 及上下文窗口。该版本 `gpt-6.3-astra` 的 `context_window` 为 272000，`max_context_window` 为 872000。Codex CLI 的 [ModelInfo 实现](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models.rs) 先用 `context_window` 作为解析后的工作窗口，缺省时才退回 `max_context_window`；`auto_compact_token_limit` 缺省时按解析窗口的 90% 推导。项目的 `truncation_policy.limit = 10000` 是另一项工具输出限制。
 
-2026-12-22 确认：未知 slug 和自定义别名不继承相似模型的元数据。新路由在保存时拒绝未登记模型；历史路由若仍进入 `/v1/models` 则返回 `model_catalog_metadata_missing`，提示更新目录映射。Codex 官方目录增加模型后，需先核对固定版本源码并更新 ModelCheck 映射与验收用例。
+2026-12-22 确认：未知 slug 和自定义别名不继承相似模型的元数据。新路由在保存时拒绝未登记模型；历史路由若仍进入 `/v1/models` 则返回 `model_catalog_metadata_missing`，提示更新目录映射。Codex 官方目录增加模型后，需先核对固定版本源码并更新 RelayGauge 映射与验收用例。
 
 远端压缩仅在 provider 能力配置为 `responses_compaction_v2` 时启用，手动或自动上下文压缩才会触发相应请求。独立网页搜索仅在启用该 provider 能力、模型声明支持，并且搜索工具进入当前运行计划时触发 `/alpha/search`。二者都不属于普通对话和本地 function tool 闭环的最低要求。Codex CLI 也支持可选的 Responses WebSocket，需显式启用 provider 的 `supports_websockets`；本次 HTTP 验收将其关闭。
 
@@ -68,11 +68,11 @@ HTTP 响应应返回成功状态和 `Content-Type: text/event-stream`。事件�
 
 2026-12-17 使用本机 Codex CLI 0.178.0 对本地 HTTP fixture 抓取请求。CLI 常见请求包含消息数组形式的 `input`、`tools`、`tool_choice`、`parallel_tool_calls`、`reasoning`、`store`、`include`、`prompt_cache_key`、`client_metadata`，并携带 `x-codex-*`、`session-id`、`thread-id`、`x-client-request-id`、`originator` 等头。具体字段与值随 CLI 版本及配置变化。
 
-ModelCheck 的 Responses 中转保留原始请求体、查询参数和安全的非鉴权请求头，仍由服务端覆盖上游 Authorization、Content-Type 和 Accept，并排除 Cookie、Host、转发身份头及逐跳头。鹈鹕检测使用 Responses 消息数组、流式配置及动态请求 ID，模拟 CLI 请求形态；它不伪造 CLI 安装元数据、会话环境或本地工具能力。该仿真不代表 Codex CLI 完整协议兼容，也不覆盖 WebSocket、远端压缩或独立搜索端点。
+RelayGauge 的 Responses 中转保留原始请求体、查询参数和安全的非鉴权请求头，仍由服务端覆盖上游 Authorization、Content-Type 和 Accept，并排除 Cookie、Host、转发身份头及逐跳头。鹈鹕检测使用 Responses 消息数组、流式配置及动态请求 ID，模拟 CLI 请求形态；它不伪造 CLI 安装元数据、会话环境或本地工具能力。该仿真不代表 Codex CLI 完整协议兼容，也不覆盖 WebSocket、远端压缩或独立搜索端点。
 
 本地 CLI 动态字段快照仅作兼容性参照，不应成为固定验收值。对应透传和请求结构由 `internal/responses/proxy_test.go` 与 `internal/openai/client_test.go` 覆盖。
 
-本次对照固定 New API tag `v1.0.0-rc.52`，提交 `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`。New API 在 `/v1` 路由对请求应用 `TokenAuth`，将 `POST /responses` 注册到通用 relay；Responses 的流式处理器扫描并传递 SSE 内容，在 `response.completed` 或 `response.done` 后完成流状态，并要求终态。其适配器在没有 Authorization override 时用 `Bearer <上游渠道 API Key>` 构造上游 Authorization。ModelCheck 可参考这条认证、模型路由、上游转发与流式终止路径。
+本次对照固定 New API tag `v1.0.0-rc.52`，提交 `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`。New API 在 `/v1` 路由对请求应用 `TokenAuth`，将 `POST /responses` 注册到通用 relay；Responses 的流式处理器扫描并传递 SSE 内容，在 `response.completed` 或 `response.done` 后完成流状态，并要求终态。其适配器在没有 Authorization override 时用 `Bearer <上游渠道 API Key>` 构造上游 Authorization。RelayGauge 可参考这条认证、模型路由、上游转发与流式终止路径。
 
 New API 的该版本在标准 `/v1` 路由中注册 `POST /responses/compact` 和 Responses WebSocket 路由。它在这里对普通 `POST /responses` 流处理传递上游事件，不负责生成 Codex 客户端所需事件。此对照用于现有代理的接入点和流式处理，不等价于 Codex CLI 的完整兼容性证明。
 
@@ -83,30 +83,30 @@ New API 的该版本在标准 `/v1` 路由中注册 `POST /responses/compact` �
 | 场景 | 观察结果 |
 |---|---|
 | 普通对话 | CLI 发出 1 次 `POST /v1/responses`，接收文本 delta 和 `response.completed`，退出码为 0。 |
-| 本地工具调用 | CLI 发出 2 次 `POST /v1/responses`。第一次收到 `exec_command` function call，CLI 在本机执行 `printf modelcheck-tool-ok`。第二次请求带回相同 `call_id` 的工具结果，CLI 收到最终答案并以 0 退出。 |
+| 本地工具调用 | CLI 发出 2 次 `POST /v1/responses`。第一次收到 `exec_command` function call，CLI 在本机执行 `printf relaygauge-tool-ok`。第二次请求带回相同 `call_id` 的工具结果，CLI 收到最终答案并以 0 退出。 |
 | 错误客户端 Key | `Authorization` 错误时 CLI 以非零退出。模拟服务统计未接受任何业务请求。 |
 | 上游失败终态 | 服务返回 `response.failed` 后 CLI 以非零退出。 |
 | 提前断流 | 服务在 `response.completed` 前关闭流后 CLI 以非零退出。 |
 
 重跑条件：安装 Codex CLI 0.175.0 和 Python 3，将本文对应的配置和事件序列实现为本地 HTTP SSE fixture，设置临时 `CODEX_HOME` 与 fixture Key，按上表逐项运行两条命令。工具场景须检查第二个请求中 `function_call_output.call_id` 与第一次响应的 `function_call.call_id` 一致。由于本轮 fixture 脚本存放在临时目录而未加入仓库，重跑步骤需要根据上列场景重建 fixture，不能视为仓库内的一键脚本。
 
-## ModelCheck 代理验收
+## RelayGauge 代理验收
 
 首版接入文本模型，包含识图。验收时用真实 Codex CLI 发送截图和问题，核对支持图像输入的文本模型能根据截图内容给出正确的文字回答。该端到端场景待验证。生图模型路由、文生图、按参考图局部编辑、同一对话连续改图，以及独立客户端的 `POST /v1/images/generations` 和 `POST /v1/images/edits` 均安排在后续版本。届时按真实客户端能取得可打开的图片验收。
 
-仓库已提供独立的 OpenAI 兼容测试上游 `cmd/test-upstream`，支持 Responses 和 Chat Completions、启动时 JSON 场景映射、`X-Test-Scenario` 单请求覆盖以及脱敏请求摘要。ModelCheck 集成测试通过注入的 loopback transport 将虚拟 HTTPS 请求映射到本机服务，不放宽生产网络限制。场景只使用合成提示词和回复，摘要不保留请求或响应正文、密钥与工具参数。启动与配置说明见 [测试上游服务](../../docs/test-upstream.md)。
+仓库已提供独立的 OpenAI 兼容测试上游 `cmd/test-upstream`，支持 Responses 和 Chat Completions、启动时 JSON 场景映射、`X-Test-Scenario` 单请求覆盖以及脱敏请求摘要。RelayGauge 集成测试通过注入的 loopback transport 将虚拟 HTTPS 请求映射到本机服务，不放宽生产网络限制。场景只使用合成提示词和回复，摘要不保留请求或响应正文、密钥与工具参数。启动与配置说明见 [测试上游服务](../../docs/test-upstream.md)。
 
-仓库已通过真实 Codex CLI 0.175.0 验证以下场景。验收使用临时 MySQL 保存的导入分组和本地模拟上游，客户端实际经过 ModelCheck 的 HTTP 入口。[配置和复验命令](../../docs/codex-cli.md) · [可执行用例](../../internal/modelcheck/responses_test.go)
+仓库已通过真实 Codex CLI 0.175.0 验证以下场景。验收使用临时 MySQL 保存的导入分组和本地模拟上游，客户端实际经过 RelayGauge 的 HTTP 入口。[配置和复验命令](../../docs/codex-cli.md) · [可执行用例](../../internal/relaygauge/responses_test.go)
 
-1. 在真实 Codex CLI 0.175.0 中设置 ModelCheck 自定义 provider 和客户端 Key，不配置目标 New API。
-2. 用普通对话验证请求抵达 ModelCheck、选择预期上游分组、上游使用该组 Key，CLI 收到流式文本和成功终态。
+1. 在真实 Codex CLI 0.175.0 中设置 RelayGauge 自定义 provider 和客户端 Key，不配置目标 New API。
+2. 用普通对话验证请求抵达 RelayGauge、选择预期上游分组、上游使用该组 Key，CLI 收到流式文本和成功终态。
 3. 启用一个本地 `exec_command` 工具，验证两次 Responses 请求关联相同的 `call_id`，第二次请求提交执行结果，CLI 收到工具后的最终回答。
 4. 用错误客户端 Key 验证请求在到达上游之前被拒绝。用 `response.failed`、`response.incomplete` 和完成终态前断流验证 CLI 看到失败。
-5. 显式设置 `model_catalog_url`，验证 CLI 从 ModelCheck 的 HTTP 入口读取模型目录。
+5. 显式设置 `model_catalog_url`，验证 CLI 从 RelayGauge 的 HTTP 入口读取模型目录。
 
-在 HTTPS 模型目录验收中，真实 Codex CLI 0.175.0 使用临时可信 CA 和客户端 Key 读取目录。CLI 首次读到两个不同分组中各自已保存路由的模型，其中一个支持图像输入。为第三个模型保存路由后，用独立 CLI 缓存再次读取，返回三个模型。测试使用隔离 MySQL 和模拟上游。模拟上游还验证了图像输入转发，以及改绑后旧流和新请求分别使用各自的分组。[HTTPS 目录和路由用例](../../internal/modelcheck/responses_catalog_test.go)
+在 HTTPS 模型目录验收中，真实 Codex CLI 0.175.0 使用临时可信 CA 和客户端 Key 读取目录。CLI 首次读到两个不同分组中各自已保存路由的模型，其中一个支持图像输入。为第三个模型保存路由后，用独立 CLI 缓存再次读取，返回三个模型。测试使用隔离 MySQL 和模拟上游。模拟上游还验证了图像输入转发，以及改绑后旧流和新请求分别使用各自的分组。[HTTPS 目录和路由用例](../../internal/relaygauge/responses_catalog_test.go)
 
-当前两端从共享数据库读取客户端 Key 状态和逐模型路由。一端改绑后，两端的新请求使用指定分组及其专用 Key。目录列出已保存路由且分组可用的模型。轮换和撤销会更新两端对新请求的鉴权结果，已经开始的流可自然结束。[双入口集成用例](../../internal/modelcheck/shared_credentials_integration_test.go)
+当前两端从共享数据库读取客户端 Key 状态和逐模型路由。一端改绑后，两端的新请求使用指定分组及其专用 Key。目录列出已保存路由且分组可用的模型。轮换和撤销会更新两端对新请求的鉴权结果，已经开始的流可自然结束。[双入口集成用例](../../internal/relaygauge/shared_credentials_integration_test.go)
 
 独立 API 的 `POST /v1/responses` 和 `POST /v1/chat/completions` 为每次通过入口客户端 Key 鉴权的模型调用写入独立的 `codex_relay_requests` 记录。单笔明细关联协议、处理节点、请求时的站点及分组、首字时间和上游回报的用量与费用。两种协议的流式与非流式请求共用受保护的 `/api/codex/requests`，「请求记录」展示最近 100 笔。凭据、请求体和上游回复正文均不入账。`GET /v1/models` 目录查询和鹈鹕检测不计入中转请求。 [查看单笔中转请求](../../docs/codex-cli.md#查看单笔中转请求)
 

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"modelcheck/internal/responses"
+	"relaygauge/internal/responses"
 )
 
 func TestResponsesRecordsCodexCLIUsage(t *testing.T) {
@@ -24,8 +24,8 @@ func TestResponsesRecordsCodexCLIUsage(t *testing.T) {
 		{"exec", "codex_exec", "codex_exec/0.179.0", true},
 		{"legacy CLI", "codex_cli_rs", "codex_cli_rs/0.100.0", true},
 		{"extension", "codex_vscode", "codex_vscode/0.179.0", false},
-		{"pelican", "", "modelcheck-pelican/1", false},
-		{"unmatched headers", "codex-tui", "modelcheck-pelican/1", false},
+		{"pelican", "", "relaygauge-pelican/1", false},
+		{"unmatched headers", "codex-tui", "relaygauge-pelican/1", false},
 		{"missing origin", "", "codex-tui/0.179.0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

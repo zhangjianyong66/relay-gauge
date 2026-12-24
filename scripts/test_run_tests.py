@@ -28,15 +28,15 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(selected["go_packages"], {"./internal/responses"})
         self.assertFalse(selected["needs_mysql"])
 
-    def test_known_modelcheck_area_selects_mysql_specialty(self):
-        selected = self.select("internal/modelcheck/group_rankings.go")
+    def test_known_relaygauge_area_selects_mysql_specialty(self):
+        selected = self.select("internal/relaygauge/group_rankings.go")
         self.assertTrue(selected["needs_mysql"])
         self.assertEqual(selected["go_regex"], [run_tests.FILTERS["billing"]])
 
-    def test_unknown_modelcheck_change_fails_safe_to_full_mysql_package(self):
-        selected = self.select("internal/modelcheck/unclassified_feature.go")
+    def test_unknown_relaygauge_change_fails_safe_to_full_mysql_package(self):
+        selected = self.select("internal/relaygauge/unclassified_feature.go")
         self.assertTrue(selected["needs_mysql"])
-        self.assertEqual(selected["go_packages"], {"./internal/modelcheck"})
+        self.assertEqual(selected["go_packages"], {"./internal/relaygauge"})
         self.assertEqual(selected["go_regex"], [])
 
     def test_shared_go_dependency_change_runs_full_go_and_node_suites(self):
@@ -61,26 +61,26 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertFalse(selected["needs_mysql"])
 
     def test_route_code_does_not_fall_into_general_relay_filter(self):
-        selected = self.select("internal/modelcheck/codex_routes_store.go")
+        selected = self.select("internal/relaygauge/codex_routes_store.go")
         self.assertTrue(selected["accept"])
         self.assertEqual(selected["go_regex"], [run_tests.FILTERS["route"]+"|^TestLocalWorkspaceMySQL$"])
 
     def test_browser_coverage_and_full_package_are_not_lost(self):
         for path in ("web/index.html", "browser-extension/worker.js", "scripts/accept-route.py",
-                     "scripts/seed-codex-overview-fixture.py", "internal/modelcheck/site_egress.go",
-                     "scripts/run_tests.py", "cmd/modelcheck/main.go"):
+                     "scripts/seed-codex-overview-fixture.py", "internal/relaygauge/site_egress.go",
+                     "scripts/run_tests.py", "cmd/relaygauge/main.go"):
             with self.subTest(path=path):
                 self.assertTrue(self.select(path)["accept"])
-                self.assertEqual(self.select("internal/modelcheck/unknown.go", path)["go_regex"], [])
-        for path in ("docs/example.md", "internal/modelcheck/group_rankings.go"):
+                self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
+        for path in ("docs/example.md", "internal/relaygauge/group_rankings.go"):
             self.assertFalse(self.select(path)["accept"])
 
     def test_inherited_database_and_external_settings_are_not_used(self):
-        source = dict(PELICAN_TEST_MYSQL_SOCKET="unexpected", MODELCHECK_LIVE_PRICE_TEST="1",
-                      MYSQL_PWD="unexpected", MODELCHECK_TEST_MYSQL_PID="unexpected", MODELCHECK_DATABASE="unexpected",
-                      MODELCHECK_EXTENSION_WORKSPACE_ORIGINS="unexpected", MODELCHECK_TEST_SESSION="serve",
-                      HTTPS_PROXY="unexpected", http_proxy="unexpected", MODELCHECK_REMOTE_HOST="unexpected")
-        optional = dict(MODELCHECK_TEST_CODEX="fixture-cli", PELICAN_TEST_WORKBENCH_A="fixture-a",
+        source = dict(PELICAN_TEST_MYSQL_SOCKET="unexpected", RELAYGAUGE_LIVE_PRICE_TEST="1",
+                      MYSQL_PWD="unexpected", RELAYGAUGE_TEST_MYSQL_PID="unexpected", RELAYGAUGE_DATABASE="unexpected",
+                      RELAYGAUGE_EXTENSION_WORKSPACE_ORIGINS="unexpected", RELAYGAUGE_TEST_SESSION="serve",
+                      HTTPS_PROXY="unexpected", http_proxy="unexpected", RELAYGAUGE_REMOTE_HOST="unexpected")
+        optional = dict(RELAYGAUGE_TEST_CODEX="fixture-cli", PELICAN_TEST_WORKBENCH_A="fixture-a",
                         PELICAN_TEST_WORKBENCH_LEGACY="fixture-legacy", PELICAN_TEST_BACKUP_DIR="fixture-dir")
         source.update(optional)
         for mode in ("quick", "affected", "accept", "serve", "disk", "race", *run_tests.FILTERS):
@@ -137,10 +137,10 @@ class AffectedSelectionTests(unittest.TestCase):
 
     def test_manifest_owns_route_billing_relay_and_shared_packages(self):
         cases = {
-            "internal/modelcheck/codex_routes_store.go": "route",
-            "internal/modelcheck/official_price_store.go": "billing",
-            "internal/modelcheck/relay_sync_test.go": "relay",
-            "internal/modelcheck/http.go": "modelcheck_core",
+            "internal/relaygauge/codex_routes_store.go": "route",
+            "internal/relaygauge/official_price_store.go": "billing",
+            "internal/relaygauge/relay_sync_test.go": "relay",
+            "internal/relaygauge/http.go": "relaygauge_core",
             "internal/openai/client.go": "openai",
             "internal/responses/proxy.go": "responses",
         }
@@ -154,7 +154,7 @@ class AffectedSelectionTests(unittest.TestCase):
         names = [domain["name"] for domain in test_manifest.TEST_DOMAINS]
         self.assertEqual(len(names), len(set(names)))
         for domain in test_manifest.TEST_DOMAINS:
-            if domain["kind"] == "modelcheck" and domain["name"] != "modelcheck_core":
+            if domain["kind"] == "relaygauge" and domain["name"] != "relaygauge_core":
                 self.assertTrue(domain["regex"])
 
     def test_optional_skips_have_a_report_category(self):
