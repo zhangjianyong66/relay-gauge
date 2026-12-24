@@ -2,8 +2,8 @@
 
 (() => {
   const origin = "https://www.nexotoken.net";
-  const dedicatedKeyName = /^model-check-[A-Za-z0-9]{1,98}$/;
-  const generatedKeyName = /^model-check-[a-f0-9]{24}$/;
+  const dedicatedKeyName = /^(?:relaygauge|model-check)-[A-Za-z0-9]{1,98}$/;
+  const generatedKeyName = /^(?:relaygauge|model-check)-[a-f0-9]{24}$/;
   if (location.origin !== origin || window.top !== window || globalThis.relaygaugeNexoTokenInstalled) return;
   globalThis.relaygaugeNexoTokenInstalled = true;
   let operationID;

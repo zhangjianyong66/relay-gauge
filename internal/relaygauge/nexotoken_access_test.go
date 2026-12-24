@@ -84,7 +84,7 @@ func TestNexoTokenImportMySQL(t *testing.T) {
 			return 200, fmt.Sprintf(`{"success":true,"data":[{"id":21,"name":%q,"protocol":"openai","channel":"fast","isActive":true}]}`, name)
 		case "POST /api/user/apikeys":
 			var in struct{ Name, Channel, Protocol string }
-			if json.NewDecoder(r.Body).Decode(&in) != nil || in.Channel != "fast" || in.Protocol != "openai" || !strings.HasPrefix(in.Name, "model-check-") {
+			if json.NewDecoder(r.Body).Decode(&in) != nil || in.Channel != "fast" || in.Protocol != "openai" || !strings.HasPrefix(in.Name, "relaygauge-") {
 				t.Error("bad creation")
 			}
 			name = in.Name
@@ -184,7 +184,7 @@ func TestNexoTokenRestrictedSyncMySQL(t *testing.T) {
 			if denied.Load() {
 				return 403, `{}`
 			}
-			return 200, `{"success":true,"data":[{"id":11,"name":"model-check-test","protocol":"openai","channel":"bound","isActive":true}]}`
+			return 200, `{"success":true,"data":[{"id":11,"name":"relaygauge-test","protocol":"openai","channel":"bound","isActive":true}]}`
 		case "POST /api/user/apikeys/11/reveal":
 			if models.Load() != 0 {
 				t.Error("unexpected second reveal")

@@ -421,6 +421,24 @@ func TestRelayKeyRecoveryRequiresUniqueRecord(t *testing.T) {
 	}
 }
 
+func TestRelayKeyOperationUsesRelayGaugeNameAndRecoversLegacyOperation(t *testing.T) {
+	suffix := strings.Repeat("a", 24)
+	for _, tc := range []struct {
+		id, want string
+	}{
+		{relayNamedOperationPrefix + suffix, "relaygauge-" + suffix},
+		{legacyRelayNamedOperationPrefix + suffix, "model-check-" + suffix},
+	} {
+		operation := relayKeyOperation{ID: tc.id, Status: "unknown"}
+		if got := operation.dedicatedName(); got != tc.want {
+			t.Errorf("dedicatedName() for %q = %q, want %q", tc.id, got, tc.want)
+		}
+		if !operation.matches(relayprotocol.Key{ID: "remote-fixture", Name: tc.want}) {
+			t.Errorf("operation %q did not match its persisted Key name %q", tc.id, tc.want)
+		}
+	}
+}
+
 func TestSharedRelayResumeOneAfterRestartMySQL(t *testing.T) {
 	db, sqlDB := openRelayTestStore(t)
 	s := newRelayService(db)

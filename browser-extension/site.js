@@ -15,7 +15,7 @@
     [408, "site_timeout"], [504, "site_timeout"],
     [404, "site_incompatible"], [405, "site_incompatible"], [410, "site_incompatible"],
   ]);
-  const keyName = /^model-check-[A-Za-z0-9]+$/;
+  const keyName = /^(?:relaygauge|model-check)-[A-Za-z0-9]+$/;
   const pageSize = 100;
   let running = false;
   let operationID;

@@ -81,7 +81,7 @@ test("records the HTTP status and failure when a successful response has invalid
   );
 });
 
-test("lists fixed groups, checks eligibility, and reads all key pages", async () => {
+test("lists fixed groups, checks eligibility, reads all pages, and recognizes persisted legacy Key names", async () => {
   const blockedGroup = "GPT-Needs-Deposit";
   const modelQueries = [];
   const { send, calls } = harness({

@@ -107,7 +107,7 @@ func RegisterMCP(ctx context.Context, client *http.Client, panelURL, redirect st
 		ClientID string `json:"client_id"`
 	}
 	_, err = (&relayHTTP{base: registration, client: client}).request(ctx, http.MethodPost, registration.Path, nil, nil, nil, map[string]any{
-		"client_name": "Model Check", "token_endpoint_auth_method": "none", "redirect_uris": []string{redirect},
+		"client_name": "RelayGauge", "token_endpoint_auth_method": "none", "redirect_uris": []string{redirect},
 		"grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"},
 	}, &registered)
 	if err != nil {

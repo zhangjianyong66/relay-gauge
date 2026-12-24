@@ -104,13 +104,13 @@ func TestSub2APIMCPCreateKeepsTheOneTimeSecret(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := rpc.Params.Arguments
-		if args.Body.Name != "model-check-test" || args.Body.GroupID != 21 || args.IdempotencyKey != "operation-1" {
+		if args.Body.Name != "relaygauge-test" || args.Body.GroupID != 21 || args.IdempotencyKey != "operation-1" {
 			t.Errorf("unexpected create arguments: %+v", args)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"http_status\":200,\"result\":{\"code\":0,\"data\":{\"id\":9,\"group_id\":21,\"name\":\"model-check-test\",\"status\":\"active\",\"key\":\"s2_live_new\"}}}"}]}}`))
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"http_status\":200,\"result\":{\"code\":0,\"data\":{\"id\":9,\"group_id\":21,\"name\":\"relaygauge-test\",\"status\":\"active\",\"key\":\"s2_live_new\"}}}"}]}}`))
 	})
-	key, err := relay.Create(context.Background(), session, "21", "model-check-test", "operation-1")
+	key, err := relay.Create(context.Background(), session, "21", "relaygauge-test", "operation-1")
 	if err != nil || key.ID != "9" || key.Secret != "s2_live_new" || !key.Usable {
 		t.Fatalf("Create() = %+v, %v", key, err)
 	}
@@ -121,7 +121,7 @@ func TestSub2APIMCPCreateTreatsInternalMCPErrorAsUnknown(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`))
 	})
-	_, err := relay.Create(context.Background(), session, "21", "model-check-test", "operation-1")
+	_, err := relay.Create(context.Background(), session, "21", "relaygauge-test", "operation-1")
 	if !errors.Is(err, ErrCreateUnknown) || !strings.Contains(err.Error(), "确认") {
 		t.Fatalf("Create() error = %v, want unknown creation result", err)
 	}
@@ -151,7 +151,7 @@ func TestSub2APIMCPKeysListsAllPagesOfMetadata(t *testing.T) {
 			t.Errorf("unexpected list tool arguments: %+v", rpc.Params)
 		}
 		text := fmt.Sprintf(`{"http_status":200,"result":{"code":0,"data":{"items":[
-			{"id":%d,"group_id":21,"name":"model-check-test","status":"active","key":"unexpected-secret"}],
+			{"id":%d,"group_id":21,"name":"relaygauge-test","status":"active","key":"unexpected-secret"}],
 			"total":2,"page":%d,"page_size":100,"pages":2}}}`, calls, calls)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":%q}]}}`, text)
@@ -215,7 +215,7 @@ func TestSub2APIMCPRevealRefreshesPanelSession(t *testing.T) {
 			if request.Header.Get("Authorization") != "Bearer panel-rotated" {
 				t.Error("key details did not use refreshed panel authorization")
 			}
-			_, _ = w.Write([]byte(`{"code":0,"data":{"id":9,"group_id":21,"name":"model-check-a1b2","status":"active","key":"panel-key"}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"id":9,"group_id":21,"name":"relaygauge-a1b2","status":"active","key":"panel-key"}}`))
 		default:
 			t.Fatalf("unexpected path: %s", request.URL.Path)
 		}

@@ -333,7 +333,7 @@ test("Sub2API import, shortcut and batch automatically verify both OpenAI groups
           return { results: [] };
         }
         const id = data.group_ids[0];
-        if (path.endsWith("/prepare")) return { create: [{ group_id: id, name: "model-check-" + id }] };
+        if (path.endsWith("/prepare")) return { create: [{ group_id: id, name: "relaygauge-" + id }] };
         assert.ok(path.endsWith("/sync"));
         assert.equal(data.prepared_key.secret, "fixture-" + id);
         assert.ok(data.keys.some(key => key.group_id === id && key.id === data.prepared_key.id));
@@ -607,7 +607,7 @@ test("NexoToken batch uses final model evidence and keeps per-group results", as
       return { results: [{ name: downgraded.name, status: "skipped" }] };
     }
     const [id] = data.group_ids;
-    if (id === downgraded.id) return { create: [{ group_id: id, name: "model-check-fixture" }] };
+    if (id === downgraded.id) return { create: [{ group_id: id, name: "relaygauge-fixture" }] };
     return { results: [{ group_id: id, ok: true, status: "multiplier_changed" }] };
   } });
   const results = await app.run(undefined, nexoTask);
@@ -657,7 +657,7 @@ test("Shuai batch uses the final catalog for groups that stop being syncable dur
         return { results: transitions.flatMap(([name, , status]) => status ? [{ name, status }] : []) };
       }
       const [id] = data.group_ids;
-      if (path.endsWith("prepare") && id !== group.id) return { create: [{ group_id: id, name: "model-check-fixture" }] };
+      if (path.endsWith("prepare") && id !== group.id) return { create: [{ group_id: id, name: "relaygauge-fixture" }] };
       assert.equal(id, group.id);
       return { results: [{ group_id: id, ok: true }] };
     },
@@ -676,7 +676,7 @@ test("Shuai batch retries recovered groups by official ID and reports genuine Ke
   const recovered = { ...group, id: "recovered", official_id: "recovered", name: "官网原名" };
   const initiallyBlocked = { ...group, id: "blocked", official_id: "blocked", name: "恢复资格" };
   const goesEmpty = { ...group, id: "empty", official_id: "empty", name: "后续为空" };
-  const draft = { name: "model-check-fixture" };
+  const draft = { name: "relaygauge-fixture" };
   let keyRevealed = false;
   const startingGroups = [recovered, group, goesEmpty];
   const finalGroups = [{ ...recovered, name: "官网新名" }, initiallyBlocked, group];
@@ -717,7 +717,7 @@ test("Shuai batch preserves the preparation error when it cannot verify the fina
         prepare: () => ({ ok: false, code: "group_prerequisite" }),
         backend(path) {
           assert.ok(path.endsWith("prepare"));
-          return { create: [{ group_id: group.id, name: "model-check-fixture" }] };
+          return { create: [{ group_id: group.id, name: "relaygauge-fixture" }] };
         },
       });
       const results = await app.run(undefined, shuaiTask);
@@ -760,7 +760,7 @@ test("an aborted opening still closes the batch session returned by the extensio
 
 test("creating a key sends its secret only to the backend sync request", async () => {
   const secret = "sk-test-secret";
-  const key = { id: "17", group_id: group.id, name: "model-check-dedicated", usable: true };
+  const key = { id: "17", group_id: group.id, name: "relaygauge-dedicated", usable: true };
   let prepared = false;
   const app = browser({ extension(message) {
     if (message.action === "prepare") {
@@ -1558,7 +1558,7 @@ test("failure to persist a shortcut result never reports a successful completion
 
 test("after an interrupted Key creation, verify the catalog and account before continuing", async () => {
   for (const changed of [false, true]) {
-    const key = { id: "17", group_id: group.id, name: "model-check-dedicated", usable: true };
+    const key = { id: "17", group_id: group.id, name: "relaygauge-dedicated", usable: true };
     let writes = 0, syncs = 0;
     const app = browser({ timers: fastTimers, extension(message) {
       if (message.action === "prepare") {

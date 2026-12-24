@@ -7,7 +7,8 @@ const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "newapi.js"), "utf8");
 const origin = "https://relay.example";
-const dedicated = "model-check-" + "a".repeat(18);
+const dedicated = "relaygauge-" + "a".repeat(18);
+const legacyDedicated = "model-check-" + "b".repeat(18);
 const account = {
   account_id: "browser:newapi:" + createHash("sha256").update("42").digest("hex"),
   official_account_id: "42",
@@ -71,10 +72,10 @@ function browser(handler, { siteOrigin = origin, page = "/keys", legacyID = 42, 
   return { send, calls, lockNames, location, authNotice: data => authNotice({ data }) };
 }
 
-test("legacy uses the website account and only lists signed-in fixed groups", async () => {
+test("legacy account listing recognizes persisted dedicated Key names without exposing secrets", async () => {
   const records = [
     ...Array.from({ length: 100 }, (_, index) => key(index + 1, "ordinary", "text")),
-    key(101, dedicated, "text", "hidden-list-secret"),
+    key(101, legacyDedicated, "text", "hidden-list-secret"),
   ];
   const app = browser((url, options) => {
     if (url.pathname === "/api/user/auth/refresh") return failure(404);
@@ -98,7 +99,7 @@ test("legacy uses the website account and only lists signed-in fixed groups", as
       assert.equal(url.searchParams.get("page_size"), "100");
       return response({ page, page_size: 100, total: 101, items: records.slice((page - 1) * 100, page * 100) });
     }
-    if (url.pathname === "/api/token/101") return response(key(101, dedicated, "text", "selected-only"));
+    if (url.pathname === "/api/token/101") return response(key(101, legacyDedicated, "text", "selected-only"));
     assert.fail(url.pathname);
   }, { page: "/console/token" });
   const listed = await app.send({ action: "list" });
@@ -110,7 +111,7 @@ test("legacy uses the website account and only lists signed-in fixed groups", as
   assert.equal(listed.keys.length, 101);
   assert.equal(JSON.stringify(listed).includes("hidden-list-secret"), false);
   const reused = await app.send({
-    action: "prepare", ...account, group_id: "text", official_id: "text", name: dedicated, key_id: "101", recovery_only: false,
+    action: "prepare", ...account, group_id: "text", official_id: "text", name: legacyDedicated, key_id: "101", recovery_only: false,
   });
   assert.equal(reused.secret, "sk-selected-only");
   assert.equal(app.calls.some(call => call.options.method === "POST" && call.path.startsWith("/api/token/")), false);

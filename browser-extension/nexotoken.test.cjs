@@ -101,7 +101,7 @@ test("rejects invalid verify responses and a token change during verification", 
   assert.deepEqual(await switched.send({}), { ok: false, code: "account_changed", stage: "account" });
 });
 
-test("lists selectable groups with multipliers and only usable single OpenAI Keys", async () => {
+test("lists selectable groups and recognizes persisted legacy dedicated Key names", async () => {
   const apiKey = { id: 7, name: "model-check-fast", channel: "gpt-fast", protocol: "openai", isActive: true,
     accessPolicy: null, expiresAt: null };
   const app = harness({ routes: {
@@ -123,9 +123,9 @@ test("lists selectable groups with multipliers and only usable single OpenAI Key
     "/api/user/apikeys": { success: true, data: [
       apiKey,
       { ...apiKey, id: 8, name: "ordinary", channel: "gpt-fast" },
-      { ...apiKey, id: 9, name: "model-check-disabled", isActive: false },
-      { ...apiKey, id: 10, name: "model-check-multi", accessPolicy: { mode: "groups", groups: ["gpt-fast"] } },
-      { ...apiKey, id: 11, name: "model-check-claude", channel: "claude-only" },
+      { ...apiKey, id: 9, name: "relaygauge-disabled", isActive: false },
+      { ...apiKey, id: 10, name: "relaygauge-multi", accessPolicy: { mode: "groups", groups: ["gpt-fast"] } },
+      { ...apiKey, id: 11, name: "relaygauge-claude", channel: "claude-only" },
     ] },
   } });
   const result = await app.send({});
@@ -133,9 +133,9 @@ test("lists selectable groups with multipliers and only usable single OpenAI Key
     models: [] }, { id: "claude-only", official_id: "claude-only", name: "Claude Only", multiplier: 1, models: [] }]);
   assert.deepEqual(result.keys, [{ id: "7", name: "model-check-fast", group_id: "gpt-fast", usable: true },
     { id: "8", name: "ordinary", group_id: "gpt-fast", usable: false },
-    { id: "9", name: "model-check-disabled", group_id: "gpt-fast", usable: false },
-    { id: "10", name: "model-check-multi", group_id: "gpt-fast", usable: false },
-    { id: "11", name: "model-check-claude", group_id: "claude-only", usable: true }]);
+    { id: "9", name: "relaygauge-disabled", group_id: "gpt-fast", usable: false },
+    { id: "10", name: "relaygauge-multi", group_id: "gpt-fast", usable: false },
+    { id: "11", name: "relaygauge-claude", group_id: "claude-only", usable: true }]);
   assert.deepEqual(result.blocked_groups, []);
   assert.deepEqual(app.calls.map(call => new URL(call.url).pathname), [
     "/api/auth/verify", "/api/user/channel-groups", "/api/models/config", "/api/user/apikeys",
@@ -214,7 +214,7 @@ test("an incomplete or forbidden listing never supplies a catalogue for reconcil
 
 test("reveals only the selected verified key and preserves official security-password errors", async () => {
   const group = { group_key: "gpt-fast", display_name: "GPT Fast", selectable: true };
-  const key = { id: 7, name: "model-check-fast", channel: "gpt-fast", protocol: "openai", isActive: true,
+  const key = { id: 7, name: "relaygauge-fast", channel: "gpt-fast", protocol: "openai", isActive: true,
     accessPolicy: null, expiresAt: null };
   const digest = createHash("sha256").update("42").digest("hex");
   let revealStatus = 200;
@@ -245,7 +245,7 @@ test("reveals only the selected verified key and preserves official security-pas
 test("creates a dedicated single-group OpenAI key once and recovers by the exact group and name", async () => {
   const group = { group_key: "gpt-fast", display_name: "GPT Fast", selectable: true };
   const digest = createHash("sha256").update("42").digest("hex");
-  const keyName = "model-check-0123456789abcdef01234567";
+  const keyName = "relaygauge-0123456789abcdef01234567";
   let keys = [];
   let creates = 0;
   let timeoutAfterCreate = true;
@@ -315,7 +315,7 @@ test("only marketplace needs a uniform quote before preparing a Key", async () =
     "/api/user/channel-groups": { success: true, channels },
     "/api/models/config": catalog,
     "/api/user/apikeys": { success: true, data: [
-      { id: 42, channel: "marketplace", name: "model-check-market", protocol: "openai", isActive: true },
+      { id: 42, channel: "marketplace", name: "relaygauge-market", protocol: "openai", isActive: true },
     ] },
   } });
   for (const values of [[], [1, 2], [null], ["1"], [-1], [1e10], [1e-9], [1, undefined]]) {
@@ -491,7 +491,7 @@ test("NexoToken write requests sign their exact JSON body", async () => {
   const { privateKey, publicKey } = await deviceSigningKeys();
   const { storage } = deviceFixture(42, "ac56be57-5078-4448-b9fe-f47b7a30194", privateKey);
   const group = { group_key: "gpt-fast", display_name: "GPT Fast", selectable: true };
-  const keyName = "model-check-0123456789abcdef01234567";
+  const keyName = "relaygauge-0123456789abcdef01234567";
   let keys = [];
   const app = harness({ token, indexedDB: storage, routes: {
     "/api/auth/devices/challenge": challengeRoute(),

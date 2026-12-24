@@ -6,7 +6,7 @@
   globalThis.relaygaugeShuaiInstalled = true;
 
   const accountPattern = /^browser:shuai:[a-f0-9]{64}$/;
-  const keyName = /^model-check-[A-Za-z0-9]+$/;
+  const keyName = /^(?:relaygauge|model-check)-[A-Za-z0-9]+$/;
   const pageSize = 100;
   const groupCacheTTL = 60000;
   const authChannel = new BroadcastChannel("hlool-auth-session");

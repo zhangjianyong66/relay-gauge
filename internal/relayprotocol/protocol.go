@@ -18,12 +18,19 @@ import (
 	"relaygauge/internal/relaytransport"
 )
 
-const DedicatedKeyPrefix = "model-check-"
+const (
+	DedicatedKeyPrefix = "relaygauge-"
+	// LegacyDedicatedKeyPrefix remains readable because these names are persisted by upstream sites.
+	LegacyDedicatedKeyPrefix = "model-check-"
+)
 
 func IsDedicatedKey(name string) bool {
 	suffix, ok := strings.CutPrefix(name, DedicatedKeyPrefix)
 	if !ok || suffix == "" {
-		return false
+		suffix, ok = strings.CutPrefix(name, LegacyDedicatedKeyPrefix)
+		if !ok || suffix == "" {
+			return false
+		}
 	}
 	for _, char := range suffix {
 		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9') {

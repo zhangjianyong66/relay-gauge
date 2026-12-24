@@ -17,9 +17,9 @@ func TestBrowserRelaySnapshotValidation(t *testing.T) {
 		AccountID: "browser:aff:" + strings.Repeat("a", 64), StationName: "测试站",
 		Groups: []browserRelayGroup{{ID: "分组 甲", Name: "分组 甲", Multiplier: &multiplier}},
 		Keys: []browserRelayKey{
-			{ID: "11", Name: "model-check-example", GroupID: "分组 甲"},
+			{ID: "11", Name: "relaygauge-example", GroupID: "分组 甲"},
 			{ID: "12", Name: "常规 Key", GroupID: "分组 甲"},
-			{ID: "13", Name: "model-check-detached", GroupID: "其他组"},
+			{ID: "13", Name: "relaygauge-detached", GroupID: "其他组"},
 		},
 	}
 	keys, err := input.validate()
@@ -82,9 +82,9 @@ func TestShuaiSnapshotRequiresMatchingAccountAndPreparedKey(t *testing.T) {
 	input := browserRelayRequest{
 		SiteID: "shuai", AccountID: shuaiBrowserAccountID("27"), OfficialAccountID: "27", StationName: "SHUAI API",
 		Groups:      []browserRelayGroup{{ID: "GPT-fixed", OfficialID: "GPT-fixed", Name: "官网显示名称", Multiplier: &ratio}},
-		Keys:        []browserRelayKey{{ID: "12", Name: "model-check-fixture", GroupID: "GPT-fixed", Usable: &usable}},
+		Keys:        []browserRelayKey{{ID: "12", Name: "relaygauge-fixture", GroupID: "GPT-fixed", Usable: &usable}},
 		GroupIDs:    []string{"GPT-fixed"},
-		PreparedKey: &browserRelayPreparedKey{ID: "12", Name: "model-check-fixture", GroupID: "GPT-fixed", Secret: "fixture-only"},
+		PreparedKey: &browserRelayPreparedKey{ID: "12", Name: "relaygauge-fixture", GroupID: "GPT-fixed", Secret: "fixture-only"},
 	}
 	if _, err := input.validate(); err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestBrowserRelayPendingAndLocalBindingMySQL(t *testing.T) {
 			{ID: "分组乙", Name: "分组乙", Multiplier: &multiplier},
 			{ID: "gpt-原生绘画", Name: "gpt-原生绘画", Multiplier: &multiplier},
 		},
-		Keys: []browserRelayKey{{ID: "20", Name: "model-check-old", GroupID: "分组乙"}},
+		Keys: []browserRelayKey{{ID: "20", Name: "relaygauge-old", GroupID: "分组乙"}},
 	}
 	call := func(action string) browserRelayResponse {
 		t.Helper()

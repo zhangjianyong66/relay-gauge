@@ -140,9 +140,9 @@ func TestRelayImportWorkflowMySQL(t *testing.T) {
 		keys: map[string][]relayprotocol.Key{
 			"11": {
 				{ID: "production-key", GroupID: "11", Name: "production", Usable: true},
-				{ID: "obsolete-key", GroupID: "11", Name: "model-check", Usable: true},
+				{ID: "obsolete-key", GroupID: "11", Name: "relaygauge", Usable: true},
 			},
-			"22": {{ID: "owned-key", GroupID: "22", Name: "model-check-local", Usable: true}},
+			"22": {{ID: "owned-key", GroupID: "22", Name: "relaygauge-local", Usable: true}},
 		},
 		models: map[string][]string{
 			"fixture-secret-new-key":   {"gpt-5-mini"},

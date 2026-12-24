@@ -143,7 +143,7 @@ func (api *NexoTokenAccess) Groups(ctx context.Context, s *Session) ([]Group, er
 
 const nexoKeys = "/api/user/apikeys"
 
-var nexoGenerated = regexp.MustCompile(`^model-check-[0-9a-f]{24}$`)
+var nexoGenerated = regexp.MustCompile(`^(?:relaygauge|model-check)-[0-9a-f]{24}$`)
 var nexoSecret = regexp.MustCompile(`^sk-[A-Za-z0-9_-]{1,256}$`)
 
 func (api *NexoTokenAccess) Keys(ctx context.Context, s *Session, _ string) ([]Key, error) {

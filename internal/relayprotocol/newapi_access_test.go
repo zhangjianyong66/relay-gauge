@@ -10,7 +10,7 @@ import (
 )
 
 func TestPersonalRevealBatch(t *testing.T) {
-	keys := []Key{{ID: "2", Name: "model-check-a", GroupID: "a", Usable: true}, {ID: "3", Name: "model-check-b", GroupID: "b", Usable: true}}
+	keys := []Key{{ID: "2", Name: "relaygauge-a", GroupID: "a", Usable: true}, {ID: "3", Name: "relaygauge-b", GroupID: "b", Usable: true}}
 	session := PersonalSession("nap_fixture")
 	for _, test := range []struct {
 		name   string

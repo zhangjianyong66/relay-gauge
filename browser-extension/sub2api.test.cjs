@@ -105,7 +105,7 @@ test("records HTTP status once for early failures in Sub2API and Neko requests",
   assert.equal(logged[0].result, "login_required");
 });
 
-test("lists eligible fixed groups after reading all key pages and exposes only metadata", async () => {
+test("lists eligible fixed groups, preserves legacy Key names, and exposes only metadata", async () => {
   const { send, calls } = harness({
     "GET /api/v1/keys": ({ query }) => Number(query.get("page")) === 1
       ? page(Array.from({ length: 100 }, (_, i) => ({ ...record, id: i + 100, group_id: null })), 1, 101)

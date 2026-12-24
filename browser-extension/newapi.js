@@ -10,8 +10,8 @@
   const linkAGI = origin === "https://api.linktoagi.com";
   const tokenPath = "/api/token/";
   const refreshPath = "/api/user/auth/refresh";
-  const dedicatedName = /^model-check-[A-Za-z0-9]{1,98}$/;
-  const operationName = /^model-check-(?:[a-f0-9]{18}|[a-f0-9]{24})$/;
+  const dedicatedName = /^(?:relaygauge|model-check)-[A-Za-z0-9]{1,98}$/;
+  const operationName = /^(?:relaygauge|model-check)-(?:[a-f0-9]{18}|[a-f0-9]{24})$/;
   const pageSize = 100;
   const groupCacheTTL = 60000;
   const authChannel = new BroadcastChannel("new-api:auth-session");

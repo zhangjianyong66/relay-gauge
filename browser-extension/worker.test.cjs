@@ -258,7 +258,7 @@ test("debug storage read and write failures leave listing and Key preparation us
   app.failDebugStorage("set");
   const prepared = await app.send("prepare", {
     ...session, ...account, group_id: group.id, official_id: group.official_id,
-    name: "model-check-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
+    name: "relaygauge-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
   });
   assert.equal(prepared.ok, true);
   assert.equal(app.messages.at(-1).message.action, "prepare");
@@ -293,7 +293,7 @@ test("the same import ID is used after the service worker restarts and across Ke
   assert.notEqual(resumed.session, opened.session);
   assert.equal((await app.send("prepare", {
     ...session, session: resumed.session, ...account, group_id: group.id, official_id: group.official_id,
-    name: "model-check-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
+    name: "relaygauge-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
   })).ok, true);
   assert.equal(app.messages.at(-1).message.operation_id, operationID);
   await app.settle();
@@ -375,7 +375,7 @@ test("Sub2API reports explicit model exclusions only to compatible clients and r
     const listed = await app.send("list", { ...request, sub2api_model_evidence: true });
     assert.deepEqual(listed.blocked_groups, [blocked]);
     assert.deepEqual(listed.groups, [{ ...candidate, multiplier: 1 }]);
-    const prepare = { ...request, ...identity, name: "model-check-" + "c".repeat(24) };
+    const prepare = { ...request, ...identity, name: "relaygauge-" + "c".repeat(24) };
     assert.equal((await app.send("prepare", { ...prepare, group_id: "11", official_id: "11" })).code, "invalid_request");
     app.setPrepare(() => ({ ok: true, key: { id: "5", group_id: "2", name: prepare.name, usable: true }, secret: "fixture-group-key" }));
     assert.equal((await app.send("prepare", { ...prepare, group_id: "2", official_id: "2" })).ok, true);
@@ -410,13 +410,13 @@ test("NexoToken is a fixed official site and its signed-in account is bound by t
   const groupSnapshot = { ...verified,
     groups: [{ id: "gpt-fast", official_id: "gpt-fast", name: "GPT Fast", multiplier: 0.25, models: ["gpt-6.2-astra"] }],
     present_groups: [{ id: "gpt-fast", official_id: "gpt-fast", name: "GPT Fast" }],
-    keys: [{ id: "7", name: "model-check-fast", group_id: "gpt-fast", usable: true }],
+    keys: [{ id: "7", name: "relaygauge-fast", group_id: "gpt-fast", usable: true }],
   };
   withGroups.setList(groupSnapshot);
   assert.equal((await withGroups.send("list", { ...nexotoken, session: groupOpened.session })).ok, true);
   const saved = [...withGroups.sessionStorage.values()].find(value => value.siteID === "nexotoken");
   assert.deepEqual(JSON.parse(JSON.stringify(saved.groups)), [{ id: "gpt-fast", official_id: "gpt-fast" }]);
-  assert.deepEqual(JSON.parse(JSON.stringify(saved.keys)), [{ id: "7", name: "model-check-fast", group_id: "gpt-fast" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.keys)), [{ id: "7", name: "relaygauge-fast", group_id: "gpt-fast" }]);
 });
 
 test("NexoToken shortcut and batch require access and forward only a complete group directory", async () => {
@@ -445,6 +445,22 @@ test("NexoToken shortcut and batch require access and forward only a complete gr
     app.denyKnownSite();
     assert.deepEqual(await app.send("list", request), { ok: false, code: "permission_required" });
     assert.equal(app.messages.length, reads);
+  }
+});
+
+test("extension recognizes existing legacy dedicated Key names while accepting new RelayGauge names", async () => {
+  for (const name of ["relaygauge-" + "a".repeat(24), "model-check-" + "b".repeat(24)]) {
+    const app = browser();
+    const opened = await app.send("open", nexotoken);
+    app.openedTabs.at(-1).status = "complete";
+    const siteAccount = { account_id: "browser:nexotoken:" + "c".repeat(64), official_account_id: "42" };
+    const siteGroup = { id: "gpt-fast", official_id: "gpt-fast", name: "GPT Fast" };
+    app.setList({ ok: true, ...siteAccount, catalog_complete: true, present_groups: [siteGroup],
+      groups: [{ ...siteGroup, multiplier: 1, models: ["gpt-5"] }],
+      keys: [{ id: "17", name, group_id: siteGroup.id, usable: true }] });
+    const listed = await app.send("list", { ...nexotoken, session: opened.session, expected_account_id: siteAccount.account_id });
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.keys, [{ id: "17", name, group_id: siteGroup.id, usable: true }]);
   }
 });
 
@@ -496,7 +512,7 @@ test("batch session, null rate and Key preparation leave the ordinary import ses
   assert.equal(Object.hasOwn(listed, "secret"), false);
 
   const draft = { ...account, group_id: group.id, official_id: group.official_id,
-    name: "model-check-" + "a".repeat(24), secret: "sk-" + "b".repeat(64) };
+    name: "relaygauge-" + "a".repeat(24), secret: "sk-" + "b".repeat(64) };
   const prepared = await app.send("prepare", { ...batch, ...draft });
   assert.deepEqual(prepared, {
     ok: true, key: { id: "6", name: draft.name, group_id: group.id, usable: true },
@@ -604,7 +620,7 @@ test("parallel sites keep separate tabs, locks, accounts, groups and dedicated K
   assert.equal(listed.account_id, shuaiAccount.account_id);
   assert.deepEqual(listed.present_groups, [shuaiGroup]);
   const draft = { ...shuaiAccount, group_id: shuaiGroup.id, official_id: shuaiGroup.official_id,
-    name: "model-check-" + "d".repeat(24) };
+    name: "relaygauge-" + "d".repeat(24) };
   assert.deepEqual(await app.send("prepare", { ...fastBatch, ...draft, ...account }), { ok: false, code: "invalid_request" });
   assert.deepEqual(await app.send("prepare", { ...fastBatch, ...draft, official_id: group.official_id }),
     { ok: false, code: "invalid_request" });
@@ -650,7 +666,7 @@ test("parallel cleanup closes every old tab and rejects a prepare reply after re
   const ready = new Promise(resolve => { started = resolve; });
   app.setPrepare(() => new Promise(resolve => { reply = resolve; started(); }));
   const draft = { ...shuaiAccount, group_id: shuaiGroup.id, official_id: shuaiGroup.official_id,
-    name: "model-check-" + "d".repeat(24) };
+    name: "relaygauge-" + "d".repeat(24) };
   const preparing = app.send("prepare", { ...firstBatch, ...draft });
   await ready;
 
@@ -877,6 +893,6 @@ test("NexoToken marketplace skip is scoped and never authorizes Key preparation"
     if (result.ok) assert.deepEqual(result.blocked_groups, [blocked]);
   }
   const prepared = await app.send("prepare", { ...request, ...account, group_id: "marketplace",
-    official_id: "marketplace", name: "model-check-" + "a".repeat(24) });
+    official_id: "marketplace", name: "relaygauge-" + "a".repeat(24) });
   assert.equal(prepared.code, "invalid_request");
 });

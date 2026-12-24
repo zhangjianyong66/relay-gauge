@@ -19,14 +19,14 @@ func TestRelayGroupErrorReportsProxyFailure(t *testing.T) {
 
 func TestRelayKeyChoicesScopeToExactGroupAndDedicatedName(t *testing.T) {
 	keys := []relayprotocol.Key{
-		{ID: "wrong-group", Name: "model-check-k7p4x9", GroupID: "other", Usable: true},
+		{ID: "wrong-group", Name: "relaygauge-k7p4x9", GroupID: "other", Usable: true},
 		{ID: "wrong-name", Name: "daily-use", GroupID: "target", Usable: true},
-		{ID: "obsolete", Name: "model-check", GroupID: "target", Usable: true},
-		{ID: "no-suffix", Name: "model-check-", GroupID: "target", Usable: true},
-		{ID: "bad-suffix", Name: "model-check-?1", GroupID: "target", Usable: true},
-		{ID: "inactive", Name: "model-check-expired", GroupID: "target", UnavailableReason: "Key 已过期。"},
-		{ID: "previous", Name: "model-check-previous", GroupID: "target", Usable: true},
-		{ID: "another", Name: "model-check-k7p4x9", GroupID: "target", Usable: true},
+		{ID: "obsolete", Name: "relaygauge", GroupID: "target", Usable: true},
+		{ID: "no-suffix", Name: "relaygauge-", GroupID: "target", Usable: true},
+		{ID: "bad-suffix", Name: "relaygauge-?1", GroupID: "target", Usable: true},
+		{ID: "inactive", Name: "relaygauge-expired", GroupID: "target", UnavailableReason: "Key 已过期。"},
+		{ID: "previous", Name: "relaygauge-previous", GroupID: "target", Usable: true},
+		{ID: "another", Name: "relaygauge-k7p4x9", GroupID: "target", Usable: true},
 	}
 	matching := relayMatchingKeys(keys, "target")
 	if len(matching) != 3 {

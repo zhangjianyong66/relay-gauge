@@ -657,7 +657,7 @@ func TestRelaySyncParallelBrowserAndManagementSlotsMySQL(t *testing.T) {
 		}
 		return &relaySyncTestProtocol{
 			relayScenario: &relayScenario{t: t, groups: []relayprotocol.Group{{ID: "22", Name: "基础组", Multiplier: 2}},
-				keys:   map[string][]relayprotocol.Key{"22": {{ID: "owned-key", GroupID: "22", Name: "model-check-local", Usable: true}}},
+				keys:   map[string][]relayprotocol.Key{"22": {{ID: "owned-key", GroupID: "22", Name: "relaygauge-local", Usable: true}}},
 				models: map[string][]string{"fixture-secret-owned-key": {"gpt-5-mini"}}},
 			started: managedStarted, release: managedRelease, done: t.Context().Done(),
 		}, nil

@@ -66,6 +66,9 @@ func TestNexoTokenDedicatedKeys(t *testing.T) {
 	if got, err := api.Reveal(ctx, s, "fast", "2"); err != nil || got != "sk-fixture" {
 		t.Fatal("readback failed", err)
 	}
+	if k, err := api.Create(ctx, s, "other", "relaygauge-0123456789abcdef01234567", ""); err != nil || k.ID != "3" {
+		t.Fatal(k.ID, err)
+	}
 	if k, err := api.Create(ctx, s, "other", "model-check-0123456789abcdef01234567", ""); err != nil || k.ID != "3" {
 		t.Fatal(k.ID, err)
 	}

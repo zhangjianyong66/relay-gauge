@@ -48,8 +48,8 @@ func TestNexoTokenBrowserSyncMySQL(t *testing.T) {
 				{ID: "gpt-old", OfficialID: "gpt-old", Name: "同名组", Multiplier: &originalRate, Models: []string{"gpt-5"}},
 			}
 			keys := []browserRelayKey{
-				{ID: "101", Name: "model-check-base", GroupID: "marketplace", Usable: &usable},
-				{ID: "102", Name: "model-check-old", GroupID: "gpt-old", Usable: &usable},
+				{ID: "101", Name: "relaygauge-base", GroupID: "marketplace", Usable: &usable},
+				{ID: "102", Name: "relaygauge-old", GroupID: "gpt-old", Usable: &usable},
 			}
 			input := browserRelayRequest{
 				SiteID: "nexotoken", AccountID: browserAccountID("nexotoken", "42"), OfficialAccountID: "42",
@@ -352,7 +352,7 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 		},
 		BlockedGroups: []browserRelayBlockedGroup{{ID: "blocked", Name: "待确认改名", Code: "group_unavailable"}},
 		Groups:        []browserRelayGroup{{ID: "base", OfficialID: "base", Name: "基础组"}},
-		Keys:          []browserRelayKey{{ID: "101", Name: "model-check-base", GroupID: "base"}},
+		Keys:          []browserRelayKey{{ID: "101", Name: "relaygauge-base", GroupID: "base"}},
 	}
 	call := func(action string) browserRelayResponse {
 		t.Helper()
@@ -420,7 +420,7 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 	if withoutReveal := call("sync").Results[0]; withoutReveal.OK || withoutReveal.Code != "key_required" {
 		t.Fatalf("batch synchronized without rereading the dedicated Key: %+v", withoutReveal)
 	}
-	input.PreparedKey = &browserRelayPreparedKey{ID: "101", Name: "model-check-base", GroupID: "base", Secret: "base-rotated-fixture"}
+	input.PreparedKey = &browserRelayPreparedKey{ID: "101", Name: "relaygauge-base", GroupID: "base", Secret: "base-rotated-fixture"}
 	result := call("sync").Results[0]
 	if !result.OK || result.LocalGroupID != base.ID || result.Status != "updated" || !result.CurrentModelMissing ||
 		!strings.Contains(result.Warning, "原倍率") || !strings.Contains(result.Warning, "gpt-4.1") {
@@ -464,9 +464,9 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 	}
 	input.PresentGroups = append(input.PresentGroups, browserRelayPresentGroup{ID: "removed", OfficialID: "removed", Name: "恢复并改名"})
 	input.Groups = append(input.Groups, browserRelayGroup{ID: "removed", OfficialID: "removed", Name: "恢复并改名", Multiplier: &rate})
-	input.Keys = append(input.Keys, browserRelayKey{ID: "102", Name: "model-check-removed", GroupID: "removed"})
+	input.Keys = append(input.Keys, browserRelayKey{ID: "102", Name: "relaygauge-removed", GroupID: "removed"})
 	input.GroupIDs = []string{"removed"}
-	input.PreparedKey = &browserRelayPreparedKey{ID: "102", Name: "model-check-removed", GroupID: "removed", Secret: "removed-fixture"}
+	input.PreparedKey = &browserRelayPreparedKey{ID: "102", Name: "relaygauge-removed", GroupID: "removed", Secret: "removed-fixture"}
 	if recovered := call("sync").Results[0]; !recovered.OK || recovered.LocalGroupID != removed.ID || recovered.CurrentModelMissing {
 		t.Fatalf("restored group did not reuse the original configuration: %+v", recovered)
 	}
@@ -479,8 +479,8 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 	input.PresentGroups = append(input.PresentGroups, browserRelayPresentGroup{ID: "new", OfficialID: "new", Name: "新增分组"})
 	input.Groups = append(input.Groups, browserRelayGroup{ID: "new", OfficialID: "new", Name: "新增分组"})
 	input.GroupIDs, input.PreparedKey = []string{"new"}, nil
-	input.Keys = append(input.Keys, browserRelayKey{ID: "104", Name: "model-check-one", GroupID: "new"},
-		browserRelayKey{ID: "105", Name: "model-check-two", GroupID: "new"})
+	input.Keys = append(input.Keys, browserRelayKey{ID: "104", Name: "relaygauge-one", GroupID: "new"},
+		browserRelayKey{ID: "105", Name: "relaygauge-two", GroupID: "new"})
 	if plan := call("prepare"); len(plan.Create) != 0 || !strings.Contains(plan.Results[0].Message, "多把") {
 		t.Fatalf("unbound group accepted multiple possible dedicated Keys: %+v", plan)
 	}
@@ -520,9 +520,9 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 	manual := station.Groups[0]
 	input.PresentGroups = append(input.PresentGroups, browserRelayPresentGroup{ID: "manual", OfficialID: "manual", Name: manual.Name})
 	input.Groups = append(input.Groups, browserRelayGroup{ID: "manual", OfficialID: "manual", Name: manual.Name})
-	input.Keys = append(input.Keys, browserRelayKey{ID: "107", Name: "model-check-manual", GroupID: "manual"})
+	input.Keys = append(input.Keys, browserRelayKey{ID: "107", Name: "relaygauge-manual", GroupID: "manual"})
 	input.GroupIDs = []string{"manual"}
-	input.PreparedKey = &browserRelayPreparedKey{ID: "107", Name: "model-check-manual", GroupID: "manual", Secret: "manual-site-fixture"}
+	input.PreparedKey = &browserRelayPreparedKey{ID: "107", Name: "relaygauge-manual", GroupID: "manual", Secret: "manual-site-fixture"}
 	if matched := call("sync").Results[0]; !matched.OK || matched.LocalGroupID != manual.ID || matched.NewValue != "1×" {
 		t.Fatalf("batch did not match the manual group: %+v", matched)
 	}

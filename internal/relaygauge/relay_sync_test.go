@@ -76,7 +76,7 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 		releases[i] = make(chan struct{})
 		protocols[panel] = &relaySyncTestProtocol{
 			relayScenario: &relayScenario{t: t, groups: []relayprotocol.Group{{ID: "22", Name: groupName, Multiplier: 2}},
-				keys:   map[string][]relayprotocol.Key{"22": {{ID: "owned-key", GroupID: "22", Name: "model-check-local", Usable: true}}},
+				keys:   map[string][]relayprotocol.Key{"22": {{ID: "owned-key", GroupID: "22", Name: "relaygauge-local", Usable: true}}},
 				models: map[string][]string{"fixture-secret-owned-key": {"gpt-5-mini"}}},
 			started: started, release: releases[i], done: t.Context().Done(), index: i,
 		}

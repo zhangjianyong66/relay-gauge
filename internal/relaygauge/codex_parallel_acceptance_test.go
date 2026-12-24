@@ -84,7 +84,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 			t:      t,
 			groups: []relayprotocol.Group{{ID: group.remoteID, Name: group.name, Multiplier: 1}},
 			keys: map[string][]relayprotocol.Key{
-				group.remoteID: {{ID: group.after, GroupID: group.remoteID, Name: "model-check-local", Usable: true}},
+				group.remoteID: {{ID: group.after, GroupID: group.remoteID, Name: "relaygauge-local", Usable: true}},
 			},
 			models: map[string][]string{"fixture-secret-" + group.after: group.models},
 		}

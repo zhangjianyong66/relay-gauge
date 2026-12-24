@@ -81,13 +81,19 @@ type relayKeyOperation struct {
 	APIKey      string
 }
 
-// New operation IDs store the random part of the name so retries can recover
-// the exact creation attempt. Older IDs belong to the fixed-name workflow.
-const relayNamedOperationPrefix = "named-"
+// Current IDs namespace new Key names. Historical IDs retain their original
+// remote Key prefix so an interrupted creation can be recovered without duplicating it.
+const (
+	relayNamedOperationPrefix       = "relaygauge-named-"
+	legacyRelayNamedOperationPrefix = "named-"
+)
 
 func (operation relayKeyOperation) dedicatedName() string {
 	if suffix, ok := strings.CutPrefix(operation.ID, relayNamedOperationPrefix); ok {
 		return relayprotocol.DedicatedKeyPrefix + suffix
+	}
+	if suffix, ok := strings.CutPrefix(operation.ID, legacyRelayNamedOperationPrefix); ok {
+		return relayprotocol.LegacyDedicatedKeyPrefix + suffix
 	}
 	return ""
 }
