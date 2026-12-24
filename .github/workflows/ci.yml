@@ -241,7 +241,13 @@ jobs:
           elif ready == "false":
               overall = "等待更新"
           else:
-              overall = "成功" if all(value == "success" for value in results.values()) else "失败"
+              job_results = (
+                  os.environ["SECURITY_RESULT"],
+                  os.environ["QUICK_RESULT"],
+                  os.environ["FULL_RESULT"],
+                  os.environ["BROWSER_RESULT"],
+              )
+              overall = "成功" if all(value == "success" for value in job_results) else "失败"
           details = "\n".join(f"{name}：{value}" for name, value in results.items())
           text = (
               f"GitHub Actions CI {overall}\n"
