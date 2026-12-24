@@ -19,15 +19,18 @@ import (
 	"sync"
 	"time"
 
+	"relaygauge/internal/logging"
 	"relaygauge/internal/openai"
 	"relaygauge/internal/relayprotocol"
 	"relaygauge/internal/validation"
 )
 
 const (
-	workerCount   = 4
-	storeTimeout  = 20 * time.Second
-	leaseInterval = 30 * time.Second
+	workerCount        = 4
+	storeTimeout       = 20 * time.Second
+	leaseInterval      = 30 * time.Second
+	leaseProbeAttempts = 3
+	leaseProbeTimeout  = 3 * time.Second
 	// Legacy API keys only admit printable ASCII, so the marker cannot match one.
 	encryptedKey       = "[已加密]"
 	keyVersion         = 1
@@ -147,6 +150,8 @@ type store struct {
 	instanceID     string
 	node           string
 	leaseLost      chan struct{}
+	leaseCheck     func(context.Context, *sql.Conn, string) (sql.NullBool, error)
+	discardLease   func(*sql.Conn)
 	ctx            context.Context
 	cancel         context.CancelFunc
 
@@ -1229,18 +1234,67 @@ func (s *store) checkLeaseLocked() {
 	if s.conn == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
-	defer cancel()
-	var owned sql.NullBool
-	err := s.conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?) = CONNECTION_ID()", instanceLockPrefix+s.instanceID).Scan(&owned)
-	if err != nil || !owned.Valid || !owned.Bool {
-		discardConnection(s.conn)
-		s.conn = nil
-		if s.cancel != nil {
-			s.cancel()
+	probe := s.leaseCheck
+	if probe == nil {
+		probe = func(ctx context.Context, conn *sql.Conn, lockName string) (sql.NullBool, error) {
+			var owned sql.NullBool
+			err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?) = CONNECTION_ID()", lockName).Scan(&owned)
+			return owned, err
 		}
-		close(s.leaseLost)
 	}
+	lockName := instanceLockPrefix + s.instanceID
+	var lastErr error
+	for attempt := 1; attempt <= leaseProbeAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), leaseProbeTimeout)
+		owned, err := probe(ctx, s.conn, lockName)
+		cancel()
+		if err == nil {
+			if owned.Valid && owned.Bool {
+				if attempt > 1 {
+					slog.Info("instance.lease_probe_recovered", "event", "instance.lease_probe_recovered", "attempts", attempt)
+				}
+				return
+			}
+			s.loseLeaseLocked("lock_not_owned", nil, attempt)
+			return
+		}
+		lastErr = err
+		if attempt == leaseProbeAttempts {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+		if s.ctx != nil {
+			select {
+			case <-s.ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return
+			case <-timer.C:
+			}
+		} else {
+			<-timer.C
+		}
+	}
+	s.loseLeaseLocked("probe_failed", lastErr, leaseProbeAttempts)
+}
+
+func (s *store) loseLeaseLocked(reason string, err error, attempts int) {
+	attrs := []any{"event", "instance.lease_lost", "reason", reason, "attempts", attempts}
+	if err != nil {
+		attrs = append(attrs, logging.ErrorAttrs(err)...)
+	}
+	slog.Error("instance.lease_lost", attrs...)
+	if s.discardLease != nil {
+		s.discardLease(s.conn)
+	} else {
+		discardConnection(s.conn)
+	}
+	s.conn = nil
+	if s.cancel != nil {
+		s.cancel()
+	}
+	close(s.leaseLost)
 }
 
 func (s *store) close() {
