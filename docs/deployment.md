@@ -184,7 +184,7 @@ Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由
 
 如需一个扩展包支持多个工作台，在**运行工作台的进程**中设置 `RELAYGAUGE_EXTENSION_WORKSPACE_ORIGINS`（逗号分隔，包含协议和必要的端口，不允许通配符）。使用 systemd 时应在私有服务配置中设置，部署客户端的环境不会自动传给服务。变更后需重新下载并加载扩展，生成的 ZIP 包含配置的工作台地址，不应作为公开发布附件。
 
-在 HTTPS 反向代理后运行时添加 `-secure-cookie`，并让反向代理保留 `Host`、覆盖 `X-Real-IP`。
+在 HTTPS 反向代理后运行时添加 `-secure-cookie`，并让反向代理保留 `Host`、覆盖 `X-Real-IP`。通过 FRP 将本机 HTTP 服务接到 ECS2 Nginx 时，浏览器发送的 HTTPS `Origin` 会随请求经过隧道；本机服务仍需带 `-secure-cookie` 才能按 HTTPS 校验来源并设置安全 Cookie。部署前可用 `systemctl --user show relaygauge.service --property=ExecStart --value` 核对生效参数；本机部署脚本会拒绝缺少该标志的服务单元。ECS2 Nginx 站点应保留 `proxy_set_header Host $host;`。
 
 ## 部署配置与权限
 

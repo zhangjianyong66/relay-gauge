@@ -337,6 +337,22 @@ func TestProxyLoginRateLimit(t *testing.T) {
 	}
 }
 
+func TestWebLoginBehindHTTPSReverseProxy(t *testing.T) {
+	handler := newTestHandler(t, nil, "", true)
+	login := newWebJSON("http://example.com/api/login", `{"password":""}`)
+	login.Header.Set("Origin", "https://example.com")
+	cookie := webLoginCookie(t, callWeb(handler, login, nil))
+	if !cookie.Secure {
+		t.Fatal("login behind an HTTPS reverse proxy must set a Secure cookie")
+	}
+
+	crossOrigin := newWebJSON("http://example.com/api/login", `{"password":""}`)
+	crossOrigin.Header.Set("Origin", "https://other.example")
+	if response := callWeb(handler, crossOrigin, nil); response.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin login = %d, want %d", response.Code, http.StatusForbidden)
+	}
+}
+
 func TestWebRejectsInvalidRequests(t *testing.T) {
 	handler := newTestHandler(t, nil, "test password", false)
 	for _, tc := range []struct {

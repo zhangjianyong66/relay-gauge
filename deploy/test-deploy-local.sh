@@ -21,7 +21,12 @@ cat >"$fixture/systemctl" <<'MOCK'
 set -eu
 cd "$fixture"
 case "$*" in
-  *ExecStart*) echo "path=$fixture/relaygauge ; argv[]=relaygauge -config-dir $fixture ;" ;;
+  *ExecStart*)
+    if [[ -e $fixture/missing-secure-cookie ]]; then
+      echo "path=$fixture/relaygauge ; argv[]=relaygauge -config-dir $fixture ;"
+    else
+      echo "path=$fixture/relaygauge ; argv[]=relaygauge -config-dir $fixture -secure-cookie ;"
+    fi ;;
   *ActiveState*) cat state ;;
   *MainPID*) if [[ -s pid ]]; then cat pid; else echo 0; fi ;;
   *is-active*fixture-db-tunnel.service*) exit 0 ;;
@@ -63,6 +68,10 @@ run() {
   if [[ $status != "$1" ]]; then cat "$fixture/log"; exit 1; fi
 }
 echo inactive >"$fixture/state"
+touch "$fixture/missing-secure-cookie"
+run 1 --check
+grep -Fq -- '-secure-cookie' "$fixture/log"
+rm "$fixture/missing-secure-cookie"
 run 1 --check
 echo active >"$fixture/state"
 run 1 --deploy

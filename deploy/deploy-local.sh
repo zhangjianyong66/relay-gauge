@@ -28,6 +28,8 @@ for tool in systemctl curl flock sha256sum awk ss pgrep install date mkdir mktem
 done
 
 exec_start=$(systemctl --user show "$service" --property=ExecStart --value) || fail "无法读取 $service 配置。"
+[[ $exec_start =~ (^|[[:space:]])-secure-cookie([;[:space:]]|$) ]] ||
+  fail "$service 缺少 -secure-cookie；经 HTTPS 反向代理访问时请修复服务单元，执行 daemon-reload 并重启服务。"
 target=${exec_start#*path=}
 target=${target%%[[:space:]]*}
 [[ $target == */relaygauge && -f $target && -x $target && ! -L $target ]] ||
