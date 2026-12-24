@@ -11,7 +11,7 @@ function helpers(overrides = {}) {
       "return { open, leave, confirmRisk, protocol, metric, compare };",
       "return { confirmRisk, protocol, compare, queue, selected, toggle, filters, filtered, setData, expired, start, metric };",
     ) + "\nproxyUI",
-    { element() {}, ...overrides },
+    { element() {}, byId: () => ({ addEventListener() {} }), ...overrides },
   );
 }
 test("proxy management separates station settings and node tests", () => {
@@ -26,6 +26,10 @@ test("proxy management separates station settings and node tests", () => {
     "Asia/Shanghai",
   ])
     assert.ok(source.includes(word), word);
+});
+test("proxy page action buttons open the add form and refresh the list", () => {
+  assert.match(source, /byId\("proxy-add"\)\.addEventListener\("click", \(\) => edit\(\)\)/);
+  assert.match(source, /byId\("proxy-management-refresh"\)\.addEventListener\("click", \(\) => void open\(\)\)/);
 });
 test("selection spans pages, excludes unavailable nodes and reconciles refresh", () => {
   const h = helpers();
