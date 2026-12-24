@@ -1,12 +1,14 @@
 """ModelCheck 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
 
 import argparse
+from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
 from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
@@ -24,6 +26,30 @@ FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.
 OPTIONAL = frozenset(OPTIONAL_TESTS)
 ADMIN = "modelcheck_test_admin"
 WORKSPACE = "TestLocalWorkspaceMySQL"
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+@contextmanager
+def measured_stage(report, name):
+    stage = {"name": name, "started_at": timestamp(), "status": "running"}
+    stage_started = time.monotonic()
+    report.setdefault("stages", []).append(stage)
+    try:
+        yield
+    except KeyboardInterrupt:
+        stage["status"] = "interrupted"
+        raise
+    except BaseException:
+        stage["status"] = "fail"
+        raise
+    else:
+        stage["status"] = "pass"
+    finally:
+        stage["finished_at"] = timestamp()
+        stage["duration_seconds"] = round(time.monotonic() - stage_started, 3)
 
 
 def git_changed_files(base):
@@ -243,7 +269,7 @@ def temporary_mysql(env, disk):
         path = str(root / "mysql.sock")
         env["PELICAN_TEST_MYSQL_PASSWORD"] = secrets.token_hex(24)
         env.update(PELICAN_TEST_MYSQL_SOCKET=path, PELICAN_TEST_MYSQL_USER=ADMIN,
-                   MODELCHECK_TEST_PARALLEL_DB="1", TMPDIR=work)
+                   MODELCHECK_TEST_PARALLEL_DB="1", MODELCHECK_TEST_MYSQL_STORAGE=storage, TMPDIR=work)
         args = ["mysqld", "--no-defaults", f"--datadir={data}", f"--tmpdir={work}",
                 f"--socket={path}", f"--pid-file={work}/mysqld.pid", "--secure-file-priv=NULL",
                 "--skip-networking", "--mysqlx=OFF", "--log-error-verbosity=1"]
@@ -296,19 +322,27 @@ def database(mode, env, report):
         raise RuntimeError("请以普通用户运行数据库测试")
     report["cleanup"] = "unverified"
     failure = None
-    with temporary_mysql(env, mode == "disk") as (data, pid):
-        before = snapshot(env, data, pid)
+    with measured_stage(report, "mysql_lifecycle"):
+        with measured_stage(report, "mysql_startup"):
+            instance = temporary_mysql(env, mode == "disk")
+            data, pid = instance.__enter__()
+            report["mysql_storage"] = env.get("MODELCHECK_TEST_MYSQL_STORAGE", "unknown")
         try:
-            yield
-        except (Exception, KeyboardInterrupt) as error:
-            # Finish verification and instance teardown even on a test failure.
-            failure = error
-        if snapshot(env, data, pid) == before:
-            print("MySQL 实例、库和账号清单复核通过")
-        elif isinstance(failure, KeyboardInterrupt):
-            print("测试已中断，正在回收整个临时实例", file=sys.stderr)
-        else:
-            raise RuntimeError("测试前后的实例、库或账号清单不一致，请检查本次残留") from failure
+            before = snapshot(env, data, pid)
+            try:
+                yield
+            except (Exception, KeyboardInterrupt) as error:
+                # Finish verification and instance teardown even on a test failure.
+                failure = error
+            if snapshot(env, data, pid) == before:
+                print("MySQL 实例、库和账号清单复核通过")
+            elif isinstance(failure, KeyboardInterrupt):
+                print("测试已中断，正在回收整个临时实例", file=sys.stderr)
+            else:
+                raise RuntimeError("测试前后的实例、库或账号清单不一致，请检查本次残留") from failure
+        finally:
+            with measured_stage(report, "mysql_cleanup"):
+                instance.__exit__(None, None, None)
     report["cleanup"] = "pass"
     if failure is not None:
         raise failure
@@ -501,6 +535,7 @@ def main():
     if args.mode != "affected" and (args.base or args.dry_run):
         parser.error("--base 和 --dry-run 只适用于 affected 模式")
     started = time.monotonic()
+    run_started_at = timestamp()
     env = test_environment(os.environ, args.mode)
     selection = None
     if args.mode == "affected":
@@ -515,15 +550,26 @@ def main():
         print(json.dumps({k: v for k, v in selection.items() if k != "paths"}, ensure_ascii=False, sort_keys=True))
         if args.dry_run:
             return
-    report = dict(mode=args.mode, parallel=args.parallel, selection=selection, status="fail", cleanup="not_started")
+    report = dict(mode=args.mode, parallel=args.parallel, selection=selection, status="fail", cleanup="not_started",
+                  host_os=platform.system(), python_version=platform.python_version())
     try:
-        execute(args, selection, env, report)
+        with measured_stage(report, "orchestrator"):
+            execute(args, selection, env, report)
         report["status"] = "pass"
     except KeyboardInterrupt:
         report["status"] = "interrupted"
         raise
     finally:
+        report["finished_at"] = timestamp()
         report["seconds"] = round(time.monotonic() - started, 3)
+        report["started_at"] = run_started_at
+        report["end_to_end_seconds"] = report["seconds"]
+        print("阶段耗时基线:")
+        for stage in report.get("stages", []):
+            print(f'  {stage["name"]}: {stage["status"]}, {stage["duration_seconds"]:.3f}s '
+                  f'({stage["started_at"]} – {stage["finished_at"]})')
+        print(f'  end_to_end: {report["status"]}, {report["end_to_end_seconds"]:.3f}s '
+              f'({report["started_at"]} – {report["finished_at"]})')
         if args.report:
             with args.report.open("x") as stream:
                 json.dump(report, stream, indent=2, sort_keys=True)
@@ -531,16 +577,18 @@ def main():
 
 
 def execute(args, selection, env, report):
-    run_framework_tests()
+    with measured_stage(report, "orchestrator_tests"):
+        run_framework_tests()
     run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
     if run_node:
-        files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
-        node = subprocess.run(["node", "--test", *files], env=env, text=True, stdout=subprocess.PIPE)
-        report["node"] = "fail" if node.returncode else "pass"
-        if node.returncode:
-            print(node.stdout)
-            node.check_returncode()
-        print("\n".join(node.stdout.splitlines()[-8:]), flush=True)
+        with measured_stage(report, "node_tests"):
+            files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
+            node = subprocess.run(["node", "--test", *files], env=env, text=True, stdout=subprocess.PIPE)
+            report["node"] = "fail" if node.returncode else "pass"
+            if node.returncode:
+                print(node.stdout)
+                node.check_returncode()
+            print("\n".join(node.stdout.splitlines()[-8:]), flush=True)
     run_go_tests = args.mode != "affected" or selection["go"]
     if run_go_tests:
         db_mode = args.mode
@@ -550,7 +598,8 @@ def execute(args, selection, env, report):
         if mode == "accept":
             subprocess.run([sys.executable, "-c", "import playwright.sync_api"], env=env, check=True)
         with database(db_mode, env, report), local_upstream(env, mode):
-            run_go(args, env, selection, report)
+            with measured_stage(report, "go_tests"):
+                run_go(args, env, selection, report)
     if args.mode == "affected" and selection["tooling"]:
         check_changed_scripts(selection["paths"])
     if args.mode == "affected" and not run_node and not run_go_tests and not selection["tooling"]:
