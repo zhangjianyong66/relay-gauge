@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +25,8 @@ import (
 )
 
 const (
-	responsesTimeout    = 10 * time.Minute
-	upstreamIdleTimeout = 2 * time.Minute
+	responsesTimeout    = 30 * time.Minute
+	upstreamIdleTimeout = 3 * time.Minute
 	maxRequestBytes     = 16 << 20
 	errorBodyTimeout    = 100 * time.Millisecond
 	maxErrorBodyBytes   = 64 << 10
@@ -117,6 +118,12 @@ type RequestRecord struct {
 	FinishedAt        time.Time
 	Status            string
 	Error             string
+	FailureKind       string
+	RetryGroup        string
+	RetryAttempt      int
+	ToolCallCount     int
+	ToolResultCount   int
+	ContinuityStatus  string
 	InputTokens       *int64
 	InputUsageStatus  *string
 	OutputTokens      *int64
@@ -136,15 +143,28 @@ type Proxy struct {
 	transportOverride http.RoundTripper
 	record            func(RequestRecord) error
 	liveObserver      func(RequestRecord)
+	capabilityProfile capabilityProfile
 	idleTimeout       time.Duration
+	totalTimeout      time.Duration
 }
 
 // NewProxy accepts a lookup that checks the client key and uses an empty model for the catalog.
 func NewProxy(authorize func(clientKey string) error, lookup func(clientKey, model string) (Upstream, error), transport http.RoundTripper) *Proxy {
-	return &Proxy{authorize: authorize, lookup: lookup, transport: transport, idleTimeout: upstreamIdleTimeout}
+	return &Proxy{authorize: authorize, lookup: lookup, transport: transport, idleTimeout: upstreamIdleTimeout, totalTimeout: responsesTimeout}
 }
 
 func (p *Proxy) SetRecorder(record func(RequestRecord) error) { p.record = record }
+
+// SetCapabilityProfile selects the model metadata exposed to Codex clients.
+// Unknown values use the stable profile.
+func (p *Proxy) SetCapabilityProfile(profile string) {
+	switch capabilityProfile(profile) {
+	case profileExperimental, profileCompatible:
+		p.capabilityProfile = capabilityProfile(profile)
+	default:
+		p.capabilityProfile = profileStable
+	}
+}
 
 // SetLiveObserver registers a process-local observer for in-flight request snapshots.
 func (p *Proxy) SetLiveObserver(observer func(RequestRecord)) { p.liveObserver = observer }
@@ -222,7 +242,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeRelayLookupError(w, err, "")
 			return
 		}
-		writeResponsesModels(w, upstream.Models)
+		var version string
+		if versions := r.URL.Query()["client_version"]; len(versions) == 1 {
+			version = versions[0]
+		}
+		writeResponsesModels(w, upstream.Models, version, p.capabilityProfile)
 		return
 	}
 	if err := p.authorize(key); err != nil {
@@ -256,6 +280,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				result, reason = "interrupted", ErrServiceStopping.Error()
 			}
 			entry.Status, entry.Error, entry.FinishedAt = result, reason, time.Now().UTC()
+			entry.FailureKind = RequestFailureKind(result, healthKind, reason)
 			p.publishRecord(entry)
 			attrs := []any{"event", "codex.request_completed", "request_id", entry.ID,
 				"protocol", entry.Protocol, "model", entry.Model, "status", entry.Status,
@@ -289,7 +314,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Reasoning struct {
 			Effort *string `json:"effort"`
 		} `json:"reasoning"`
-		ReasoningEffort *string `json:"reasoning_effort"`
+		ReasoningEffort *string         `json:"reasoning_effort"`
+		Text            json.RawMessage `json:"text"`
+		Tools           json.RawMessage `json:"tools"`
+		MaxOutputTokens json.RawMessage `json:"max_output_tokens"`
 	}
 	decodeErr := json.Unmarshal(body, &input)
 	if chat {
@@ -308,7 +336,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	textSettings := map[string]json.RawMessage{}
+	if len(input.Text) > 0 {
+		_ = json.Unmarshal(input.Text, &textSettings)
+	}
+	capabilityRequested := input.Reasoning.Effort != nil && *input.Reasoning.Effort != ""
+	if rawVerbosity := textSettings["verbosity"]; len(rawVerbosity) > 0 && string(rawVerbosity) != "null" {
+		capabilityRequested = true
+	}
+	if chat {
+		capabilityRequested = input.ReasoningEffort != nil
+	}
 	entry.Model = input.Model
+	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
 	upstream, err := p.lookup(key, input.Model)
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
@@ -327,6 +367,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRelayLookupError(w, err, input.Model)
 		return
 	}
+	continuity := inspectToolContinuity(body)
+	entry.ToolCallCount = continuity.Calls
+	entry.ToolResultCount = continuity.Results
+	entry.ContinuityStatus = continuity.Status
 	if upstream.Health != nil {
 		defer func() {
 			upstream.Health(HealthResult{Outcome: result, Kind: healthKind, HTTPStatus: healthStatus, Reason: reason})
@@ -344,15 +388,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !chat {
 		endpoint = strings.TrimSuffix(endpoint, "/chat/completions") + "/responses"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), responsesTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), p.totalTimeout)
 	defer cancel()
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	defer cancelRequest()
-	idleTimeout := p.idleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = upstreamIdleTimeout
-	}
-	idleWatch := newUpstreamIdleWatch(idleTimeout, cancelRequest)
+	requestCtx, cancelRequest := context.WithCancelCause(ctx)
+	defer cancelRequest(nil)
+	idleWatch := newUpstreamIdleWatch(p.idleTimeout, cancelRequest)
 	defer idleWatch.stop()
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -373,7 +413,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The workbench has a shorter write deadline. Bound the entire relay request separately.
 	writer := http.NewResponseController(w)
 	deadline, _ := ctx.Deadline()
-	if err := writer.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	// Leave time to write a 504 after the upstream deadline fires.
+	if err := writer.SetWriteDeadline(deadline.Add(time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		reason = "无法建立中转响应。"
 		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", reason)
 		return
@@ -385,7 +426,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			transport = p.transport
 		}
 	}
-	idleWatch.start()
+	if p.idleTimeout < p.totalTimeout {
+		idleWatch.start()
+	}
+	entry.RetryAttempt = 1 // RelayGauge sends at most one upstream attempt per inbound request.
 	response, err := transport.RoundTrip(request)
 	if upstream.Observe != nil {
 		defer func() {
@@ -407,10 +451,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			result, reason = "disconnected", "客户端在上游响应前断开。"
 			return
 		}
-		if idleWatch.expiredState() {
-			healthKind = idleWatch.timeoutCode()
-			reason = upstreamIdleTimeoutMessage
-			relayError(w, http.StatusGatewayTimeout, "upstream_idle_timeout", reason)
+		if requestCtx.Err() != nil {
+			healthKind, reason = p.timeoutFailure(requestCtx)
+			relayError(w, http.StatusGatewayTimeout, healthKind, reason)
 			return
 		}
 		if errors.Is(err, relaytransport.ErrProxyUnavailable) || errors.Is(err, relaytransport.ErrProxyAddress) || errors.Is(err, relaytransport.ErrProxyNotConfigured) {
@@ -422,7 +465,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var networkError net.Error
 		if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkError) && networkError.Timeout() {
 			healthKind = "timeout"
-			reason = "上游请求超过 10 分钟总时限。"
+			reason = "等待上游响应超时。"
 			relayError(w, http.StatusGatewayTimeout, "upstream_timeout", reason)
 			return
 		}
@@ -443,10 +486,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		healthKind, healthStatus = "http", response.StatusCode
 		status := response.StatusCode
+		code, message := "upstream_error", "上游请求失败。"
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		relayError(w, status, "upstream_error", "上游请求失败。")
+		if capabilityRequested && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+			code, message = "upstream_capability_rejected", "上游拒绝了请求中的模型能力字段。请核对该渠道支持的推理强度、verbosity、上下文和工具能力。"
+		}
+		relayError(w, status, code, message)
 		if track {
 			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
 		}
@@ -474,10 +521,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				healthKind = "business"
 			}
 		}
-		if r.Context().Err() == nil && requestCtx.Err() != nil {
-			healthKind = idleWatch.timeoutCode()
-			result, reason = "error", idleWatch.timeoutMessage()
-			relayError(w, http.StatusGatewayTimeout, idleWatch.timeoutCode(), reason)
+		if result == "disconnected" && r.Context().Err() == nil && requestCtx.Err() != nil {
+			result = "error"
+			healthKind, reason = p.timeoutFailure(requestCtx)
+			relayError(w, http.StatusGatewayTimeout, healthKind, reason)
 		}
 		if track {
 			p.publishLive(entry)
@@ -486,6 +533,85 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
+	if !chat && len(input.Tools) > 0 {
+		w.Header().Set("X-Should-Retry", "false")
+	}
+	if !chat && len(input.Tools) > 0 {
+		// Do not expose a tool call until the upstream confirms the complete
+		// Responses turn. Some clients retry an incomplete stream and would
+		// otherwise execute a tool item from both the failed and retried turn.
+		var payload bytes.Buffer
+		var toolEvents responseEvents
+		var terminal, terminalReason string
+		var readErr error
+		var buf [32 << 10]byte
+		for {
+			n, err := bodyReader.Read(buf[:])
+			if n > 0 {
+				if payload.Len()+n > openai.MaxResponseBytes {
+					readErr = fmt.Errorf("tool response exceeds size limit")
+					break
+				}
+				_, _ = payload.Write(buf[:n])
+				terminal, terminalReason = toolEvents.read(buf[:n], &entry, false)
+				if terminal != "" {
+					break
+				}
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+		if readErr == nil && payload.Len() <= openai.MaxResponseBytes {
+			if terminal == "success" {
+				if _, writeErr := w.Write(payload.Bytes()); writeErr == nil {
+					writeErr = writer.Flush()
+					if writeErr == nil {
+						result, reason = "success", ""
+						if track {
+							p.publishLive(entry)
+						}
+						return
+					}
+				}
+			}
+			if terminalReason != "" {
+				healthKind = "business"
+				reason = terminalReason
+			} else if r.Context().Err() != nil {
+				result, reason = "disconnected", "客户端在接收事件流时断开。"
+				return
+			} else if requestCtx.Err() != nil {
+				healthKind, reason = p.timeoutFailure(requestCtx)
+			} else {
+				healthKind, reason = "stream", "上游在成功终态前结束事件流。"
+			}
+		} else if readErr != nil {
+			if r.Context().Err() != nil {
+				result, reason = "disconnected", "客户端在接收事件流时断开。"
+				return
+			}
+			if requestCtx.Err() != nil {
+				healthKind, reason = p.timeoutFailure(requestCtx)
+			} else {
+				healthKind, reason = "stream", "读取上游工具响应失败。"
+			}
+		} else {
+			healthKind, reason = "format", "上游工具响应超过大小限制。"
+		}
+		result = "error"
+		if err := writer.Flush(); err != nil {
+			result, reason = "disconnected", "客户端在接收事件流时断开。"
+			return
+		}
+		if healthKind == "upstream_idle_timeout" || healthKind == "upstream_timeout" {
+			writeSSEError(w, healthKind, reason)
+		} else {
+			writeSSEFailure(w, "upstream_stream_error", reason)
+		}
+		return
+	}
 	if err := writer.Flush(); err != nil {
 		result, reason = "disconnected", "客户端在接收事件流时断开。"
 		return
@@ -523,8 +649,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if r.Context().Err() != nil {
 					terminal, terminalReason = "disconnected", "客户端在成功终态前断开。"
 				} else if requestCtx.Err() != nil {
-					healthKind = idleWatch.timeoutCode()
-					terminal, terminalReason = "error", idleWatch.timeoutMessage()
+					terminal = "error"
+					healthKind, terminalReason = p.timeoutFailure(requestCtx)
 				} else {
 					healthKind = "stream"
 					terminal, terminalReason = "error", "上游在成功终态前结束事件流。"
@@ -537,6 +663,103 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if events.chatError != "" {
 		healthKind = "business"
 		result, reason = "error", events.chatError
+	}
+	if !chat && result == "error" && (healthKind == "upstream_idle_timeout" || healthKind == "upstream_timeout") && r.Context().Err() == nil {
+		writeSSEError(w, healthKind, reason)
+	}
+}
+
+// requestRetryGroup correlates explicit idempotency keys and exact replayed
+// Codex requests. Codex keeps turn_id stable across a turn's stream retry, so
+// combining it with model and input separates retries from later model steps
+// whose history now contains tool results. The digest is keyed with the client
+// credential and never stores request content or the raw turn identifier.
+func requestRetryGroup(clientKey, idempotencyKey string, body []byte) string {
+	if value := strings.TrimSpace(idempotencyKey); value != "" && len(value) <= 256 {
+		digest := sha256.Sum256([]byte(clientKey + "\x00idempotency\x00" + value))
+		return fmt.Sprintf("sha256:%x", digest[:])
+	}
+	var request struct {
+		Model          string            `json:"model"`
+		Input          json.RawMessage   `json:"input"`
+		ClientMetadata map[string]string `json:"client_metadata"`
+	}
+	if json.Unmarshal(body, &request) != nil || len(request.Input) == 0 {
+		return ""
+	}
+	var turnMetadata struct {
+		TurnID string `json:"turn_id"`
+	}
+	if json.Unmarshal([]byte(request.ClientMetadata["x-codex-turn-metadata"]), &turnMetadata) != nil || turnMetadata.TurnID == "" {
+		return ""
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(clientKey))
+	_, _ = hash.Write([]byte("\x00codex-turn-input\x00"))
+	_, _ = hash.Write([]byte(turnMetadata.TurnID))
+	_, _ = hash.Write([]byte("\x00"))
+	_, _ = hash.Write([]byte(request.Model))
+	_, _ = hash.Write([]byte("\x00"))
+	_, _ = hash.Write(request.Input)
+	return fmt.Sprintf("sha256:%x", hash.Sum(nil))
+}
+
+func RequestFailureKind(result, healthKind, reason string) string {
+	if result == "success" {
+		return "success"
+	}
+	if result == "interrupted" || result == "disconnected" && strings.Contains(reason, "服务停止") {
+		return "service_interruption"
+	}
+	if result == "disconnected" {
+		return "client_cancel"
+	}
+	switch healthKind {
+	case "business":
+		return "upstream_business"
+	case "http":
+		return "upstream_http"
+	case "connect":
+		return "network_retryable"
+	case "timeout":
+		return "network_timeout"
+	case "proxy":
+		return "proxy_failure"
+	case "stream":
+		return "stream_interrupted"
+	case "upstream_idle_timeout", "upstream_timeout":
+		return healthKind
+	case "format":
+		return "invalid_upstream_response"
+	}
+	if strings.Contains(reason, "路由") || strings.Contains(reason, "分组") || strings.Contains(reason, "中转") {
+		return "routing_or_configuration"
+	}
+	return "invalid_request"
+}
+
+func writeSSEError(w http.ResponseWriter, code, message string) {
+	payload, err := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": message}})
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func writeSSEFailure(w http.ResponseWriter, code, message string) {
+	payload, err := json.Marshal(map[string]any{
+		"type":     "response.failed",
+		"response": map[string]any{"status": "failed", "error": map[string]string{"code": code, "message": message}},
+	})
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", payload)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
 	}
 }
 
@@ -618,13 +841,21 @@ func rejectResponsesKey(w http.ResponseWriter) {
 	relayError(w, http.StatusUnauthorized, "invalid_api_key", ErrUnauthorized.Error())
 }
 
-func writeResponsesModels(w http.ResponseWriter, models []string) {
+func writeResponsesModels(w http.ResponseWriter, models []string, version string, profile capabilityProfile) {
 	catalog := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		if !gptmodel.IsText(model) {
 			continue
 		}
-		entry, ok := modelCatalogEntry(model, len(catalog))
+		entry, ok := modelCatalogEntry(model, len(catalog), version, profile)
+		if diagnostic, exists := contextCapabilityFor(model); exists {
+			slog.Info("responses.context_capabilities", "event", "responses.context_capabilities", "model", model,
+				"working_window_tokens", diagnostic.workingWindowTokens, "maximum_window_tokens", diagnostic.maximumWindowTokens,
+				"auto_compact_default_tokens", diagnostic.autoCompactDefaultTokens,
+				"auto_compact_default_percent", diagnostic.autoCompactDefaultPercent,
+				"auto_compact_value_is_client_side", diagnostic.autoCompactValueIsClientSide,
+				"tool_output_truncation_limit_tokens", toolOutputTruncationLimit(model, version, profile))
+		}
 		if !ok {
 			relayError(w, http.StatusServiceUnavailable, "model_catalog_metadata_missing",
 				"模型 "+model+" 没有匹配的 Codex CLI 目录元数据，请更新模型目录映射后重试。")

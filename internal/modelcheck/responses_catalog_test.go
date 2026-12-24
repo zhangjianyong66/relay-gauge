@@ -27,8 +27,13 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/mod/semver"
 	"modelcheck/internal/responses"
 )
+
+func codexCLIVersionNumber(version string) string {
+	return strings.TrimPrefix(version, "codex-cli ")
+}
 
 func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	bin := os.Getenv("MODELCHECK_TEST_CODEX")
@@ -38,7 +43,6 @@ func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	if os.Getenv("PELICAN_TEST_MYSQL_SOCKET") == "" {
 		t.Fatal("Codex acceptance requires a disposable MySQL socket")
 	}
-	t.Run("AstraEffort", func(t *testing.T) { checkAstraEffort(t, bin) })
 	store, db := openRelayTestStore(t)
 	const (
 		clientKey   = "fixture-client"
@@ -311,7 +315,7 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "app-server")
 	cmd.Dir = codexHome
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + codexHome, "CODEX_HOME=" + codexHome, "CODEX_CA_CERTIFICATE=" + caFile, "MODELCHECK_API_KEY=" + clientKey}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + codexHome, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + codexHome, "CODEX_CA_CERTIFICATE=" + caFile, "MODELCHECK_API_KEY=" + clientKey}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -375,10 +379,27 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 	return models
 }
 
-// Exercise the CLI against an explicit loopback catalog without touching the user's cache.
-func checkAstraEffort(t *testing.T, bin string) {
+// Exercise an explicit loopback catalog without touching the user's cache or a database.
+func TestAstraCLI(t *testing.T) {
+	bin := os.Getenv("MODELCHECK_TEST_CODEX")
+	if bin == "" {
+		t.Skip("set MODELCHECK_TEST_CODEX to an audited codex executable")
+	}
+	versionOutput, err := exec.Command(bin, "--version").Output()
+	if err != nil {
+		t.Fatalf("read Codex CLI version: %v", err)
+	}
+	version := strings.TrimSpace(string(versionOutput))
+	versionNumber := codexCLIVersionNumber(version)
+	if !semver.IsValid("v"+versionNumber) || semver.Compare("v"+versionNumber, "v0.179.0") < 0 {
+		t.Fatalf("TestAstraCLI requires Codex CLI 0.179.0 or newer, got %q", version)
+	}
+	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin, version) })
+	t.Run("concurrent_agents", func(t *testing.T) { checkAstraConcurrentAgents(t, bin) })
+	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
+	t.Run("mcp_reasoning_verbosity", func(t *testing.T) { checkAstraMCPMatrix(t, bin) })
 	const model = "gpt-6.3-astra"
-	for _, effort := range []string{"medium", "high", ""} {
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", ""} {
 		name := effort
 		if name == "" {
 			name = "unset"
@@ -395,9 +416,24 @@ func checkAstraEffort(t *testing.T, bin string) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model {
 					t.Errorf("invalid CLI request: %v, model %q", err, body.Model)
 				}
+				want := effort
+				switch effort {
+				case "xhigh", "max", "ultra":
+					want = "high" // CLI caps these at the highest advertised effort.
+				case "persistent":
+					want = "disabled"
+				case "":
+					// With a synthetic medium catalog default, unset must remain
+					// omitted so the request uses the selected model's default.
+					want = ""
+				}
 				got := body.Reasoning.Effort
-				if (effort == "") != (got == nil) || (got != nil && *got != effort) {
-					t.Errorf("unexpected reasoning: %+v, want %q", body.Reasoning, effort)
+				if (want == "") != (got == nil) || (got != nil && *got != want) {
+					actual := "<unset>"
+					if got != nil {
+						actual = *got
+					}
+					t.Errorf("unexpected CLI effort for %q, want %q, got %q", effort, want, actual)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture-ok"}]}}
@@ -413,7 +449,40 @@ data: {"type":"response.completed","response":{"id":"resp_test"}}
 				}
 				return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
 			}, upstream.Client().Transport)
-			server := httptest.NewServer(proxy)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if (effort != "" && effort != "persistent") || r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+					proxy.ServeHTTP(w, r)
+					return
+				}
+				recorder := httptest.NewRecorder()
+				proxy.ServeHTTP(recorder, r)
+				var catalog struct {
+					Models []map[string]any `json:"models"`
+				}
+				if err := json.Unmarshal(recorder.Body.Bytes(), &catalog); err != nil {
+					t.Errorf("decode synthetic model catalog: %v", err)
+					recorder.Result().Write(w)
+					return
+				}
+				for _, entry := range catalog.Models {
+					if entry["slug"] == model {
+						entry["default_reasoning_level"] = "medium"
+					}
+				}
+				body, err := json.Marshal(catalog)
+				if err != nil {
+					t.Errorf("encode synthetic model catalog: %v", err)
+					recorder.Result().Write(w)
+					return
+				}
+				for key, values := range recorder.Header() {
+					for _, value := range values {
+						w.Header().Add(key, value)
+					}
+				}
+				w.WriteHeader(recorder.Code)
+				_, _ = w.Write(body)
+			}))
 			defer server.Close()
 			home := t.TempDir()
 			cfg := fmt.Sprintf("model = %q\n", model)
@@ -429,6 +498,8 @@ env_key = "FIXTURE_KEY"
 wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
+[analytics]
+enabled = false
 `, server.URL)
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
 				t.Fatal(err)
@@ -437,10 +508,10 @@ stream_max_retries = 0
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
 			cmd.Dir = home
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 			output, err := cmd.CombinedOutput()
 			if err != nil || calls.Load() != 1 || catalogs.Load() == 0 || !bytes.Contains(output, []byte("fixture-ok")) {
-				t.Fatalf("CLI %v, calls %d, catalogs %d: %s", err, calls.Load(), catalogs.Load(), output)
+				t.Fatalf("CLI %v, calls %d, catalogs %d", err, calls.Load(), catalogs.Load())
 			}
 		})
 	}

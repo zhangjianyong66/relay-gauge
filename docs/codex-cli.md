@@ -33,7 +33,7 @@ export MODELCHECK_API_KEY
 
 ## 配置并验证 Codex CLI 连接
 
-在客户端的 `~/.codex/config.toml` 中填写以下配置，将 `model` 改为已保存路由的模型名称。远程使用时，将两个 URL 的协议和域名一起换成目标工作台的 HTTPS 地址，分别保留 `/v1` 和 `/v1/models` 路径。
+在客户端的 `~/.codex/config.toml` 中填写以下配置，将 `model` 改为已保存路由的模型名称。远程使用时，将两个 URL 的协议和域名一起换成目标工作台的 HTTPS 地址，分别保留 `/v1` 和 `/v1/models` 路径。`stream_idle_timeout_ms = 240000` 为该 provider 留出 4 分钟空闲容忍，长推理时应高于 RelayGauge 默认 3 分钟上游空闲时限；RelayGauge 先分类并终止真正卡死的流。
 
 `RelayGauge` 是显示名称。提供方标识仍为 `modelcheck`，环境变量仍为 `MODELCHECK_API_KEY`，已有配置无需因更名而修改。
 
@@ -47,6 +47,7 @@ base_url = "http://127.0.0.1:8769/v1"
 model_catalog_url = "http://127.0.0.1:8769/v1/models"
 env_key = "MODELCHECK_API_KEY"
 wire_api = "responses"
+stream_idle_timeout_ms = 240000
 supports_websockets = false
 ```
 
@@ -78,13 +79,18 @@ curl --silent --show-error --no-buffer http://127.0.0.1:8769/v1/chat/completions
 ```toml
 model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
+model_verbosity = "medium"
+
+# 避免工具结果不明时自动重放 Responses 请求。
+request_max_retries = 0
+stream_max_retries = 0
 ```
 
-RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的 Codex CLI 目录值为 272000 和 872000。工具输出截断策略中的 10000 tokens 与模型上下文窗口是两个不同的配置。
+RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。配置示例将请求和流重试设为 0，避免工具调用在结果不明时被客户端自动重放。使用客户端默认重试设置时，含工具定义的 Responses 流会缓冲至完整成功终态后再交给客户端。客户端仍可能重连，但超时、断流或上游失败不会把半截工具调用交给客户端执行。Codex CLI 分别配置请求阶段重试和流重连，示例同时关闭两者；具体端到端验收可单独保留流重连并关闭请求阶段重试。RelayGauge 对 `client_metadata.x-codex-turn-metadata.turn_id` 的使用仅用于关联同轮、同模型和同输入的重试，不是 Codex 或上游定义的幂等键，也不保证工具副作用只执行一次。Astra 档位由服务端进程环境变量 `MODELCHECK_CODEX_CAPABILITY_PROFILE` 选择，`stable` 为默认值，声明已验证的 high reasoning 与 medium verbosity；`experimental` 仅在 CLI 版本为已审核目录版本时提供完整工具和上下文字段；`compatible` 不声明 Astra 专属能力，适合旧版 CLI 或能力未验证的渠道。未知值按 `stable` 处理。本地手动启动服务时可在启动命令前设置变量；systemd 服务可用对应用户/系统范围的 drop-in 增加 `Environment=MODELCHECK_CODEX_CAPABILITY_PROFILE=experimental`（或 `compatible`），再重启服务。切换档位会影响新目录请求，不会改写已发出的请求。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的目录值为 272000 和 872000。未配置 `auto_compact_token_limit` 时，CLI 默认按工作窗口的 90% 自动压缩，Astra 默认阈值为 244800 tokens；显式配置会覆盖此值。RelayGauge 的 `responses.context_capabilities` 诊断记录窗口值、推导默认阈值及其客户端侧来源，但无法观察 CLI 本地覆盖值。工具输出截断独立于上下文窗口，稳定/兼容档向 CLI 提供 10000-token 上限，实验档对已审核的 Astra CLI 版本提供 20000-token 上限。CLI 执行实际裁剪，RelayGauge 不能恢复裁剪前的工具内容。
 
-`gpt-6.3-astra` 仅列出已验证的 `medium` 和 `high` 两档。目录不指定默认档位，也不限制请求可传的值。客户端未发送 `reasoning.effort` 时，中转不会补写。未提供 `auto_compact_token_limit` 时，Codex CLI 按模型上下文窗口的 90% 推导自动压缩阈值。
+稳定档提供 `medium` 和 `high` reasoning，默认 high；verbosity 默认 medium。发布时先保持 `stable` 默认档；`experimental` 仅为明确指定的服务进程启用，需先通过合成端到端矩阵。出现能力拒绝、截断/压缩证据丢失、重试重复副作用或失败分类异常时，先将服务环境变量恢复为 `stable`（兼容旧版 CLI 时使用 `compatible`）并重启服务，再让客户端重新读取目录；不要重放状态不明的工具请求。实际部署的分阶段观察、指标定义和退出门槛见 [Astra 质量矩阵与发布门槛](astra-capability-baseline.md#质量矩阵与发布门槛)。兼容档不提示客户端启用这些 Astra 能力。客户端发出的 `reasoning.effort` 和 `text.verbosity` 均按原请求透传；中转不静默降档。上游以 HTTP 400 或 422 拒绝能力字段时，RelayGauge 返回 `upstream_capability_rejected`。未提供 `auto_compact_token_limit` 时，Codex CLI 按模型上下文窗口的 90% 推导自动压缩阈值。
 
-重启客户端后可用 `codex debug models` 查看当前目录，使用 `codex debug models --bundled` 对照 CLI 内置目录。在工作台的请求详情中核对实际发送的思考强度。目录列出的选项和请求成功状态都不能证明某个上游实际使用了对应的推理预算。
+重启客户端后可用 `codex debug models` 查看当前目录，使用 `codex debug models --bundled` 对照 CLI 内置目录。在工作台的请求详情中核对实际发送的思考强度。目录列出的选项和请求成功状态都不能证明某个上游实际使用了对应的推理预算。固定目录快照、合成端到端复现和失败归因见 [GPT-6.3-Astra 能力基线与诊断](astra-capability-baseline.md)。
 
 ## 路由行为与旧配置迁移
 
@@ -93,7 +99,7 @@ RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提�
 
 Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询参数和安全的非鉴权请求头也会转发。服务端始终使用所选分组的上游 Key，并自行设置内容类型和响应格式头。客户端 Authorization、API Key 类认证头、Cookie、Host、转发身份头及逐跳头不会透传。
 - 每个请求最多向已配置的分组转发一次。并发的流独立处理，单条请求被限流时，其余流可继续。修改路由需由管理员保存。
-- 上游请求超时返回 HTTP 504 和 `upstream_timeout` 错误码。其他上游连接错误返回 HTTP 502。上游 HTTP 错误保留状态码，客户端收到统一的错误说明。为记录错误响应中的首字与用量，服务最多读取 64 KiB 错误正文、等待 100 毫秒，超出采样范围的字段可能缺报。
+- 上游连续 3 分钟无响应数据返回 HTTP 504 和 `upstream_idle_timeout`；默认总时限 30 分钟到期返回 HTTP 504 和 `upstream_timeout`。其他上游连接错误返回 HTTP 502。上游 HTTP 错误保留状态码，客户端收到统一的错误说明。为记录错误响应中的首字与用量，服务最多读取 64 KiB 错误正文、等待 100 毫秒，超出采样范围的字段可能缺报。
 - 旧版整组保存接口会一次替换全部路由。组内所有缓存的 GPT 文本模型都必须在该组评审过关，否则整次保存失败，保留原配置。
 - 升级已有全局选组时，会将该组已缓存的 GPT 文本模型迁为逐模型路由，并保留客户端 Key。共享数据库首次配置时也可从旧 `codex-relay.json` 导入。仅有 `client_key` 时，导入后需在工作台选组。有有效 `group_id` 时，还会为该组已缓存的 GPT 文本模型创建路由。 [逐模型路由复验](shared-database-rehearsal.md#2026-12-10-逐模型路由复验)
 
@@ -125,7 +131,7 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 
 本机请求在开始、路由就绪、收到首字、读取响应体和结束时通过 SSE 推送。流式请求每次读取上游数据块后更新，非流式请求完整读取后更新一次。其他节点通过共享 MySQL 批量同步，通常约 1 秒内更新。短于采样间隔的远端请求可能只在历史记录里出现。连接中断时浏览器按所选范围用 HTTP 查询，重连后接收完整快照。跨节点查询失败时页面提示并暂时只显示本机请求。其他节点尚未同步、进度过期或仍使用旧版时，缺少的实时指标显示「—」。
 
-字段包括模型、请求时的线路、思考强度、首字耗时、已接收字节（按量级显示 B、KB、MB）、已用时间、距最近输出时间和实时传输速度（B/s、KB/s、MB/s）。已接收字节统计代理从上游响应体读取的全部字节，包括 SSE 事件、JSON、元数据、工具参数及帧分隔符，不包含 HTTP 响应头和传输层封装，也不保存响应正文；实时传输速度按最近 1 秒内浏览器收到的响应体字节增量计算，断线重连快照只建立基线，停止收到数据后 1 秒窗口内无新样本时显示 0；字节数按 1000 进位显示为 B、KB、MB 等，速度使用对应的每秒单位。距最近输出时间按最近一次收到响应体数据更新。连续 2 分钟未收到上游响应数据时，代理会取消请求并记录超时；收到任何响应体数据（包括 SSE 心跳、元数据和帧分隔符）都会重置该时限。该时限适用于 Responses 和 Chat Completions 转发，不改变 10 分钟总时限。首字时间、累计字节数和最近输出时间临时同步到共享库，请求结束后清理。请求开始、路由和结束记录仍按原有规则保存。
+字段包括模型、请求时的线路、思考强度、首字耗时、已接收字节（按量级显示 B、KB、MB）、已用时间、距最近输出时间和实时传输速度（B/s、KB/s、MB/s）。已接收字节统计代理从上游响应体读取的全部字节，包括 SSE 事件、JSON、元数据、工具参数及帧分隔符，不包含 HTTP 响应头和传输层封装，也不保存响应正文；实时传输速度按最近 1 秒内浏览器收到的响应体字节增量计算，断线重连快照只建立基线，停止收到数据后 1 秒窗口内无新样本时显示 0；字节数按 1000 进位显示为 B、KB、MB 等，速度使用对应的每秒单位。距最近输出时间按最近一次收到响应体数据更新。默认连续 3 分钟未收到上游响应数据时，代理会取消请求并记录空闲超时；收到任何响应体数据（包括 SSE 心跳、元数据和帧分隔符）都会重置该时限。可用 `MODELCHECK_RELAY_IDLE_TIMEOUT` 设置正的 Go 时长，例如 `4m`。默认总时限为 30 分钟，可用 `MODELCHECK_RELAY_TOTAL_TIMEOUT` 设置。总时限不因心跳或正文延长。建议 Codex provider 空闲容忍设为 4 分钟，RelayGauge 默认上游空闲时限为 3 分钟、总时限为 30 分钟；这样无输出间隔由 RelayGauge 先处理，Codex CLI 不会在相同边界抢先断开。Nginx 关闭响应缓冲，并将上游读取和下游发送空闲时限设为 31 分钟，高于 Go 代理默认总时限；这也覆盖长推理期间暂时无 SSE 输出的间隔。若把 `MODELCHECK_RELAY_TOTAL_TIMEOUT` 调到 30 分钟以上，应同步提高服务器 Nginx 的两个时限。Go 代理仍负责更短的空闲和总时限；服务级 45 秒写时限在请求处理时由 `ResponseController` 重置为该笔总时限加一秒，不会把所有连接都延长到 31 分钟。首字时间、累计字节数和最近输出时间临时同步到共享库，请求结束后清理。请求开始、路由和结束记录仍按原有规则保存。
 
 请求统计页仍显示历史记录及原有 Token 输出速度。「请求统计」汇总共库各节点的历史中转请求，默认每页 10 笔，可按「只看失败」筛选。该列表涵盖 Responses 和 Chat Completions，合并显示请求时的站点与分组，不展示协议列，依次显示开始时间（精确到秒）、模型、请求时的线路、出站方式、首字耗时、完整耗时、缓存率、状态和 Token 输出速度。出站方式按请求当时的站点绑定记录为“直连”或“代理 · 节点名”；未选择线路时显示“未选择线路”，采集前的历史请求显示“历史记录未采集”。请求详情也显示同一出站快照、渠道顺序位置和是否自动切换；代理连接失败时仍显示当时选用的代理节点。思考强度显示在模型名下方，输出速度在列表中简写为 t/s，详情中使用 Token/秒。详情保留协议，并分别显示请求时的站点和分组，也显示处理节点、失败原因及其他请求数据。处理节点默认取主机名。需要排查线路时，可点「查看请求当时的分组」，或从「查看模型当前路由」改绑后返回同一笔请求。
 

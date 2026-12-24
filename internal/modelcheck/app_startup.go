@@ -75,6 +75,18 @@ func CheckRankings(dir string) error {
 	return runService("", dir, false, false, false, true)
 }
 
+func relayTimeoutFromEnv(name string) (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return 0, nil // Use the proxy default.
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 {
+		return 0, errors.New(name + " 必须为带单位的正时长，例如 30s 或 2m")
+	}
+	return d, nil
+}
+
 func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) error {
 	if checkOnly && enroll {
 		return errors.New("-check-db 和 -init-db-identity 不能同时使用")
@@ -128,6 +140,14 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 		slog.Info("database.identity_verified", "event", "database.identity_verified")
 		return nil
 	}
+	relayIdle, err := relayTimeoutFromEnv("MODELCHECK_RELAY_IDLE_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	relayTotal, err := relayTimeoutFromEnv("MODELCHECK_RELAY_TOTAL_TIMEOUT")
+	if err != nil {
+		return err
+	}
 	store.nodeID, err = loadOrCreateNodeID(dir)
 	if err != nil {
 		return err
@@ -168,6 +188,8 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	store.group.Add(1)
 	go store.schedulePrices()
 	handler := newHandler(store, secure)
+	handler.responses.SetTimeouts(relayIdle, relayTotal)
+	handler.responses.SetCapabilityProfile(os.Getenv("MODELCHECK_CODEX_CAPABILITY_PROFILE"))
 	store.group.Add(1)
 	go store.recoverCodexRequests()
 	base, interrupt := context.WithCancelCause(context.Background())

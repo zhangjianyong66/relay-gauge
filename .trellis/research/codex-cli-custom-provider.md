@@ -4,10 +4,13 @@
 
 - **2026-12-22 已确认**：ModelCheck 的 Responses 模型目录按 Codex CLI `rust-v0.179.0` 内置目录为精确 slug 提供 `context_window` 与 `max_context_window`。未登记模型或自定义别名不得保存为 Codex 路由；历史路由遇到缺少元数据的模型时，`GET /v1/models` 返回明确错误，不推断窗口值。
 - **2026-12-22 已实现**：`gpt-6.3-astra` 返回 Codex CLI 目录值 `272000`/`872000`。目录不提供 `auto_compact_token_limit`，Codex CLI 按工作上下文窗口的 90% 推导自动压缩阈值。
+- **2026-12-24 已核实**：Codex CLI `rust-v0.179.0` 将 `request_max_retries` 与 `stream_max_retries` 分别定义为 HTTP 请求重试和断流后的流重连。Responses 请求中的 `turn_id` 可供 RelayGauge 关联相同轮次的相同输入，但源码没有把它定义为服务端幂等键。端到端用例中恢复后只启动一个子代理的结论仅适用于已测版本、任务和断线时序，不构成通用的仅执行一次保证。
 
 ## 结论范围
 
 协议核实对象是 Codex CLI 稳定版 `0.175.0`，发布于 2026-12-09。固定源码 tag `rust-v0.175.0`，提交 `e238de1bcd1053af0d24da373a37391f5dd4df63`。结论针对通过自定义 `model_provider` 使用 HTTP Responses API 的普通对话和本地工具调用。
+
+关于 Astra 重试和多代理的补充核对使用 Codex CLI `rust-v0.179.0`，tag 对应源码提交 `def35dcf1e9d26e96d542cbe87d9db15d088cb6b`。配置定义见 [`config.schema.json`](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/config.schema.json)，流重连实现见 [`responses_retry.rs`](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/responses_retry.rs)，多代理子任务创建见 [`spawn.rs`](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/agent/control/spawn.rs)。
 
 2026-12-13 在 Codex `0.177.4` 复现了常驻 `app-server` 切换地址后返回 401 的情况。同一 provider 使用 `requires_openai_auth = true` 和 `auth.json` 时，在进程运行中同时替换 `base_url` 和 `OPENAI_API_KEY`，新会话可能访问新地址却沿用旧 Key。切换前应等在途任务结束，保存两处配置后重启使用该配置的后台进程。受管进程可用 `codex app-server daemon restart`。本次未测试 `env_key` 的热更新行为。
 

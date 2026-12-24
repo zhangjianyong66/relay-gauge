@@ -2,6 +2,7 @@ package responses_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -99,6 +100,290 @@ func TestResponsesStreaming(t *testing.T) {
 	// The upstream cannot finish until after this read.
 	if line, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil || line != "data: first\n" {
 		t.Fatalf("first event: %q, %v", line, err)
+	}
+}
+
+func TestResponsesStreamingOverridesShortHTTPWriteTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("synthetic upstream does not support streaming")
+			return
+		}
+		_, _ = io.WriteString(w, "data: first\n\n")
+		flusher.Flush()
+		select {
+		case <-time.After(120 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	proxyHandler := responses.NewProxy(
+		func(string) error { return nil },
+		func(string, string) (responses.Upstream, error) {
+			return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture-key"}, nil
+		},
+		http.DefaultTransport,
+	)
+	proxyHandler.SetTimeouts(300*time.Millisecond, time.Second)
+	proxy := httptest.NewUnstartedServer(proxyHandler)
+	proxy.Config.WriteTimeout = 40 * time.Millisecond
+	proxy.Start()
+	defer proxy.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/responses",
+		strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer cli-key")
+	response, err := proxy.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusOK ||
+		!strings.Contains(string(body), "data: first\n\n") ||
+		!strings.Contains(string(body), `response.completed`) {
+		t.Fatalf("stream failed across HTTP WriteTimeout: status %d, read error %v, body %q", response.StatusCode, err, body)
+	}
+}
+
+func TestResponsesCapabilityProfileHTTPSelectionAndFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, profile, version string
+		wantReasoning          bool
+		wantToolMode           bool
+	}{
+		{name: "default stable", version: "0.180.0", wantReasoning: true},
+		{name: "unknown falls back to stable", profile: "unrecognized", version: "0.180.0", wantReasoning: true},
+		{name: "experimental audited version", profile: "experimental", version: "0.180.0", wantReasoning: true, wantToolMode: true},
+		{name: "experimental unaudited version", profile: "experimental", version: "0.181.0", wantReasoning: true},
+		{name: "compatible hides Astra request capabilities", profile: "compatible", version: "0.180.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+				return responses.Upstream{Models: []string{"gpt-6.3-astra"}}, nil
+			}, nil)
+			if tc.profile != "" {
+				proxy.SetCapabilityProfile(tc.profile)
+			}
+			request := httptest.NewRequest(http.MethodGet, "/v1/models?client_version="+tc.version, nil)
+			request.Header.Set("Authorization", "Bearer cli-key")
+			response := httptest.NewRecorder()
+			proxy.ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("catalog status %d: %s", response.Code, response.Body.String())
+			}
+			var catalog struct {
+				Models []map[string]any `json:"models"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &catalog); err != nil || len(catalog.Models) != 1 {
+				t.Fatalf("invalid model catalog: %v, %s", err, response.Body.String())
+			}
+			entry := catalog.Models[0]
+			_, hasReasoning := entry["default_reasoning_level"]
+			_, hasToolMode := entry["tool_mode"]
+			if hasReasoning != tc.wantReasoning || hasToolMode != tc.wantToolMode {
+				t.Fatalf("profile %q version %q metadata: reasoning=%v tool_mode=%v", tc.profile, tc.version, hasReasoning, hasToolMode)
+			}
+			if tc.wantReasoning && (entry["default_reasoning_level"] != "high" || entry["default_verbosity"] != "medium") {
+				t.Fatalf("stable request defaults = %#v", entry)
+			}
+		})
+	}
+}
+
+func TestResponsesCapabilityFieldsReachSyntheticUpstreamUnchanged(t *testing.T) {
+	type observedFields struct {
+		Effort    string `json:"effort"`
+		Verbosity string `json:"verbosity"`
+	}
+	var observed struct {
+		Model     string         `json:"model"`
+		Reasoning observedFields `json:"reasoning"`
+		Text      observedFields `json:"text"`
+	}
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(request.Body).Decode(&observed); err != nil {
+			t.Errorf("decode forwarded request: %v", err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
+		`{"model":"gpt-6.3-astra","stream":true,"reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`))
+	request.Header.Set("Authorization", "Bearer cli-key")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || observed.Model != "gpt-6.3-astra" ||
+		observed.Reasoning.Effort != "high" || observed.Text.Verbosity != "medium" {
+		t.Fatalf("status %d; upstream observed model=%q effort=%q verbosity=%q", response.Code,
+			observed.Model, observed.Reasoning.Effort, observed.Text.Verbosity)
+	}
+}
+
+func TestProxyToolRequestRecordsOneUpstreamAttemptAndContinuity(t *testing.T) {
+	var upstreamCalls int
+	var records []responses.RequestRecord
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	proxy.SetRecorder(func(record responses.RequestRecord) error {
+		records = append(records, record)
+		return nil
+	})
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"tools":[{"type":"function","name":"write_file"}],"input":[{"type":"function_call","call_id":"call-1","name":"write_file"},{"type":"function_call_output","call_id":"call-1","output":"written"}]}`))
+	request.Header.Set("Authorization", "Bearer client-key")
+	request.Header.Set("Idempotency-Key", "operation-fixture")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || upstreamCalls != 1 || len(records) < 2 {
+		t.Fatalf("response=%d upstream calls=%d records=%d", response.Code, upstreamCalls, len(records))
+	}
+	final := records[len(records)-1]
+	if final.RetryAttempt != 1 || final.RetryGroup == "" || final.ToolCallCount != 1 || final.ToolResultCount != 1 || final.ContinuityStatus != "complete" || final.FailureKind != "success" {
+		t.Fatalf("continuity audit = %+v", final)
+	}
+	if strings.Contains(final.RetryGroup, "operation-fixture") {
+		t.Fatal("audit record stored the raw idempotency key")
+	}
+}
+
+func TestProxyToolStreamReturnsAtCompletedWithoutWaitingForEOF(t *testing.T) {
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: &terminalThenBlockBody{ctx: request.Context()}}, nil
+	}))
+	proxy.SetTimeouts(time.Second, 2*time.Second)
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"tools":[{"type":"function","name":"write_file"}]}`))
+	request.Header.Set("Authorization", "Bearer client-key")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "response.completed") {
+		t.Fatalf("status=%d response=%q", response.Code, response.Body.String())
+	}
+}
+
+type terminalThenBlockBody struct {
+	ctx  context.Context
+	done bool
+}
+
+func (body *terminalThenBlockBody) Read(destination []byte) (int, error) {
+	if !body.done {
+		body.done = true
+		return copy(destination, "data: {\"type\":\"response.completed\"}\n\n"), nil
+	}
+	<-body.ctx.Done()
+	return 0, body.ctx.Err()
+}
+
+func (*terminalThenBlockBody) Close() error { return nil }
+
+func TestRequestFailureKindsRemainDistinct(t *testing.T) {
+	for _, test := range []struct{ result, health, reason, want string }{
+		{"disconnected", "", "客户端取消", "client_cancel"},
+		{"error", "business", "上游业务拒绝", "upstream_business"},
+		{"error", "http", "上游返回 HTTP 503", "upstream_http"},
+		{"error", "connect", "无法连接上游", "network_retryable"},
+		{"error", "timeout", "等待上游超时", "network_timeout"},
+		{"error", "stream", "流提前结束", "stream_interrupted"},
+		{"interrupted", "", "中转服务停止", "service_interruption"},
+	} {
+		if got := responses.RequestFailureKind(test.result, test.health, test.reason); got != test.want {
+			t.Errorf("failure kind for %q/%q = %q, want %q", test.result, test.health, got, test.want)
+		}
+	}
+}
+
+func TestRequestRetryGroupUsesCodexTurnAndExactInput(t *testing.T) {
+	var records []responses.RequestRecord
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	proxy.SetRecorder(func(record responses.RequestRecord) error {
+		if !record.FinishedAt.IsZero() {
+			records = append(records, record)
+		}
+		return nil
+	})
+	run := func(input, turnID string, idempotencyKey string) {
+		t.Helper()
+		metadata, err := json.Marshal(map[string]string{"turn_id": turnID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientMetadata, err := json.Marshal(map[string]string{"x-codex-turn-metadata": string(metadata)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(map[string]any{"model": "gpt-6.3-astra", "input": json.RawMessage(input), "client_metadata": json.RawMessage(clientMetadata)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer client-key")
+		if idempotencyKey != "" {
+			request.Header.Set("Idempotency-Key", idempotencyKey)
+		}
+		proxy.ServeHTTP(httptest.NewRecorder(), request)
+	}
+	run(`"same prompt"`, "turn-fixture", "")
+	run(`"same prompt"`, "turn-fixture", "")
+	run(`["same prompt",{"type":"function_call_output","call_id":"call-1","output":"done"}]`, "turn-fixture", "")
+	run(`"same prompt"`, "other-turn", "")
+	run(`"same prompt"`, "turn-fixture", "explicit")
+	if len(records) != 5 {
+		t.Fatalf("recorded requests = %d, want 5", len(records))
+	}
+	first, retry, followUp, otherTurn, explicit := records[0].RetryGroup, records[1].RetryGroup, records[2].RetryGroup, records[3].RetryGroup, records[4].RetryGroup
+	if first == "" || first != retry {
+		t.Fatalf("same Codex turn input retry groups differ or are empty: %q / %q", first, retry)
+	}
+	if first == followUp || first == otherTurn {
+		t.Fatal("different request step or turn was grouped with a stream retry")
+	}
+	if explicit == first || explicit == "" {
+		t.Fatalf("explicit idempotency key group = %q, want distinct non-empty group", explicit)
+	}
+}
+
+func TestProxyToolContinuityMarksRepeatedHistoryWithoutReplaying(t *testing.T) {
+	var upstreamCalls int
+	var record responses.RequestRecord
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://upstream.example/v1"}, nil
+	}, roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}, nil
+	}))
+	proxy.SetRecorder(func(next responses.RequestRecord) error { record = next; return nil })
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"function_call","call_id":"call-1"},{"type":"function_call","call_id":"call-1"},{"type":"function_call_output","call_id":"call-1"},{"type":"function_call_output","call_id":"call-1"}]}`))
+	request.Header.Set("Authorization", "Bearer client-key")
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || upstreamCalls != 1 || record.ContinuityStatus != "replayed_tool_history" || record.ToolCallCount != 2 || record.ToolResultCount != 2 {
+		t.Fatalf("status=%d upstream calls=%d record=%+v", response.Code, upstreamCalls, record)
 	}
 }
 
@@ -541,3 +826,34 @@ func TestProxyMapsUpstreamTimeoutToFailure(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body, wantCode string
+	}{
+		{name: "Responses capability fields rejected", path: "/v1/responses", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`, wantCode: "upstream_capability_rejected"},
+		{name: "Chat capability field rejected", path: "/v1/chat/completions", body: `{"model":"gpt-6.3-astra","reasoning_effort":"high"}`, wantCode: "upstream_capability_rejected"},
+		{name: "null verbosity is not a capability request", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"verbosity":null}}`, wantCode: "upstream_error"},
+		{name: "ordinary request rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic"}`, wantCode: "upstream_error"},
+		{name: "common tool request rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","tools":[{"type":"function","name":"lookup"}],"max_output_tokens":500}`, wantCode: "upstream_error"},
+		{name: "text format request without verbosity rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"format":{"type":"text"}}}`, wantCode: "upstream_error"},
+		{name: "Responses rejects Chat-only field", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","reasoning_effort":"high"}`, wantCode: "upstream_error"},
+		{name: "Chat rejects Responses-only field", path: "/v1/chat/completions", body: `{"model":"gpt-5","messages":[],"reasoning":{"effort":"high"}}`, wantCode: "upstream_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
+				return responses.Upstream{BaseURL: "https://upstream.example/v1", APIKey: "group-key"}, nil
+			}, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"error":{"code":"synthetic_rejection"}}`))}, nil
+			}))
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer client-key")
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, req)
+			if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), tc.wantCode) {
+				t.Fatalf("HTTP %d body %q, want code %q", w.Code, w.Body.String(), tc.wantCode)
+			}
+		})
+	}
+}
