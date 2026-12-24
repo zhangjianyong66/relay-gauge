@@ -2,7 +2,7 @@
 
 (() => {
   const extension = "edeohaoiifolceckohblbpaacjehfjaa";
-  const bridgeVersion = 8;
+  const bridgeVersion = 9;
   const marketplaceMissing = "marketplace_multiplier_unavailable";
   const marketplaceRecovered = "商家渠道已恢复统一计费倍率，本轮已跳过，下次同步时核验。";
   const skippedBlocks = new Set(["group_prerequisite", marketplaceMissing]);
@@ -107,22 +107,22 @@
     const stop = () => {
       window.clearTimeout(timer);
       scheduled.delete(key);
-      window.relayGaugeStationCooldown?.(key, null);
+      window.relaygaugeStationCooldown?.(key, null);
     };
     const addressValue = typeof key === "string" ? address.value : "";
     const tick = () => {
       const left = progress.retry_until - Date.now();
-      if (left > 0 || busy || loadingShortcut || window.relayGaugeAutoResumeReady?.() === false) {
+      if (left > 0 || busy || loadingShortcut || window.relaygaugeAutoResumeReady?.() === false) {
         timer = window.setTimeout(tick, left > 0 ? Math.min(left, 2147483647) : 2000);
         return;
       }
       stop();
       const options = { resume: run.id || run.resume, attempts: paced ? run.attempts : run.attempts + 1, processed: progress.processed_groups };
       if (addressValue) startAddressImport(addressValue, options);
-      else if (!run.batch || !window.relayGaugeResumeBatch?.(key, options)) window.relayGaugeSyncRelayStation(key, Boolean(run.force), options);
+      else if (!run.batch || !window.relaygaugeResumeBatch?.(key, options)) window.relaygaugeSyncRelayStation(key, Boolean(run.force), options);
     };
     scheduled.set(key, stop);
-    window.relayGaugeStationCooldown?.(key, { ...progress, automatic: true, paced }, stop);
+    window.relaygaugeStationCooldown?.(key, { ...progress, automatic: true, paced }, stop);
     timer = window.setTimeout(tick, Math.max(1, Math.min(2147483647, progress.retry_until - Date.now())));
   }
 
@@ -164,7 +164,7 @@
   function reportImport(update) {
     const importId = activeImportId || (targetStationID ? `station-${targetStationID}` : "");
     if (!importId) return;
-    window.relayGaugeBrowserRelayProgress?.({ importId, ...(targetStationID ? { station_id: targetStationID } : {}), ...update });
+    window.relaygaugeBrowserRelayProgress?.({ importId, ...(targetStationID ? { station_id: targetStationID } : {}), ...update });
   }
 
   function rememberSession(remember = true) {
@@ -200,7 +200,7 @@
     panelOpen = true;
   }
 
-  window.relayGaugeAttachSiteTools = (id, importId, cell) => {
+  window.relaygaugeAttachSiteTools = (id, importId, cell) => {
     if (!panelOpen || !panel.hidden) return;
     if (id !== targetStationID && !(activeImportId && activeImportId === importId)) return;
     cell.append(siteTools);
@@ -241,7 +241,7 @@
   }
   method.addEventListener("change", () => { editConnection = undefined; updateMethod(); });
 
-  window.relayGaugeEditAccess = (view) => {
+  window.relaygaugeEditAccess = (view) => {
     resetPanel();
     editConnection = view;
     method.value = view.provider === "nexotoken" ? "nexotoken" : "personal";
@@ -263,7 +263,7 @@
       token.value = "";
       closePanel();
       await readRelaySync();
-      if (nexo) window.relayGaugeRefreshQuoteStatus?.();
+      if (nexo) window.relaygaugeRefreshQuoteStatus?.();
       if (result?.sync_deferred) showActionMessage("令牌已保存。可在暂停站点行点击「继续同步」，或在顶部点击「继续更新」恢复剩余批次。");
     } catch (error) {
       feedback.textContent = error.message;
@@ -315,7 +315,7 @@
     if (busy) return;
     resetPanel();
     manualOptions = options;
-    window.relayGaugeDiscardBrowserRelayProgress?.();
+    window.relaygaugeDiscardBrowserRelayProgress?.();
     activeImportId = crypto.randomUUID();
     reportImport({ action: "start", address: value, name: "", website: "", stage: "识别站点", message: "正在检查站点信息", active: true });
     useStationRow();
@@ -323,15 +323,15 @@
     void perform(() => discoverAndStart(value));
   }
 
-  window.relayGaugeCloseRelayImportPanel = closePanel;
-  window.relayGaugeOpenRelayImportPanel = () => {
+  window.relaygaugeCloseRelayImportPanel = closePanel;
+  window.relaygaugeOpenRelayImportPanel = () => {
     if (busy) return;
     resetPanel();
     showPanel();
     siteTools.hidden = false;
     byId("browser-relay-install").hidden = false;
   };
-  window.relayGaugeRetryRelayImport = (value) => startAddressImport(value);
+  window.relaygaugeRetryRelayImport = (value) => startAddressImport(value);
 
   function officialURL(value) {
     const text = typeof value === "string" ? value.trim() : "";
@@ -363,7 +363,7 @@
   }
 
   let detectingVersion;
-  window.relayGaugeDetectExtension = () => {
+  window.relaygaugeDetectExtension = () => {
     if (detectingVersion) return detectingVersion;
     const label = byId("relay-extension-version");
     detectingVersion = send("hello").then(hello => {
@@ -376,7 +376,7 @@
     return detectingVersion;
   };
   window.addEventListener("focus", () => {
-    if (byId("page-stations")?.hidden === false) void window.relayGaugeDetectExtension();
+    if (byId("page-stations")?.hidden === false) void window.relaygaugeDetectExtension();
   });
 
   function send(action, data = {}, onSuccess) {
@@ -519,11 +519,11 @@
       const timer = window.setTimeout(() => resolve(false), Math.max(0, until - Date.now()));
       run.stop = stop;
       run.signal?.addEventListener("abort", stop, { once: true });
-      window.relayGaugeStationCooldown?.(key, { ...progress, automatic: true, paced, recoveries: run.attempts + (paced ? 0 : 1) }, stop);
+      window.relaygaugeStationCooldown?.(key, { ...progress, automatic: true, paced, recoveries: run.attempts + (paced ? 0 : 1) }, stop);
     }).finally(() => {
       run.signal?.removeEventListener("abort", run.stop);
       run.stop = undefined;
-      window.relayGaugeStationCooldown?.(key, null);
+      window.relaygaugeStationCooldown?.(key, null);
     });
     run.signal?.throwIfAborted();
     if (stopped) finish("已停止该站同步，冷却结束后可重试。");
@@ -621,7 +621,7 @@
   }
 
   async function runBatchSite(task, { job_id: jobID, owner, signal, parallel }) {
-    const run = { signal, attempts: 0, batch: true, ...window.relayGaugeTakeResume?.(owner, task.station_id) };
+    const run = { signal, attempts: 0, batch: true, ...window.relaygaugeTakeResume?.(owner, task.station_id) };
     let batchSession;
     let closing;
     let ended = false;
@@ -755,7 +755,7 @@
       const completed = run.done || 0;
       const total = startingGroups.length + completed;
       for (const [index, row] of startingGroups.entries()) {
-        window.relayGaugeBatchGroup?.(task.station_id, { group_name: row.name, stage: "核验专用 Key 和模型", processed_groups: completed + index, total_groups: total });
+        window.relaygaugeBatchGroup?.(task.station_id, { group_name: row.name, stage: "核验专用 Key 和模型", processed_groups: completed + index, total_groups: total });
         const syncGroup = async (refresh, rotate = false) => {
           await readBatchSnapshot(refresh);
           const currentGroup = groupFrom(currentSnapshot, row);
@@ -825,17 +825,17 @@
       });
       return outcomes;
     } finally {
-      window.relayGaugeBatchGroup?.(task.station_id, null);
+      window.relaygaugeBatchGroup?.(task.station_id, null);
       signal.removeEventListener("abort", closeBatch);
       await closeBatch();
     }
   }
 
-  window.relayGaugeQuoteCapability = async () => {
+  window.relaygaugeQuoteCapability = async () => {
     const hello = await send("hello");
     return hello.version === bridgeVersion && hello.quote_check === true && hello.batch_sync_parallel === true;
   };
-  window.relayGaugeReadQuotes = async ({ site_id, origin }) => {
+  window.relaygaugeReadQuotes = async ({ site_id, origin }) => {
     const worker = { site_id, origin, batch: true, batch_sync_parallel: true };
     const opened = await send("batch_open", worker);
     worker.session = opened.session;
@@ -855,9 +855,9 @@
     }
   };
 
-  window.relayGaugeSupportsParallelBatch = supportsParallelBatch;
-  window.relayGaugeBrowserBatch = runBatchSite;
-  window.relayGaugeOpenAuthorization = async ({ site_id, origin }) => {
+  window.relaygaugeSupportsParallelBatch = supportsParallelBatch;
+  window.relaygaugeBrowserBatch = runBatchSite;
+  window.relaygaugeOpenAuthorization = async ({ site_id, origin }) => {
     const hello = await send("hello");
     if (hello.version !== bridgeVersion || hello.authorization_recovery !== true) {
       throw bridgeError("version_mismatch");
@@ -1053,7 +1053,7 @@
     };
     stationLeaseLifecycle = lifecycle;
     schedule();
-    if (targetStationID) window.relayGaugeStationSyncProgress?.(targetStationID, true);
+    if (targetStationID) window.relaygaugeStationSyncProgress?.(targetStationID, true);
   }
 
   async function finishStationLease() {
@@ -1075,7 +1075,7 @@
       if (results) throw Object.assign(new Error("保存同步结果失败：" + error.message), { stage: "保存更新结果" });
     } finally {
       stationLeaseLifecycle = undefined;
-      if (results) window.relayGaugeStationSyncProgress?.(targetStationID, false);
+      if (results) window.relaygaugeStationSyncProgress?.(targetStationID, false);
     }
   }
 
@@ -1232,7 +1232,7 @@
   async function importGroup(row, refresh, rotate = false) {
     row.syncStatus = undefined;
     row.code = undefined;
-    if (stationLease) window.relayGaugeStationSyncProgress?.(targetStationID, true, row.name);
+    if (stationLease) window.relaygaugeStationSyncProgress?.(targetStationID, true, row.name);
     if (genericSites.has(siteID) && !discovery) await refreshDiscovery();
     row.stage = "读取分组";
     stageStatus(row.stage, row.name);
@@ -1334,7 +1334,7 @@
     }
     const { saved, ids } = pending;
     if (nexoShortcut) {
-      if (stationLease) window.relayGaugeStationSyncProgress?.(targetStationID, true);
+      if (stationLease) window.relaygaugeStationSyncProgress?.(targetStationID, true);
       stageStatus("核对分组下架", "正在读取最新官网分组目录…");
       await runWithCooldown(manualRecovery, targetStationID || activeImportId, ids.length, ids.length, () => {
         stationLease?.assertActive();
@@ -1520,7 +1520,7 @@
             discoverAndStart(station.origin, station) : startSite(station.site_id, station, true));
         });
         button.addEventListener("click", () => {
-          if (!window.relayGaugeSyncPersonal?.(station.station_id, false)) start();
+          if (!window.relaygaugeSyncPersonal?.(station.station_id, false)) start();
         });
         shortcuts.append(button);
         if (syncStationID === station.station_id) {
@@ -1541,10 +1541,10 @@
     refreshControls();
   }
 
-  window.relayGaugeSyncRelayStation = (stationID, force = false, options = {}) => {
+  window.relaygaugeSyncRelayStation = (stationID, force = false, options = {}) => {
     if (busy) return;
     cancelResume(stationID);
-    if (window.relayGaugeSyncPersonal?.(stationID, force)) return;
+    if (window.relaygaugeSyncPersonal?.(stationID, force)) return;
     resetPanel();
     manualOptions = { ...options, force };
     targetStationID = stationID;

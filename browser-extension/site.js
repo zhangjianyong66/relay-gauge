@@ -3,8 +3,8 @@
 (() => {
   const nekoOrigin = "https://www.999555999.com";
   const origin = location.origin;
-  if (!origin.startsWith("https://") || globalThis.relayGaugeSiteInstalled) return;
-  globalThis.relayGaugeSiteInstalled = true;
+  if (!origin.startsWith("https://") || globalThis.relaygaugeSiteInstalled) return;
+  globalThis.relaygaugeSiteInstalled = true;
 
   const accountPattern = /^browser:aff:[a-f0-9]{64}$/;
   const sub2APIAccountPattern = /^browser:sub2api:[a-f0-9]{64}$/;
@@ -25,7 +25,7 @@
   }
 
   function siteFetch(input, options) {
-    return globalThis.relayGaugeRequestControl ? globalThis.relayGaugeRequestControl.fetch(input, options) : fetch(input, options);
+    return globalThis.relaygaugeRequestControl ? globalThis.relaygaugeRequestControl.fetch(input, options) : fetch(input, options);
   }
 
   function browserToken() {
@@ -69,7 +69,7 @@
       else outcome = error?.message || "request_failed";
       throw error;
     } finally {
-      globalThis.relayGaugeDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage: "request",
+      globalThis.relaygaugeDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage: "request",
         method: options.method, path, request_data: body, response_data: trace.result?.data ?? trace.result,
         duration_ms: Date.now() - started, status: trace.response?.status, result: outcome });
     }
@@ -279,7 +279,7 @@
 
   async function operateSub2API(message) {
     operationID = message.operation_id;
-    globalThis.relayGaugeRequestControl?.begin(operationID,
+    globalThis.relaygaugeRequestControl?.begin(operationID,
       message.action === "list" && message.refresh_groups !== false, { deadline: message.deadline });
     let stage = "account";
     try {
@@ -288,7 +288,7 @@
       const user = await request("/api/v1/auth/me", token);
       if (!officialID(user.id)) fail("site_incompatible");
       const account = await accountIdentity("sub2api", String(user.id), user.id);
-      globalThis.relayGaugeRequestControl?.bindAccount(String(user.id));
+      globalThis.relaygaugeRequestControl?.bindAccount(String(user.id));
       const listing = message.action === "list" || message.quote_only;
       if (!listing && (account.account_id !== message.account_id || account.official_account_id !== message.official_account_id)) {
         fail("account_changed");
@@ -317,13 +317,13 @@
 
   async function operate(message) {
     operationID = message.operation_id;
-    globalThis.relayGaugeRequestControl?.begin(operationID,
+    globalThis.relaygaugeRequestControl?.begin(operationID,
       message.action === "list" && message.refresh_groups !== false, { deadline: message.deadline });
     const token = browserToken();
     if (location.pathname !== "/keys" || !token) fail("login_required");
     const listing = message.action === "list" || message.quote_only;
     const account = await accountID(token);
-    globalThis.relayGaugeRequestControl?.bindAccount(account.official_account_id);
+    globalThis.relaygaugeRequestControl?.bindAccount(account.official_account_id);
     if (!listing && (account.account_id !== message.account_id || account.official_account_id !== message.official_account_id)) fail("account_changed");
     const source = await request("/api/v1/groups/available", token);
     const rates = listing ? await request("/api/v1/groups/rates", token) : {};
@@ -366,7 +366,7 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    const respond = result => reply(globalThis.relayGaugeRequestControl?.finish(result) ?? result);
+    const respond = result => reply(globalThis.relaygaugeRequestControl?.finish(result) ?? result);
     if (sender.id !== chrome.runtime.id || message?.type !== "relaygauge-site") return false;
     if (running) {
       respond({ ok: false, code: "busy" });
@@ -389,7 +389,7 @@
       respond({ ok: false, code: "invalid_request" });
       return false;
     }
-    globalThis.relayGaugeSiteID = message.site_id || "neko";
+    globalThis.relaygaugeSiteID = message.site_id || "neko";
     running = true;
     const operation = generic ? operateSub2API : operate;
     void operation(message).then(respond, error => {

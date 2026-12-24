@@ -97,8 +97,8 @@
     if (writing) return;
     const previousPage = currentPage;
     if (previousPage === "stations" && page !== "stations") {
-      window.relayGaugeCloseRelayImportPanel?.();
-      window.relayGaugeDiscardBrowserRelayProgress?.();
+      window.relaygaugeCloseRelayImportPanel?.();
+      window.relaygaugeDiscardBrowserRelayProgress?.();
     }
     const subpageTitle = overviewSubpages.get(page);
     const section = sections.get(page);
@@ -1061,7 +1061,7 @@
     resume();
   });
   byId("browser-relay-models").addEventListener("click", () => {
-    window.relayGaugeCloseRelayImportPanel?.();
+    window.relaygaugeCloseRelayImportPanel?.();
     showWorkspacePage("models", { step: "route" });
   });
   relayRetry.addEventListener("click", () => void readRelaySettings());

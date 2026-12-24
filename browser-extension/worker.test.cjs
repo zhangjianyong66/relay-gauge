@@ -190,7 +190,7 @@ test("debug logging stores response shapes and known metadata without arbitrary 
   let contentMessage;
   const content = createContext({ chrome: { runtime: { sendMessage(message) { contentMessage = message; } } } });
   runInContext(debugSource, content);
-  content.relayGaugeDebugLog({
+  content.relaygaugeDebugLog({
     operation_id: operationID, event: "request", method: "POST", stage: "request",
     path: "/api/user/auth/refresh?session=" + sentinel, duration_ms: 17, status: 200,
     result: "unexpected response: " + sentinel,
@@ -303,7 +303,7 @@ test("the same import ID is used after the service worker restarts and across Ke
 test("batch requires existing authorization and never starts the interactive grant flow", async () => {
   const app = browser();
   assert.deepEqual(await app.send("hello"), {
-    ok: true, version: 8, extension_version: require("./manifest.json").version, quote_check: true, batch: true, batch_sync_parallel: true, authorization_recovery: true,
+    ok: true, version: 9, extension_version: require("./manifest.json").version, quote_check: true, batch: true, batch_sync_parallel: true, authorization_recovery: true,
     rate_limit_recovery: true, proactive_sync: true, newapi_retry_missing: true, shuai_retry_missing: true,
   });
   for (const grant of [undefined, false]) {

@@ -35,7 +35,7 @@ export RELAYGAUGE_API_KEY
 
 在客户端的 `~/.codex/config.toml` 中填写以下配置，将 `model` 改为已保存路由的模型名称。远程使用时，将两个 URL 的协议和域名一起换成目标工作台的 HTTPS 地址，分别保留 `/v1` 和 `/v1/models` 路径。`stream_idle_timeout_ms = 240000` 为该 provider 留出 4 分钟空闲容忍，长推理时应高于 RelayGauge 默认 3 分钟上游空闲时限；RelayGauge 先分类并终止真正卡死的流。
 
-`RelayGauge` 是显示名称。提供方标识仍为 `relaygauge`，环境变量仍为 `RELAYGAUGE_API_KEY`，已有配置无需因更名而修改。
+`RelayGauge` 是显示名称。提供方标识为 `relaygauge`，环境变量为 `RELAYGAUGE_API_KEY`。重命名前的 Codex 配置和环境变量不会自动兼容，需按下方新示例更新客户端配置。
 
 ```toml
 model = "gpt-5.5"

@@ -11,7 +11,7 @@ const workspacePages = new Set(chrome.runtime.getManifest().externally_connectab
   return url.origin + "/";
 }));
 const productionWorkspace = workspacePages.values().next().value;
-const bridgeVersion = 8;
+const bridgeVersion = 9;
 const sites = new Map([
   ["neko", {
     origin: "https://www.999555999.com",
@@ -80,7 +80,7 @@ function saveDebugLog(entry) {
 
 function logOperation(operationID, site, stage, result) {
   void saveDebugLog({ timestamp: Date.now(), operation_id: operationID, site: site.origin,
-    event: "operation", ...relayGaugeDebug.requestMetadata({ stage, result }) });
+    event: "operation", ...relaygaugeDebug.requestMetadata({ stage, result }) });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -94,12 +94,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       message.event !== "request") return false;
   const url = parseURL(sender.url);
   if (!url || url.protocol !== "https:" || sender.frameId !== 0) return false;
-  const requestData = relayGaugeDebug.checkedSummary(message.request_data);
-  const responseData = relayGaugeDebug.checkedSummary(message.response_data);
+  const requestData = relaygaugeDebug.checkedSummary(message.request_data);
+  const responseData = relaygaugeDebug.checkedSummary(message.response_data);
   const safeEntry = {
     timestamp: Date.now(), operation_id: message.operation_id,
     site: url.origin, event: "request",
-    ...relayGaugeDebug.requestMetadata(message),
+    ...relaygaugeDebug.requestMetadata(message),
     ...(requestData ? { request_data: requestData } : {}),
     ...(responseData ? { response_data: responseData } : {}),
   };
@@ -426,7 +426,7 @@ async function cancelImport(session) {
   if (!session?.operationID) return;
   await chrome.scripting.executeScript({
     target: { tabId: session.siteTabId },
-    func: id => globalThis.relayGaugeRequestControl?.clear(id),
+    func: id => globalThis.relaygaugeRequestControl?.clear(id),
     args: [session.operationID],
   }).catch(() => {});
 }

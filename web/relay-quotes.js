@@ -31,9 +31,9 @@
   let extension = "";
   const busy = new Set();
   const status = id => statuses.get(id);
-  window.relayGaugeQuoteStatus = status;
+  window.relaygaugeQuoteStatus = status;
 
-  window.relayGaugeRenderQuote = (station, result, actions, disabled) => {
+  window.relaygaugeRenderQuote = (station, result, actions, disabled) => {
     const q = status(station.id);
     if (!q) return;
     const running = q.running || busy.has(station.id);
@@ -63,7 +63,7 @@
       b.addEventListener("click", run);
       actions.append(b);
     };
-    if (problem === "permission_required") button("去授权", () => window.relayGaugeOpenAuthorization(q).catch(e => showActionMessage(e.message, true)));
+    if (problem === "permission_required") button("去授权", () => window.relaygaugeOpenAuthorization(q).catch(e => showActionMessage(e.message, true)));
     if (["login_required", "account_changed"].includes(problem)) {
       const link = element("a", "button button-quiet button-small", "去登录");
       link.href = q.origin;
@@ -71,13 +71,13 @@
       link.rel = "noopener noreferrer";
       actions.append(link);
     }
-    if (problem === "upgrade" || problem === "extension") button("安装说明", () => window.relayGaugeOpenRelayImportPanel?.());
-    if (problem !== "token") button(running ? "核价中…" : "核查报价", () => window.relayGaugeSyncQuote(station.id));
+    if (problem === "upgrade" || problem === "extension") button("安装说明", () => window.relaygaugeOpenRelayImportPanel?.());
+    if (problem !== "token") button(running ? "核价中…" : "核查报价", () => window.relaygaugeSyncQuote(station.id));
     return { needsAction: problem || q.deviation || q.overdue, changed: q.reason !== "sync" && q.changed };
   };
 
   async function capability() {
-    try { extension = await window.relayGaugeQuoteCapability() ? "" : "upgrade"; }
+    try { extension = await window.relaygaugeQuoteCapability() ? "" : "upgrade"; }
     catch { extension = "extension"; }
   }
 
@@ -99,7 +99,7 @@
   }
 
   // Refresh the transport and any cleared failures without scheduling a new check.
-  window.relayGaugeRefreshQuoteStatus = async () => {
+  window.relaygaugeRefreshQuoteStatus = async () => {
     try { await refresh(await request(path + "status")); }
     catch { /* The next regular tick will refresh it. */ }
   };
@@ -120,7 +120,7 @@
         const { task } = result;
         let response;
         try {
-          response = await window.relayGaugeReadQuotes(task);
+          response = await window.relaygaugeReadQuotes(task);
         } catch (error) {
           response = { failure: error.code === "site_rate_limited" ? "rate_limited" : error.code || "unavailable",
             retry_until: error.retry_until || 0 };
@@ -146,7 +146,7 @@
     }
   }
 
-  window.relayGaugeSyncQuote = async id => {
+  window.relaygaugeSyncQuote = async id => {
     try {
       const rows = await request(path + "status");
       const q = rows.find(row => row.station_id === id);
@@ -179,7 +179,7 @@
     } finally { checking = false; }
   }
 
-  window.relayGaugeQuotesStart = () => {
+  window.relaygaugeQuotesStart = () => {
     if (started) return;
     started = true;
     window.setInterval(tick, 60000);
@@ -188,5 +188,5 @@
     document.addEventListener("visibilitychange", () => { if (!document.hidden) void tick(); });
     void tick();
   };
-  if (hasLoaded) window.relayGaugeQuotesStart();
+  if (hasLoaded) window.relaygaugeQuotesStart();
 })();

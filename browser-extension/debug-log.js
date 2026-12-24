@@ -1,8 +1,8 @@
 "use strict";
 
 (() => {
-  if (globalThis.relayGaugeDebugLogInstalled) return;
-  globalThis.relayGaugeDebugLogInstalled = true;
+  if (globalThis.relaygaugeDebugLogInstalled) return;
+  globalThis.relaygaugeDebugLogInstalled = true;
 
   const stages = new Set(["start", "end", "request", "account", "groups", "models", "keys", "prepare",
     "injection", "dispatch"]);
@@ -92,8 +92,8 @@
     return output;
   }
 
-  globalThis.relayGaugeDebug = { requestMetadata, checkedSummary };
-  globalThis.relayGaugeDebugLog = entry => {
+  globalThis.relaygaugeDebug = { requestMetadata, checkedSummary };
+  globalThis.relaygaugeDebugLog = entry => {
     try {
       const requestData = summarize(entry.request_data);
       const responseData = summarize(entry.response_data);

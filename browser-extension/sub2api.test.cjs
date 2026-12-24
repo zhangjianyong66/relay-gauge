@@ -52,7 +52,7 @@ function harness(overrides = {}, location = { origin, pathname: "/keys" }) {
   let token = "mock-session-token";
   runInNewContext(source, {
     chrome: { runtime: { id: "extension", onMessage: { addListener(fn) { listener = fn; } } } },
-    relayGaugeDebugLog(entry) { debugLogs.push(entry); },
+    relaygaugeDebugLog(entry) { debugLogs.push(entry); },
     window, location,
     localStorage: { getItem(key) { return key === "auth_token" ? token : null; } },
     crypto: webcrypto, TextEncoder, URLSearchParams, AbortSignal,

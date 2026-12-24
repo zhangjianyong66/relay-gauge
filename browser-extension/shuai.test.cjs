@@ -34,7 +34,7 @@ function harness(overrides = {}, withCache = false) {
   runInNewContext(controller + "\n" + source, {
     URL, Response, AbortController, DOMException, setTimeout, clearTimeout,
     chrome: { runtime: { id: "extension", onMessage: { addListener(fn) { listener = fn; } } } },
-    relayGaugeDebugLog(entry) { debugLogs.push(entry); },
+    relaygaugeDebugLog(entry) { debugLogs.push(entry); },
     location: { origin, pathname: "/keys" },
     localStorage: { getItem: () => "42" },
     navigator: { locks: { request: async (lock, _, callback) => {
