@@ -12,7 +12,7 @@
 
 | 目的 | 命令 | 浏览器范围 |
 | --- | --- | --- |
-| 日常开发 | `./scripts/test.sh affected` | 命中页面、扩展或其他浏览器验收相关改动时，除选中的回归外自动运行整套 `accept` |
+| 日常开发 | `./scripts/test.sh affected` | 优先运行改动对应的同名 Node/Go 测试；无唯一对应测试时回退到领域测试。命中页面、扩展或其他浏览器验收相关改动时，仍自动运行整套 `accept` |
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果，不启动服务或浏览器 |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
