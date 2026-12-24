@@ -465,6 +465,21 @@ func (s *store) initialize(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS codex_relay_cli_requests (
 			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS codex_relay_request_attempts (
+			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+			retry_group VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
+			retry_attempt INT UNSIGNED NOT NULL DEFAULT 0,
+			tool_call_count INT UNSIGNED NOT NULL DEFAULT 0,
+			tool_result_count INT UNSIGNED NOT NULL DEFAULT 0,
+			continuity_status VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+			failure_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+			KEY codex_relay_request_attempt_group (retry_group)
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS codex_relay_request_attempt_groups (
+			retry_group VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+			attempt_count INT UNSIGNED NOT NULL,
+			updated_at DATETIME(6) NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS codex_relay_request_stations (
 			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			station_id BIGINT NOT NULL,

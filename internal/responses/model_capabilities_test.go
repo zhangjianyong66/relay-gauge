@@ -11,7 +11,7 @@ import (
 
 func TestModelCatalogCapabilities(t *testing.T) {
 	w := httptest.NewRecorder()
-	writeResponsesModels(w, []string{"gpt-image-1", "gpt-6.3-astra", "gpt-5.5", "gpt-6.2-sol"})
+	writeResponsesModels(w, []string{"gpt-image-1", "gpt-6.3-astra", "gpt-5.5", "gpt-6.2-sol"}, "", profileStable)
 	var catalog struct {
 		Models []struct {
 			Slug             string
@@ -20,6 +20,7 @@ func TestModelCatalogCapabilities(t *testing.T) {
 			MaxContextWindow int                                    `json:"max_context_window"`
 			Levels           []struct{ Effort, Description string } `json:"supported_reasoning_levels"`
 			Default          json.RawMessage                        `json:"default_reasoning_level"`
+			DefaultVerbosity string                                 `json:"default_verbosity"`
 			Truncation       struct {
 				Mode  string
 				Limit int
@@ -34,7 +35,13 @@ func TestModelCatalogCapabilities(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	for i, m := range catalog.Models {
-		if m.Slug != want[i] || m.Priority != i || m.Default != nil || m.Levels == nil || m.Truncation.Mode != "tokens" || m.Truncation.Limit != 10000 {
+		wantDefault := json.RawMessage(nil)
+		wantVerbosity := ""
+		if m.Slug == "gpt-6.3-astra" {
+			wantDefault = json.RawMessage(`"high"`)
+			wantVerbosity = "medium"
+		}
+		if m.Slug != want[i] || m.Priority != i || string(m.Default) != string(wantDefault) || m.DefaultVerbosity != wantVerbosity || m.Levels == nil || m.Truncation.Mode != "tokens" || m.Truncation.Limit != 10000 {
 			t.Fatalf("unexpected metadata: %+v", m)
 		}
 		wantWindow, wantMax := 272000, 272000
@@ -70,7 +77,7 @@ func TestModelCatalogRejectsUnknownSlug(t *testing.T) {
 		}
 	}
 	w := httptest.NewRecorder()
-	writeResponsesModels(w, []string{"gpt-6.3-astra", "gpt-6.3-astra-custom"})
+	writeResponsesModels(w, []string{"gpt-6.3-astra", "gpt-6.3-astra-custom"}, "0.180.0", profileStable)
 	if w.Code != 503 || !strings.Contains(w.Body.String(), "model_catalog_metadata_missing") || !strings.Contains(w.Body.String(), "gpt-6.3-astra-custom") {
 		t.Fatalf("unknown model catalog response = %d %s", w.Code, w.Body)
 	}
@@ -95,5 +102,25 @@ func TestCodexModelContextsMatchPinnedCatalog(t *testing.T) {
 	}
 	if !reflect.DeepEqual(codexModelContexts, want) {
 		t.Fatalf("pinned Codex context map = %#v, want %#v", codexModelContexts, want)
+	}
+}
+
+func TestContextCapabilityDiagnosticSeparatesWindowAndDefaultCompaction(t *testing.T) {
+	got, ok := contextCapabilityFor("gpt-6.3-astra")
+	if !ok {
+		t.Fatal("Astra context diagnostic missing")
+	}
+	want := contextCapabilityDiagnostic{
+		workingWindowTokens:          272_000,
+		maximumWindowTokens:          872_000,
+		autoCompactDefaultTokens:     244_800,
+		autoCompactDefaultPercent:    90,
+		autoCompactValueIsClientSide: true,
+	}
+	if got != want {
+		t.Fatalf("Astra context diagnostic = %#v, want %#v", got, want)
+	}
+	if _, ok := contextCapabilityFor("unknown"); ok {
+		t.Fatal("unknown model received context diagnostics")
 	}
 }

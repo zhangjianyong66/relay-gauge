@@ -1,0 +1,8 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+
+astra.json is a modified extract of codex-rs/models-manager/models.json from
+https://github.com/openai/codex (rust-v0.179.0 and rust-v0.180.0), Apache-2.0.
+RelayGauge selects one model, filters fields and tools, and adds provenance.
+See scripts/codex-catalog.py for the exact transformations and source hashes.
+Include this notice and the accompanying LICENSE with distributions.

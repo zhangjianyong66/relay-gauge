@@ -218,6 +218,21 @@ def storage_root(disk):
     return fallback, "磁盘"
 
 
+def initialize_mysql(args, env, root, storage):
+    try:
+        subprocess.run([*args, "--initialize-insecure"], env=env, check=True, timeout=60, stderr=subprocess.PIPE)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+        if storage == "tmpfs":
+            return False
+        if isinstance(error, subprocess.CalledProcessError):
+            print(error.stderr.decode(errors="replace")[-1000:], file=sys.stderr)
+        log = root / "mysqld.log"
+        if log.exists():
+            print(log.read_text()[-2000:], file=sys.stderr)
+        raise
+    return True
+
+
 @contextmanager
 def temporary_mysql(env, disk):
     parent, storage = storage_root(disk)
@@ -233,18 +248,11 @@ def temporary_mysql(env, disk):
                 f"--socket={path}", f"--pid-file={work}/mysqld.pid", "--secure-file-priv=NULL",
                 "--skip-networking", "--mysqlx=OFF", "--log-error-verbosity=1"]
         args.append(f"--log-error={work}/mysqld.log")
-        try:
-            subprocess.run([*args, "--initialize-insecure"], env=env, check=True, timeout=60, stderr=subprocess.PIPE)
-        except subprocess.CalledProcessError as error:
-            if storage == "tmpfs":
-                print("mysqld 无法在 tmpfs 初始化，改用私有磁盘临时目录", file=sys.stderr)
-                with temporary_mysql(env, True) as instance:
-                    yield instance
-                return
-            print(error.stderr.decode(errors="replace")[-1000:], file=sys.stderr)
-            if (root / "mysqld.log").exists():
-                print((root / "mysqld.log").read_text()[-2000:], file=sys.stderr)
-            raise
+        if not initialize_mysql(args, env, root, storage):
+            print("mysqld 无法在 tmpfs 初始化，改用私有磁盘临时目录", file=sys.stderr)
+            with temporary_mysql(env, True) as instance:
+                yield instance
+            return
         server = subprocess.Popen(args, env=env, start_new_session=True)
         try:
             deadline = time.monotonic() + 30
