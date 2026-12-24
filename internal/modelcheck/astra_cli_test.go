@@ -36,7 +36,7 @@ func checkAstraTools(t *testing.T, bin, version string) {
 		out, err := cmd.Output()
 		if err != nil {
 			if slices.Contains(args, "multi_agent_v2") || slices.Contains(args, "--subagents") {
-				t.Fatalf("Codex CLI %s cannot start the multi-agent acceptance scenario (%v); verify that this CLI supports multi_agent_v2 and --subagents, then update the audited capability baseline before treating the version as supported", version, err)
+				t.Fatalf("Codex CLI %s failed the multi-agent acceptance command (%v); this is not a pass. Check CLI startup, configuration, and support for multi_agent_v2/--subagents. Update the audited capability baseline only after confirming the version limitation", version, err)
 			}
 			t.Fatalf("Codex CLI %s command %q failed: %v", version, args[0], err)
 		}
