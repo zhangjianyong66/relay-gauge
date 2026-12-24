@@ -734,6 +734,26 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			}
 		}
 		// The scheduler row serializes admission before this transaction takes a snapshot.
+		for _, target := range uniqueTargets {
+			var fingerprintActive bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_runs
+				WHERE group_id = ? AND status IN ('queued','running'))`, target.groupID).Scan(&fingerprintActive); err != nil {
+				return err
+			}
+			if fingerprintActive {
+				return errGroupRunActive
+			}
+			if automaticID == 0 {
+				var automaticQueued bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets
+					WHERE group_id=? AND run_id IS NULL)`, target.groupID).Scan(&automaticQueued); err != nil {
+					return err
+				}
+				if automaticQueued {
+					return errGroupRunActive
+				}
+			}
+		}
 		var existingID int64
 		placeholders := strings.Repeat("?,", len(groupIDs)-1) + "?"
 		err = tx.QueryRowContext(ctx, `SELECT runs.id FROM run_groups JOIN runs ON runs.id = run_groups.run_id

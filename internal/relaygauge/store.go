@@ -158,6 +158,9 @@ type store struct {
 	queueMu                  sync.Mutex
 	schedulerWake            chan struct{}
 	pendingTasks             map[int64]runTask
+	fingerprintPackage       fingerprintPackage
+	fingerprintPending       map[int64]fingerprintTask
+	fingerprintRunner        fingerprintRunner
 	closed                   bool
 	group                    sync.WaitGroup
 	closeOnce                sync.Once
@@ -253,6 +256,7 @@ func (s *store) start(ctx context.Context, database string) error {
 	s.schedulerWake = make(chan struct{}, 1)
 	s.billingWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
+	s.fingerprintPending = make(map[int64]fingerprintTask)
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
 		return err
@@ -598,6 +602,36 @@ func (s *store) initialize(ctx context.Context) error {
 			id TINYINT NOT NULL PRIMARY KEY
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO generation_scheduler (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_runs (
+			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			submission_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+			source_work_id BIGINT NULL,
+			station_id BIGINT NOT NULL,
+			group_id BIGINT NOT NULL,
+			model TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+			initiator VARCHAR(32) CHARACTER SET ascii NOT NULL,
+			accepted_instance CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+			base_url TEXT NOT NULL,
+			source_egress_json TEXT NOT NULL,
+			sampling_egress_json TEXT NOT NULL,
+			parameters_json TEXT NOT NULL,
+			question_set_sha256 CHAR(64) CHARACTER SET ascii NOT NULL,
+			package_version VARCHAR(128) CHARACTER SET ascii NOT NULL,
+			price_json TEXT NOT NULL,
+			result_json LONGTEXT NULL,
+			queue_timeout_ms BIGINT NOT NULL,
+			total_timeout_ms BIGINT NOT NULL,
+			idle_timeout_ms BIGINT NOT NULL,
+			status ENUM('queued','running','success','error') NOT NULL,
+			error TEXT NULL,
+			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			started_at TIMESTAMP(3) NULL,
+			finished_at TIMESTAMP(3) NULL,
+			UNIQUE KEY fingerprint_submission (submission_id),
+			KEY fingerprint_work_history (source_work_id, id),
+			KEY fingerprint_queue (status, id),
+			KEY fingerprint_group_active (group_id, status)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,
             enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1302,6 +1336,7 @@ func (s *store) close() {
 		s.queueMu.Lock()
 		s.closed = true
 		s.pendingTasks = nil
+		s.fingerprintPending = nil
 		s.cancel()
 		s.queueMu.Unlock()
 		s.group.Wait()
