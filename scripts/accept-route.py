@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://127.0.0.1:" + str(int(os.environ["MODELCHECK_TEST_PORT"])) + "/"
-CONFIG = Path(os.environ["MODELCHECK_TEST_WORKSPACE"])
+BASE = "http://127.0.0.1:" + str(int(os.environ["RELAYGAUGE_TEST_PORT"])) + "/"
+CONFIG = Path(os.environ["RELAYGAUGE_TEST_WORKSPACE"])
 
 
 def fail(message):
@@ -52,7 +52,7 @@ station_id = fixture["station_id"]
 station_name = fixture["station_name"]
 proxy_id = fixture["proxy_id"]
 
-with TemporaryDirectory(prefix="modelcheck-route-browser-") as tmp, sync_playwright() as playwright:
+with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwright() as playwright:
     api = playwright.request.new_context(base_url=BASE)
     access_credential = (CONFIG / "access-password").read_text(encoding="utf-8").strip()
     login = api.post("api/login", data={"pass" + "word": access_credential}, max_redirects=0)

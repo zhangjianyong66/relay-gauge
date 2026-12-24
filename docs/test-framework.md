@@ -16,7 +16,7 @@
 | 数据库集成 | Go 集成用例，每个用例建立随机库和账号 | `full`、`billing`、`relay`、`route` | 验证真实 MySQL 行为和并发 |
 | 全仓回归 | 全部 Node 与 Go 包，不含浏览器 | `./scripts/test.sh full` | 合并前或重要变更验收 |
 | 磁盘语义 | 全仓回归及持久化行为 | `./scripts/test.sh disk`，强制私有磁盘临时实例 | 检查真实落盘语义 |
-| 竞态 | modelcheck 包 Go Race Detector | `./scripts/test.sh race` | 并发逻辑回归 |
+| 竞态 | relaygauge 包 Go Race Detector | `./scripts/test.sh race` | 并发逻辑回归 |
 | 浏览器验收 | 临时工作台、正式扩展包、模拟接口与页面流程 | `./scripts/test.sh accept`；CI 的 `browser_accept` job | 独立运行完整浏览器套件 |
 | 手动调试 | 输出临时地址、workspace 目录和密码文件路径 | `./scripts/test.sh serve` | 保持服务至 `Ctrl+C` 后清理 |
 | 条件回归 | 真实本机 CLI、旧版迁移等 | 为 `full` 显式提供所需可执行文件 | 按条件执行，跳过单列 |
@@ -30,7 +30,7 @@
 入口按以下顺序工作。
 
 1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印选择后退出。
-2. 运行编排器回归及选中的 Node 测试。常规回归环境不继承数据库连接、部署配置、代理或 `MODELCHECK_LIVE_PRICE_TEST`。
+2. 运行编排器回归及选中的 Node 测试。常规回归环境不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
 3. 按需创建并核验私有临时 MySQL，浏览器验收及手动调试另起本地模拟上游。
 4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
@@ -41,7 +41,7 @@
 - 编排器回归覆盖范围选择、归属声明、条件跳过、环境过滤、socket 对端身份和失败时的清理报告。
 - 每次实际运行测试命令时执行编排器回归，`affected --dry-run` 保持只输出选择结果。
 - 修改测试编排器或 `test.sh` 时，`affected` 自动升级为全量 Node 与 Go 回归。
-- 未分类的 `internal/modelcheck` 改动选择完整 modelcheck 包和临时 MySQL，避免数据库用例在 quick 环境里被跳过。
+- 未分类的 `internal/relaygauge` 改动选择完整 relaygauge 包和临时 MySQL，避免数据库用例在 quick 环境里被跳过。
 - 对 `scripts/` 下受影响的 Python 和 shell 文件执行解释器编译或 shell 语法检查。
 - 将 Go 测试域、专项过滤器和允许的条件跳过项集中到 [`scripts/test_manifest.py`](../scripts/test_manifest.py)，选测编排器从同一份声明读取。
 - 新增 `.github/workflows/ci.yml`，在 GitHub Actions 中并行运行快速检查和隔离 MySQL 全量回归，并上传 JSON 测试报告。
@@ -76,7 +76,7 @@
 
 2026-12-23 在改动框架之前运行 `./scripts/test.sh full --parallel 4`。Node 310 项通过。Go 814 项通过，11 项因 ECS2、真实 CLI、迁移版本、性能基准或在线价格等额外条件跳过。临时 MySQL 的数据库和账号清理复核通过，总用时约 188 秒。跳过项没有计入通过。
 
-本轮新增的编排器测试有 13 项。修改完成后通过 `MODELCHECK_TEST_ALLOW_NON_TMPFS=1 ./scripts/test.sh full --parallel 4 --shuffle` 完成全量回归，编排器 13 项、Node 310 项和 Go 814 项通过，Go 有 11 项按外部条件跳过，数据库和账号清理复核通过，总用时约 153 秒。Python 编译、受影响 shell 语法和 `git diff --check` 检查通过。
+本轮新增的编排器测试有 13 项。修改完成后通过 `RELAYGAUGE_TEST_ALLOW_NON_TMPFS=1 ./scripts/test.sh full --parallel 4 --shuffle` 完成全量回归，编排器 13 项、Node 310 项和 Go 814 项通过，Go 有 11 项按外部条件跳过，数据库和账号清理复核通过，总用时约 153 秒。Python 编译、受影响 shell 语法和 `git diff --check` 检查通过。
 
 ## 后续设计方向
 
@@ -86,7 +86,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 ### 跳过项契约
 
-现有 Go 测试通过环境变量决定是否跳过，框架对少数可选测试维护带类别的清单。性能基准、外部服务、真实 CLI 和历史版本等跳过项分开报告。数据库集成用例不得因缺配置而算作成功。[真实 CLI](codex-cli.md#开发复验)通过 `MODELCHECK_TEST_CODEX` 指定本机程序运行 `full`；[在线价格](test-environment.md#外部访问边界)只能单独运行指定的 Go 用例。
+现有 Go 测试通过环境变量决定是否跳过，框架对少数可选测试维护带类别的清单。性能基准、外部服务、真实 CLI 和历史版本等跳过项分开报告。数据库集成用例不得因缺配置而算作成功。[真实 CLI](codex-cli.md#开发复验)通过 `RELAYGAUGE_TEST_CODEX` 指定本机程序运行 `full`；[在线价格](test-environment.md#外部访问边界)只能单独运行指定的 Go 用例。
 
 ### 持续集成
 

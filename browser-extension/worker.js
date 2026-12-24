@@ -11,7 +11,7 @@ const workspacePages = new Set(chrome.runtime.getManifest().externally_connectab
   return url.origin + "/";
 }));
 const productionWorkspace = workspacePages.values().next().value;
-const bridgeVersion = 8;
+const bridgeVersion = 9;
 const sites = new Map([
   ["neko", {
     origin: "https://www.999555999.com",
@@ -49,16 +49,16 @@ const genericSites = new Map([
   }],
 ]);
 const authorizationPage = chrome.runtime.getURL("authorize.html");
-const channel = "modelcheck-browser-relay";
+const channel = "relaygauge-browser-relay";
 const expiry = 30 * 60 * 1000;
 const workingTabs = new Set();
 const siteOperationQueues = new Map();
 const batchSessionToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const newKeyName = /^model-check-[a-f0-9]{24}$/;
-const newAPIKeyName = /^model-check-[a-f0-9]{18}$/;
-const dedicatedKeyName = /^model-check-[A-Za-z0-9]{1,98}$/;
+const newKeyName = /^(?:relaygauge|model-check)-[a-f0-9]{24}$/;
+const newAPIKeyName = /^(?:relaygauge|model-check)-[a-f0-9]{18}$/;
+const dedicatedKeyName = /^(?:relaygauge|model-check)-[A-Za-z0-9]{1,98}$/;
 const issuedSecret = /^sk-[A-Za-z0-9_-]{1,256}$/;
-const debugLogsKey = "modelcheck-debug-logs";
+const debugLogsKey = "relaygauge-debug-logs";
 const maxDebugLogs = 500;
 const siteRatePermits = new Map();
 
@@ -80,26 +80,26 @@ function saveDebugLog(entry) {
 
 function logOperation(operationID, site, stage, result) {
   void saveDebugLog({ timestamp: Date.now(), operation_id: operationID, site: site.origin,
-    event: "operation", ...modelCheckDebug.requestMetadata({ stage, result }) });
+    event: "operation", ...relaygaugeDebug.requestMetadata({ stage, result }) });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (message?.type === "modelcheck-rate-control") {
+  if (message?.type === "relaygauge-rate-control") {
     if (sender.id !== chrome.runtime.id) return false;
     void handleRateControl(message, sender).then(respond, () => respond(problem("site_api_unavailable")));
     return true;
   }
-  if (sender.id !== chrome.runtime.id || message?.type !== "modelcheck-debug-log" ||
+  if (sender.id !== chrome.runtime.id || message?.type !== "relaygauge-debug-log" ||
       typeof message.operation_id !== "string" || !batchSessionToken.test(message.operation_id) ||
       message.event !== "request") return false;
   const url = parseURL(sender.url);
   if (!url || url.protocol !== "https:" || sender.frameId !== 0) return false;
-  const requestData = modelCheckDebug.checkedSummary(message.request_data);
-  const responseData = modelCheckDebug.checkedSummary(message.response_data);
+  const requestData = relaygaugeDebug.checkedSummary(message.request_data);
+  const responseData = relaygaugeDebug.checkedSummary(message.response_data);
   const safeEntry = {
     timestamp: Date.now(), operation_id: message.operation_id,
     site: url.origin, event: "request",
-    ...modelCheckDebug.requestMetadata(message),
+    ...relaygaugeDebug.requestMetadata(message),
     ...(requestData ? { request_data: requestData } : {}),
     ...(responseData ? { response_data: responseData } : {}),
   };
@@ -426,7 +426,7 @@ async function cancelImport(session) {
   if (!session?.operationID) return;
   await chrome.scripting.executeScript({
     target: { tabId: session.siteTabId },
-    func: id => globalThis.modelCheckRequestControl?.clear(id),
+    func: id => globalThis.relaygaugeRequestControl?.clear(id),
     args: [session.operationID],
   }).catch(() => {});
 }
@@ -569,7 +569,7 @@ async function performSiteOperation(tab, site, message, current) {
   let result;
   try {
     if (!await current()) return problem("session_expired");
-    result = await chrome.tabs.sendMessage(tab.id, { type: "modelcheck-site", ...siteResponse(site), ...message },
+    result = await chrome.tabs.sendMessage(tab.id, { type: "relaygauge-site", ...siteResponse(site), ...message },
       { documentId: frame.documentId });
     if (!result?.ok) logOperation(message.operation_id, site, "dispatch", result?.code || "failed");
   } catch {
@@ -691,7 +691,7 @@ async function operate(message, sender) {
     if (!official) return problem("tab_closed");
     if (message.action === "model_start") return acquireSitePermit(site.origin, 40000, "models", site.id);
       if (message.action === "model_finish") {
-      const result = await handleRateControl({ type: "modelcheck-rate-control", action: "result",
+      const result = await handleRateControl({ type: "relaygauge-rate-control", action: "result",
         origin: site.origin, site_id: site.id, permit: message.permit, outcome: message.outcome,
         retry_until: message.retry_until }, { url: site.origin + site.path, frameId: 0 });
       return result;
@@ -894,7 +894,7 @@ async function authorize(message, sender) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (message?.type !== "modelcheck-site-authorization") return false;
+  if (message?.type !== "relaygauge-site-authorization") return false;
   void authorize(message, sender).then(reply, () => reply(problem("not_ready")));
   return true;
 });

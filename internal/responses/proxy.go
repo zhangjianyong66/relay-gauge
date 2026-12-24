@@ -17,11 +17,11 @@ import (
 	"strings"
 	"time"
 
-	"modelcheck/internal/gptmodel"
-	"modelcheck/internal/logging"
-	"modelcheck/internal/openai"
-	"modelcheck/internal/relaytransport"
-	"modelcheck/internal/validation"
+	"relaygauge/internal/gptmodel"
+	"relaygauge/internal/logging"
+	"relaygauge/internal/openai"
+	"relaygauge/internal/relaytransport"
+	"relaygauge/internal/validation"
 )
 
 const (
@@ -837,7 +837,7 @@ func writeRelayLookupError(w http.ResponseWriter, err error, model string) {
 }
 
 func rejectResponsesKey(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", `Bearer realm="modelcheck"`)
+	w.Header().Set("WWW-Authenticate", `Bearer realm="relaygauge"`)
 	relayError(w, http.StatusUnauthorized, "invalid_api_key", ErrUnauthorized.Error())
 }
 

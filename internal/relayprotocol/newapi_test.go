@@ -91,11 +91,11 @@ func TestNewAPICurrentProtocol(t *testing.T) {
 				}
 			case "2":
 				items = append(items,
-					map[string]any{"id": 5, "group": "low", "name": "model-check-1", "status": 1, "expired_time": -1, "unlimited_quota": true, "key": "ignored"},
-					map[string]any{"id": 4, "group": "low", "name": "model-check-2", "status": 1, "expired_time": 1, "unlimited_quota": true},
-					map[string]any{"id": 3, "group": "low", "name": "model-check-3", "status": 1, "expired_time": -1, "remain_quota": 0},
-					map[string]any{"id": 2, "group": "low", "name": "model-check-4", "status": 2, "expired_time": -1, "unlimited_quota": true},
-					map[string]any{"id": 1, "group": "low", "name": "model-check-5", "status": 1, "expired_time": -1, "unlimited_quota": true, "model_limits_enabled": true},
+					map[string]any{"id": 5, "group": "low", "name": "relaygauge-1", "status": 1, "expired_time": -1, "unlimited_quota": true, "key": "ignored"},
+					map[string]any{"id": 4, "group": "low", "name": "relaygauge-2", "status": 1, "expired_time": 1, "unlimited_quota": true},
+					map[string]any{"id": 3, "group": "low", "name": "relaygauge-3", "status": 1, "expired_time": -1, "remain_quota": 0},
+					map[string]any{"id": 2, "group": "low", "name": "relaygauge-4", "status": 2, "expired_time": -1, "unlimited_quota": true},
+					map[string]any{"id": 1, "group": "low", "name": "relaygauge-5", "status": 1, "expired_time": -1, "unlimited_quota": true, "model_limits_enabled": true},
 				)
 			default:
 				t.Error("unexpected list page")
@@ -107,7 +107,7 @@ func TestNewAPICurrentProtocol(t *testing.T) {
 			if r.Header.Get("Authorization") != "Bearer access-two" {
 				t.Error("unexpected detail authentication")
 			}
-			fmt.Fprint(w, `{"success":true,"data":{"id":5,"name":"model-check-1","group":"low","status":1,"expired_time":-1,"unlimited_quota":true,"key":"full*****key"}}`)
+			fmt.Fprint(w, `{"success":true,"data":{"id":5,"name":"relaygauge-1","group":"low","status":1,"expired_time":-1,"unlimited_quota":true,"key":"full*****key"}}`)
 		case "POST /api/token/5/key":
 			body, err := io.ReadAll(r.Body)
 			if err != nil || len(body) != 0 || r.Header.Get("Authorization") != "Bearer access-two" {
@@ -122,7 +122,7 @@ func TestNewAPICurrentProtocol(t *testing.T) {
 				Unlimited      bool   `json:"unlimited_quota"`
 				AllowUserQuota *bool  `json:"allow_user_quota_query"`
 			}
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Name != "model-check" || body.Group != "daily" ||
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Name != "relaygauge" || body.Group != "daily" ||
 				body.ExpiredTime != -1 || !body.Unlimited || body.AllowUserQuota == nil || *body.AllowUserQuota ||
 				r.Header.Get("Idempotency-Key") != "" || r.Header.Get("Authorization") != "Bearer access-two" {
 				t.Error("unexpected creation request")
@@ -168,8 +168,8 @@ func TestNewAPICurrentProtocol(t *testing.T) {
 	if key, err := relay.Reveal(ctx, session, "daily", "5"); !errors.Is(err, ErrRejected) || key != "" {
 		t.Fatalf("reveal accepted a key from a different group, error = %v", err)
 	}
-	if created, err := relay.Create(ctx, session, "daily", "model-check", "unused"); err != nil ||
-		created != (Key{Name: "model-check", GroupID: "daily"}) {
+	if created, err := relay.Create(ctx, session, "daily", "relaygauge", "unused"); err != nil ||
+		created != (Key{Name: "relaygauge", GroupID: "daily"}) {
 		t.Fatalf("unexpected creation result %#v, error = %v", created, err)
 	}
 }
@@ -201,9 +201,9 @@ func TestNewAPILegacyProtocol(t *testing.T) {
 			case "GET /api/user/self/groups":
 				fmt.Fprint(w, `{"success":true,"data":{"default":{"ratio":1,"desc":"OpenAI 默认"},"unknown":{"ratio":2,"desc":"通用"},"auto":{"ratio":"自动"}}}`)
 			case "GET /api/token/":
-				fmt.Fprint(w, `{"success":true,"data":{"page":1,"page_size":100,"total":1,"items":[{"id":19,"name":"model-check-k7p4x9","group":"default","status":1,"expired_time":-1,"unlimited_quota":true,"key":"legacy-secret"}]}}`)
+				fmt.Fprint(w, `{"success":true,"data":{"page":1,"page_size":100,"total":1,"items":[{"id":19,"name":"relaygauge-k7p4x9","group":"default","status":1,"expired_time":-1,"unlimited_quota":true,"key":"legacy-secret"}]}}`)
 			case "GET /api/token/19":
-				fmt.Fprint(w, `{"success":true,"data":{"id":19,"name":"model-check-k7p4x9","group":"default","status":1,"expired_time":-1,"unlimited_quota":true,"key":"legacy-secret"}}`)
+				fmt.Fprint(w, `{"success":true,"data":{"id":19,"name":"relaygauge-k7p4x9","group":"default","status":1,"expired_time":-1,"unlimited_quota":true,"key":"legacy-secret"}}`)
 			case "POST /api/token/":
 				fmt.Fprint(w, `{"success":true,"message":""}`)
 			default:
@@ -228,7 +228,7 @@ func TestNewAPILegacyProtocol(t *testing.T) {
 		t.Fatalf("legacy groups = %#v, error = %v", groups, err)
 	}
 	if keys, err := relay.Keys(ctx, session, "default"); err != nil || len(keys) != 1 ||
-		keys[0] != (Key{ID: "19", Name: "model-check-k7p4x9", GroupID: "default", Usable: true}) {
+		keys[0] != (Key{ID: "19", Name: "relaygauge-k7p4x9", GroupID: "default", Usable: true}) {
 		t.Fatalf("legacy key metadata = %#v, error = %v", keys, err)
 	}
 	if keys, err := relay.Keys(ctx, session, ""); err != nil || len(keys) != 1 || keys[0].GroupID != "default" {
@@ -237,7 +237,7 @@ func TestNewAPILegacyProtocol(t *testing.T) {
 	if key, err := relay.Reveal(ctx, session, "default", "19"); err != nil || key != "sk-legacy-secret" {
 		t.Fatalf("legacy reveal failed, error = %v", err)
 	}
-	if _, err := relay.Create(ctx, session, "default", "model-check", ""); err != nil {
+	if _, err := relay.Create(ctx, session, "default", "relaygauge", ""); err != nil {
 		t.Fatalf("legacy creation failed, error = %v", err)
 	}
 }
@@ -386,7 +386,7 @@ func TestNewAPICreateUncertainty(t *testing.T) {
 				fmt.Fprint(w, example.body)
 			})
 			session := &Session{ProtocolVersion: newAPICurrentVersion, AccessToken: "access"}
-			_, err := relay.Create(context.Background(), session, "default", "model-check", "")
+			_, err := relay.Create(context.Background(), session, "default", "relaygauge", "")
 			if !errors.Is(err, example.want) || strings.Contains(err.Error(), "hidden upstream detail") {
 				t.Fatalf("creation error = %v, want %v", err, example.want)
 			}

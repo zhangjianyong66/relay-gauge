@@ -12,8 +12,8 @@ import (
 	"testing/iotest"
 	"time"
 
-	"modelcheck/internal/openai"
-	"modelcheck/internal/responses"
+	"relaygauge/internal/openai"
+	"relaygauge/internal/responses"
 )
 
 func TestResponsesLookupFailures(t *testing.T) {

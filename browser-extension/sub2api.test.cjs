@@ -52,7 +52,7 @@ function harness(overrides = {}, location = { origin, pathname: "/keys" }) {
   let token = "mock-session-token";
   runInNewContext(source, {
     chrome: { runtime: { id: "extension", onMessage: { addListener(fn) { listener = fn; } } } },
-    modelCheckDebugLog(entry) { debugLogs.push(entry); },
+    relaygaugeDebugLog(entry) { debugLogs.push(entry); },
     window, location,
     localStorage: { getItem(key) { return key === "auth_token" ? token : null; } },
     crypto: webcrypto, TextEncoder, URLSearchParams, AbortSignal,
@@ -75,7 +75,7 @@ function harness(overrides = {}, location = { origin, pathname: "/keys" }) {
     },
   });
   const send = (message = {}) => new Promise(resolve => listener(
-    { type: "modelcheck-site", origin: location.origin, site_id: "sub2api", version: "v0.2.28", action: "list", ...message },
+    { type: "relaygauge-site", origin: location.origin, site_id: "sub2api", version: "v0.2.28", action: "list", ...message },
     { id: "extension" }, result => setImmediate(() => resolve(JSON.parse(JSON.stringify(result)))),
   ));
   const prepare = (message = {}) => send({
@@ -105,7 +105,7 @@ test("records HTTP status once for early failures in Sub2API and Neko requests",
   assert.equal(logged[0].result, "login_required");
 });
 
-test("lists eligible fixed groups after reading all key pages and exposes only metadata", async () => {
+test("lists eligible fixed groups, preserves legacy Key names, and exposes only metadata", async () => {
   const { send, calls } = harness({
     "GET /api/v1/keys": ({ query }) => Number(query.get("page")) === 1
       ? page(Array.from({ length: 100 }, (_, i) => ({ ...record, id: i + 100, group_id: null })), 1, 101)

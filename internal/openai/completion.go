@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"modelcheck/internal/relaytransport"
+	"relaygauge/internal/relaytransport"
 )
 
 const (
@@ -135,8 +135,8 @@ func (completion *Completion) request(ctx context.Context, baseURL, model, apiKe
 	request.Header.Set("Authorization", "Bearer "+apiKey)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	request.Header.Set("Originator", "modelcheck_pelican")
-	request.Header.Set("User-Agent", "modelcheck-pelican/1")
+	request.Header.Set("Originator", "relaygauge_pelican")
+	request.Header.Set("User-Agent", "relaygauge-pelican/1")
 	request.Header.Set("X-Client-Request-Id", requestID)
 	request.Header.Set("Session-Id", requestID)
 	request.Header.Set("Thread-Id", requestID)

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"modelcheck/internal/proxysub"
+	"relaygauge/internal/proxysub"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/log"

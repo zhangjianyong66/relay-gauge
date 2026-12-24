@@ -18,7 +18,7 @@ function control(fetchImpl) {
     },
   });
   runInContext(source, context);
-  return context.modelCheckRequestControl;
+  return context.relaygaugeRequestControl;
 }
 
 test("reuses valid directory responses in one task and clears cache for a new task", async () => {

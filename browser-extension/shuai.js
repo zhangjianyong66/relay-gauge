@@ -2,11 +2,11 @@
 
 (() => {
   const origin = "https://api.shuaiapi.com";
-  if (location.origin !== origin || globalThis.modelCheckShuaiInstalled) return;
-  globalThis.modelCheckShuaiInstalled = true;
+  if (location.origin !== origin || globalThis.relaygaugeShuaiInstalled) return;
+  globalThis.relaygaugeShuaiInstalled = true;
 
   const accountPattern = /^browser:shuai:[a-f0-9]{64}$/;
-  const keyName = /^model-check-[A-Za-z0-9]+$/;
+  const keyName = /^(?:relaygauge|model-check)-[A-Za-z0-9]+$/;
   const pageSize = 100;
   const groupCacheTTL = 60000;
   const authChannel = new BroadcastChannel("hlool-auth-session");
@@ -24,7 +24,7 @@
   }
 
   function siteFetch(input, options) {
-    return globalThis.modelCheckRequestControl ? globalThis.modelCheckRequestControl.fetch(input, options) : fetch(input, options);
+    return globalThis.relaygaugeRequestControl ? globalThis.relaygaugeRequestControl.fetch(input, options) : fetch(input, options);
   }
 
   function numericID(id) {
@@ -99,7 +99,7 @@
       outcome = response ? error?.message : "network_error";
       throw error;
     } finally {
-      globalThis.modelCheckDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage: "request", method,
+      globalThis.relaygaugeDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage: "request", method,
         path, request_data: body, response_data: result?.data ?? result, duration_ms: Date.now() - started,
         status: response?.status, result: outcome });
     }
@@ -288,7 +288,7 @@
   }
 
   function logRecovery(result) {
-    globalThis.modelCheckDebugLog?.({ event: "request", operation_id: operationID, stage: "prepare", result });
+    globalThis.relaygaugeDebugLog?.({ event: "request", operation_id: operationID, stage: "prepare", result });
   }
 
   async function prepare(session, message) {
@@ -335,11 +335,11 @@
 
   async function operate(message) {
     operationID = message.operation_id;
-    globalThis.modelCheckRequestControl?.begin(operationID,
+    globalThis.relaygaugeRequestControl?.begin(operationID,
       message.retry_missing === true || (message.action === "list" && message.refresh_groups !== false), { deadline: message.deadline });
     if (location.pathname !== "/keys") fail("login_required");
     const session = await currentSession();
-    globalThis.modelCheckRequestControl?.bindAccount(session.id);
+    globalThis.relaygaugeRequestControl?.bindAccount(session.id);
     const account = await accountIdentity(session.id);
     if (message.action === "prepare") {
       if (account.account_id !== message.account_id || account.official_account_id !== message.official_account_id) fail("account_changed");
@@ -365,8 +365,8 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    const respond = result => reply(globalThis.modelCheckRequestControl?.finish(result) ?? result);
-    if (sender.id !== chrome.runtime.id || message?.type !== "modelcheck-site") return false;
+    const respond = result => reply(globalThis.relaygaugeRequestControl?.finish(result) ?? result);
+    if (sender.id !== chrome.runtime.id || message?.type !== "relaygauge-site") return false;
     if ((message.retry_missing !== undefined && (message.retry_missing !== true || message.action !== "prepare" ||
           message.recovery_only !== true || message.key_id !== undefined)) ||
         message.origin !== origin || !["list", "prepare"].includes(message.action) ||
@@ -377,7 +377,7 @@
       respond({ ok: false, code: "invalid_request" });
       return false;
     }
-    globalThis.modelCheckSiteID = "shuai";
+    globalThis.relaygaugeSiteID = "shuai";
     if (running) {
       respond({ ok: false, code: "busy" });
       return false;

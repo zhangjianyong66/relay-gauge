@@ -264,7 +264,7 @@ func TestStreamRequestAndProgress(t *testing.T) {
 		}
 		message := input[0].(map[string]any)
 		content := message["content"].([]any)
-		if content[0].(map[string]any)["text"] != "固定题目" || req.Header.Get("Originator") != "modelcheck_pelican" || req.Header.Get("X-Client-Request-Id") == "" {
+		if content[0].(map[string]any)["text"] != "固定题目" || req.Header.Get("Originator") != "relaygauge_pelican" || req.Header.Get("X-Client-Request-Id") == "" {
 			t.Errorf("request body or CLI-like headers = %#v, %v", payload, req.Header)
 		}
 		body := "\xef\xbb\xbf: keepalive\n\n" +

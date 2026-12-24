@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"modelcheck/internal/openai"
-	"modelcheck/internal/sse"
+	"relaygauge/internal/openai"
+	"relaygauge/internal/sse"
 )
 
 const chatProtocol = "chat_completions"

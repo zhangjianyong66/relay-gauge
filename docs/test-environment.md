@@ -37,10 +37,10 @@
 
 - 模型请求一律走[模拟上游](test-upstream.md)。真实 Codex CLI 是本机客户端，不是外部模型授权；仅按[开发复验](codex-cli.md#开发复验)为一次 `full` 指定可执行文件。
 - 真实站点只能作为独立手动验收，事先明确授权目标、操作和清理范围。`serve` 只提供隔离工作台，不授予访问外站或创建 Key 的权限。无法隔离模型流量时停止该场景。
-- 常规回归清除 `MODELCHECK_LIVE_PRICE_TEST`，即使父进程已设置也不得触发在线价格请求。只有单独获准核查官方价格时，才运行下面这一条命令；不要全局导出该变量，也不要传给 `test.sh`：
+- 常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，即使父进程已设置也不得触发在线价格请求。只有单独获准核查官方价格时，才运行下面这一条命令；不要全局导出该变量，也不要传给 `test.sh`：
 
 ```bash
-MODELCHECK_LIVE_PRICE_TEST=1 go test -count=1 -v -run '^TestFetchOfficialPricesLive$' ./internal/modelcheck
+RELAYGAUGE_LIVE_PRICE_TEST=1 go test -count=1 -v -run '^TestFetchOfficialPricesLive$' ./internal/relaygauge
 ```
 
 ## 执行与收尾

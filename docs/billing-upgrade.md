@@ -22,7 +22,7 @@
 
 本机服务处于 `inactive` 或 `failed` 时，可直接运行 `./deploy/deploy-local.sh --deploy`，无需先启动旧服务。脚本保留原程序文件，校验并沿用已有的 `previous-good`，不会把停机时的程序登记为健康版本。如果没有该记录，部署失败时只恢复原文件并保持停机。已有记录损坏、回滚文件校验失败或运行中的服务未通过健康检查时，脚本拒绝替换。数据库身份核验通过仍可能遇到启动超时，排查时可检查共享库的 `sys.innodb_lock_waits`，确认是否有旧事务阻塞 `runs` 表更新。
 
-只有经过健康检查的版本才会登记为可回滚版本。有健康回滚版本时，候选启动失败或健康检查超时后，脚本自动恢复并启动上一个健康版本。若恢复版本也未通过健康检查，服务保持停止，日志记录会指出失败阶段。查看本机日志可运行 `journalctl --user -u modelcheck.service -n 100 --no-pager`，查看 ECS2 日志可运行 `ssh "${MODELCHECK_REMOTE_USER:-root}@${MODELCHECK_REMOTE_HOST}" journalctl -u "$MODELCHECK_MC_SERVICE" -n 100 --no-pager`。
+只有经过健康检查的版本才会登记为可回滚版本。有健康回滚版本时，候选启动失败或健康检查超时后，脚本自动恢复并启动上一个健康版本。若恢复版本也未通过健康检查，服务保持停止，日志记录会指出失败阶段。查看本机日志可运行 `journalctl --user -u relaygauge.service -n 100 --no-pager`，查看 ECS2 日志可运行 `ssh "${RELAYGAUGE_REMOTE_USER:-root}@${RELAYGAUGE_REMOTE_HOST}" journalctl -u "$RELAYGAUGE_MC_SERVICE" -n 100 --no-pager`。
 
 部署命令由操作者显式运行。脚本不会在后台自行部署或重启服务。
 

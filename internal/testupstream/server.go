@@ -24,7 +24,7 @@ import (
 )
 
 // ScenarioHeader selects a configured scenario for one request. It is meant
-// for clients that call this test service directly. ModelCheck integration
+// for clients that call this test service directly. RelayGauge integration
 // tests select scenarios through the model mapping instead.
 const ScenarioHeader = "X-Test-Scenario"
 

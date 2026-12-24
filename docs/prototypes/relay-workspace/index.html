@@ -946,13 +946,13 @@ document.getElementById('mark').innerHTML=icon('pulse');
           <pre id="access-url">https://relaygauge.example.com/v1</pre>
           <div class="panel-head"><strong>Codex 配置示例</strong>${button('复制配置','copy-config',{value:'access-example',symbol:'copy'})}</div>
           <pre id="access-example">model = "${escape(sampleModel)}"
-model_provider = "modelcheck"
+model_provider = "relaygauge"
 
-[model_providers.modelcheck]
+[model_providers.relaygauge]
 name = "RelayGauge"
 base_url = "https://relaygauge.example.com/v1"
 model_catalog_url = "https://relaygauge.example.com/v1/models"
-env_key = "MODELCHECK_API_KEY"
+env_key = "RELAYGAUGE_API_KEY"
 wire_api = "responses"
 supports_websockets = false</pre>
           <small>请将示例地址替换为工作台的实际地址。Chat Completions 客户端使用相同的 Base URL 和 Key。</small>

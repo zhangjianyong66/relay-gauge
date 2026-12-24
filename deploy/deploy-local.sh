@@ -13,14 +13,14 @@ shift || true
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source deploy/load-config.sh
-require_deploy_vars MODELCHECK_LOCAL_TUNNEL_SERVICE MODELCHECK_LOCAL_PORT
+require_deploy_vars RELAYGAUGE_LOCAL_TUNNEL_SERVICE RELAYGAUGE_LOCAL_PORT
 source deploy/timing.sh
 timing_start 本机 核验环境
 trap 'timing_finish "$?"' EXIT
 
-service=modelcheck.service
-tunnel=$MODELCHECK_LOCAL_TUNNEL_SERVICE
-url=http://127.0.0.1:$MODELCHECK_LOCAL_PORT/login
+service=relaygauge.service
+tunnel=$RELAYGAUGE_LOCAL_TUNNEL_SERVICE
+url=http://127.0.0.1:$RELAYGAUGE_LOCAL_PORT/login
 
 fail() { echo "$*" >&2; exit 1; }
 for tool in systemctl curl flock sha256sum awk ss pgrep install date mkdir mktemp mv rm cp go sleep chmod; do
@@ -30,8 +30,8 @@ done
 exec_start=$(systemctl --user show "$service" --property=ExecStart --value) || fail "无法读取 $service 配置。"
 target=${exec_start#*path=}
 target=${target%%[[:space:]]*}
-[[ $target == */modelcheck && -f $target && -x $target && ! -L $target ]] ||
-  fail "无法从 $service 配置定位可更新的 modelcheck 程序。"
+[[ $target == */relaygauge && -f $target && -x $target && ! -L $target ]] ||
+  fail "无法从 $service 配置定位可更新的 relaygauge 程序。"
 target_dir=${target%/*}
 config_dir=$(awk '
   {
@@ -45,7 +45,7 @@ config_dir=$(awk '
 ' <<<"$exec_start")
 config_dir=${config_dir%;}
 [[ $config_dir == /* ]] || fail "无法从 $service 配置定位绝对路径的数据库配置目录。"
-releases="$target_dir/.modelcheck-releases"
+releases="$target_dir/.relaygauge-releases"
 previous_file="$releases/previous-good"
 [[ -d $config_dir && ! -L $config_dir ]] || fail "本机配置目录不存在或是符号链接。"
 
@@ -67,12 +67,12 @@ wait_ready() {
 }
 
 hash_file() { sha256sum -- "$1" | awk '{print $1}'; }
-release_path() { printf '%s/%s/modelcheck' "$releases" "$1"; }
+release_path() { printf '%s/%s/relaygauge' "$releases" "$1"; }
 
 save_release() {
   local source=$1 digest=$2 destination directory
   directory="$releases/$digest"
-  destination="$directory/modelcheck"
+  destination="$directory/relaygauge"
   mkdir -p -m 700 -- "$directory"
   if [[ -e $destination ]]; then
     [[ -f $destination && ! -L $destination && $(hash_file "$destination") == "$digest" ]] ||
@@ -104,7 +104,7 @@ write_previous() {
 }
 
 install_binary() {
-  local source=$1 temporary="$target_dir/.modelcheck-install.$$"
+  local source=$1 temporary="$target_dir/.relaygauge-install.$$"
   install -m 755 -- "$source" "$temporary" || return 1
   mv -T -- "$temporary" "$target"
 }
@@ -114,7 +114,7 @@ systemctl --user is-active --quiet "$tunnel" || fail "$tunnel 未运行。请保
 
 if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
-  exec 9>"$target_dir/.modelcheck-deploy.lock"
+  exec 9>"$target_dir/.relaygauge-deploy.lock"
   flock -n 9 || fail "已有本机部署操作正在运行。"
   load_previous
   current_digest=$(hash_file "$target")
@@ -125,9 +125,9 @@ if [[ $mode == --rollback ]]; then
   save_release "$target" "$current_digest"
   timing_phase 停止服务
   systemctl --user stop "$service" || fail "无法停止本机候选服务。"
-  if [[ -n $(ss -H -lnt "sport = :$MODELCHECK_LOCAL_PORT") ]]; then
+  if [[ -n $(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") ]]; then
     systemctl --user start "$service" >/dev/null 2>&1 || true
-    fail "$MODELCHECK_LOCAL_PORT 端口仍有监听进程，已恢复原服务，拒绝回滚。"
+    fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程，已恢复原服务，拒绝回滚。"
   fi
   timing_phase 安装回滚版本
   install_binary "$rollback_binary"
@@ -146,13 +146,13 @@ if [[ $mode == --rollback ]]; then
   exit 0
 fi
 
-work=$(mktemp -d "$target_dir/.modelcheck-deploy.XXXXXXXX")
+work=$(mktemp -d "$target_dir/.relaygauge-deploy.XXXXXXXX")
 cleanup_work() { rm -rf -- "$work"; }
 trap 'timing_finish "$?"; cleanup_work' EXIT
 timing_phase 构建程序
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$work/modelcheck" ./cmd/modelcheck
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$work/relaygauge" ./cmd/relaygauge
 timing_phase 核验数据库
-"$work/modelcheck" -config-dir "$config_dir" -check-db
+"$work/relaygauge" -config-dir "$config_dir" -check-db
 
 if [[ $mode == --check ]]; then
   timing_phase 检查当前服务
@@ -162,7 +162,7 @@ if [[ $mode == --check ]]; then
 fi
 
 timing_phase 检查当前服务
-exec 9>"$target_dir/.modelcheck-deploy.lock"
+exec 9>"$target_dir/.relaygauge-deploy.lock"
 flock -n 9 || fail "已有本机部署操作正在运行。"
 previous=
 current_was_healthy=false
@@ -219,11 +219,11 @@ trap 'exit 143' TERM HUP
 
 timing_phase 停止服务
 systemctl --user stop "$service" || fail "无法停止本机服务。"
-[[ -z $(ss -H -lnt "sport = :$MODELCHECK_LOCAL_PORT") ]] || fail "$MODELCHECK_LOCAL_PORT 端口仍有监听进程。"
-if pgrep -x modelcheck >/dev/null; then fail "本机仍有 modelcheck 进程。"; fi
+[[ -z $(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") ]] || fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程。"
+if pgrep -x relaygauge >/dev/null; then fail "本机仍有 relaygauge 进程。"; fi
 rollback_on_exit=true
 timing_phase 安装新版本
-install_binary "$work/modelcheck"
+install_binary "$work/relaygauge"
 timing_phase 启动服务
 systemctl --user start "$service" || fail "候选程序启动失败。"
 timing_phase 等待服务就绪

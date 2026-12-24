@@ -34,7 +34,7 @@ function harness(overrides = {}, withCache = false) {
   runInNewContext(controller + "\n" + source, {
     URL, Response, AbortController, DOMException, setTimeout, clearTimeout,
     chrome: { runtime: { id: "extension", onMessage: { addListener(fn) { listener = fn; } } } },
-    modelCheckDebugLog(entry) { debugLogs.push(entry); },
+    relaygaugeDebugLog(entry) { debugLogs.push(entry); },
     location: { origin, pathname: "/keys" },
     localStorage: { getItem: () => "42" },
     navigator: { locks: { request: async (lock, _, callback) => {
@@ -62,7 +62,7 @@ function harness(overrides = {}, withCache = false) {
     },
   });
   const send = (message = {}) => new Promise(resolve => listener(
-    { type: "modelcheck-site", origin, action: "list", ...message },
+    { type: "relaygauge-site", origin, action: "list", ...message },
     { id: "extension" }, result => resolve(JSON.parse(JSON.stringify(result))),
   ));
   const prepare = (message = {}) => send({
@@ -81,7 +81,7 @@ test("records the HTTP status and failure when a successful response has invalid
   );
 });
 
-test("lists fixed groups, checks eligibility, and reads all key pages", async () => {
+test("lists fixed groups, checks eligibility, reads all pages, and recognizes persisted legacy Key names", async () => {
   const blockedGroup = "GPT-Needs-Deposit";
   const modelQueries = [];
   const { send, calls } = harness({

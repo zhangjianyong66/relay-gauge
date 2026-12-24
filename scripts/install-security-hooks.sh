@@ -42,7 +42,7 @@ esac
 gitdir=$(git rev-parse --absolute-git-dir)
 [[ $gitdir != *['*?[]']* && $gitdir != *$'\n'* ]] || fail 'Git 元数据目录含模式字符。'
 key="includeIf.gitdir:$gitdir.path"
-settings="$gitdir/modelcheck-security.config"
+settings="$gitdir/relaygauge-security.config"
 if [[ $mode == --uninstall ]]; then
   [[ $(git config --local --get-all "$key") == "$settings" ]] || fail '未找到独立的本项目 Hooks 配置，拒绝更改。'
   git config --local --fixed-value --unset-all "$key" "$settings"
@@ -50,7 +50,7 @@ if [[ $mode == --uninstall ]]; then
   echo '已移除当前工作树的安全钩子，保留用户工具和私有规则。'
   exit 0
 fi
-if git config --get core.hooksPath >/dev/null || git config --get modelcheck.sensitivePatterns >/dev/null ||
+if git config --get core.hooksPath >/dev/null || git config --get relaygauge.sensitivePatterns >/dev/null ||
     [[ -e $settings || -L $settings ]] || git config --local --get-all "$key" >/dev/null; then
   fail '已配置 Hooks 或私有规则，请先核对；不会覆盖现有设置。'
 fi
@@ -67,7 +67,7 @@ rollback() {
 }
 trap rollback ERR
 if [[ $mode == --private ]]; then
-  git config --file "$settings" modelcheck.sensitivePatterns "${XDG_CONFIG_HOME:-$HOME/.config}/modelcheck/sensitive-patterns.json"
+  git config --file "$settings" relaygauge.sensitivePatterns "${XDG_CONFIG_HOME:-$HOME/.config}/relaygauge/sensitive-patterns.json"
 fi
 git config --local --add "$key" "$settings"
 if [[ $(git config --get core.hooksPath) != .githooks ]] || ! ./scripts/check-sensitive.sh working; then

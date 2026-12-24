@@ -17,7 +17,7 @@ import (
 	"testing/iotest"
 	"time"
 
-	"modelcheck/internal/responses"
+	"relaygauge/internal/responses"
 )
 
 func TestResponsesAuthorization(t *testing.T) {

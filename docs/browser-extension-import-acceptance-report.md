@@ -42,12 +42,12 @@
 
 ### 正式下载包复核
 
-此次官网读取使用了从仓库复制文件后重新加载的扩展。核对发现 `internal/modelcheck/browser_download.go` 的 ZIP 清单缺少已嵌入的 `request-control.js` 和 `access-points.js`。这可能导致脚本未能加载，历史报错的原因仍需复现确认。当时未完成正式包安装、工作台自动创建 Key、完整分组落库和模型验证。
+此次官网读取使用了从仓库复制文件后重新加载的扩展。核对发现 `internal/relaygauge/browser_download.go` 的 ZIP 清单缺少已嵌入的 `request-control.js` 和 `access-points.js`。这可能导致脚本未能加载，历史报错的原因仍需复现确认。当时未完成正式包安装、工作台自动创建 Key、完整分组落库和模型验证。
 
 ### 遗留事项
 
 - 查明扩展历史 `site_api_unavailable` 操作为何没有对应请求日志时，本轮新增了注入及消息派发失败日志，并由 worker 单测覆盖。此次官网读取成功，没有触发这两类错误日志。
-- 隔离工作台和测试数据库保留用于后续开发验收。访问密码及其他连接凭据仅保存在本机 `${MODELCHECK_BROWSER_TEST_LOCAL_CONFIG_DIR}` 和远端 `${MODELCHECK_BROWSER_TEST_REMOTE_CONFIG_DIR}`，未写入本记录。
+- 隔离工作台和测试数据库保留用于后续开发验收。访问密码及其他连接凭据仅保存在本机 `${RELAYGAUGE_BROWSER_TEST_LOCAL_CONFIG_DIR}` 和远端 `${RELAYGAUGE_BROWSER_TEST_REMOTE_CONFIG_DIR}`，未写入本记录。
 
 ## 2026-12-17 扩展 1.8.3 普通验收
 

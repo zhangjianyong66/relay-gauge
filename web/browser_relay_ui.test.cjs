@@ -38,8 +38,8 @@ function browser({ extension, backend = async () => ({ results: [] }), resumed, 
   const cooldowns = [];
   let stored = resumed ? JSON.stringify(resumed) : null;
   let workbenchRefreshes = 0;
-  const window = { modelCheckStationCooldown(key, progress, stop) { cooldowns.push({ key, progress, stop }); },
-    modelCheckBrowserRelayProgress(update) { progressCalls.push(update); }, sessionStorage: {
+  const window = { relaygaugeStationCooldown(key, progress, stop) { cooldowns.push({ key, progress, stop }); },
+    relaygaugeBrowserRelayProgress(update) { progressCalls.push(update); }, sessionStorage: {
     getItem() { return stored; }, setItem(_, value) { stored = value; }, removeItem() { stored = null; },
   }, addEventListener() {}, ...timers };
   const context = {
@@ -68,14 +68,14 @@ function browser({ extension, backend = async () => ({ results: [] }), resumed, 
   vm.runInNewContext(browserSource, context);
   return {
     cooldowns,
-    run: (signal = new AbortController().signal, target = task, parallel = false) => window.modelCheckBrowserBatch(target, {
+    run: (signal = new AbortController().signal, target = task, parallel = false) => window.relaygaugeBrowserBatch(target, {
       job_id: "job-1", owner: "owner-1", signal, parallel,
     }),
-    syncStation: (stationID, force) => window.modelCheckSyncRelayStation(stationID, force),
-    readQuotes: window.modelCheckReadQuotes,
-    detectVersion: window.modelCheckDetectExtension,
-    supportsParallel: window.modelCheckSupportsParallelBatch,
-    authorize: window.modelCheckOpenAuthorization, extensionCalls, backendCalls, stationCalls, progressCalls, nodes,
+    syncStation: (stationID, force) => window.relaygaugeSyncRelayStation(stationID, force),
+    readQuotes: window.relaygaugeReadQuotes,
+    detectVersion: window.relaygaugeDetectExtension,
+    supportsParallel: window.relaygaugeSupportsParallelBatch,
+    authorize: window.relaygaugeOpenAuthorization, extensionCalls, backendCalls, stationCalls, progressCalls, nodes,
     get stored() { return JSON.parse(stored); },
     get workbenchRefreshes() { return workbenchRefreshes; },
   };
@@ -87,7 +87,7 @@ function listing(extra = {}) {
 }
 
 function extension(message) {
-  if (message.action === "hello") return { ok: true, version: 8, batch: true, authorization_recovery: true };
+  if (message.action === "hello") return { ok: true, version: 9, batch: true, authorization_recovery: true };
   if (message.action === "batch_open") return { ok: true, site_id: task.site_id, origin, session: "batch-session" };
   if (message.action === "list") return listing();
   if (message.action === "batch_close") return { ok: true };
@@ -152,7 +152,7 @@ test("login and permission recovery keep distinct reasons and wait for a manual 
 
 test("an older batch-capable extension still reports the station and asks for an update when opening authorization", async () => {
   const app = browser({ extension(message) {
-    if (message.action === "hello") return { ok: true, version: 8, batch: true };
+    if (message.action === "hello") return { ok: true, version: 9, batch: true };
     if (message.action === "batch_open") return { ok: false, code: "permission_required" };
     assert.fail(message.action);
   } });
@@ -266,7 +266,7 @@ test("a station-row sync opens the matching imported-site shortcut without requi
 
 test("first successful address import replaces the temporary row target and persists results on the station", async () => {
   const app = browser({ extension(message) {
-    if (message.action === "hello") return { ok: true, version: 8, batch: true, authorization_recovery: true };
+    if (message.action === "hello") return { ok: true, version: 9, batch: true, authorization_recovery: true };
     if (message.action === "open") return { ok: true, site_id: task.site_id, origin, session: "new-session" };
     if (message.action === "list") return listing({ station_name: "新站点" });
     if (message.action === "close") return { ok: true };
@@ -333,7 +333,7 @@ test("Sub2API import, shortcut and batch automatically verify both OpenAI groups
           return { results: [] };
         }
         const id = data.group_ids[0];
-        if (path.endsWith("/prepare")) return { create: [{ group_id: id, name: "model-check-" + id }] };
+        if (path.endsWith("/prepare")) return { create: [{ group_id: id, name: "relaygauge-" + id }] };
         assert.ok(path.endsWith("/sync"));
         assert.equal(data.prepared_key.secret, "fixture-" + id);
         assert.ok(data.keys.some(key => key.group_id === id && key.id === data.prepared_key.id));
@@ -607,7 +607,7 @@ test("NexoToken batch uses final model evidence and keeps per-group results", as
       return { results: [{ name: downgraded.name, status: "skipped" }] };
     }
     const [id] = data.group_ids;
-    if (id === downgraded.id) return { create: [{ group_id: id, name: "model-check-fixture" }] };
+    if (id === downgraded.id) return { create: [{ group_id: id, name: "relaygauge-fixture" }] };
     return { results: [{ group_id: id, ok: true, status: "multiplier_changed" }] };
   } });
   const results = await app.run(undefined, nexoTask);
@@ -657,7 +657,7 @@ test("Shuai batch uses the final catalog for groups that stop being syncable dur
         return { results: transitions.flatMap(([name, , status]) => status ? [{ name, status }] : []) };
       }
       const [id] = data.group_ids;
-      if (path.endsWith("prepare") && id !== group.id) return { create: [{ group_id: id, name: "model-check-fixture" }] };
+      if (path.endsWith("prepare") && id !== group.id) return { create: [{ group_id: id, name: "relaygauge-fixture" }] };
       assert.equal(id, group.id);
       return { results: [{ group_id: id, ok: true }] };
     },
@@ -676,7 +676,7 @@ test("Shuai batch retries recovered groups by official ID and reports genuine Ke
   const recovered = { ...group, id: "recovered", official_id: "recovered", name: "官网原名" };
   const initiallyBlocked = { ...group, id: "blocked", official_id: "blocked", name: "恢复资格" };
   const goesEmpty = { ...group, id: "empty", official_id: "empty", name: "后续为空" };
-  const draft = { name: "model-check-fixture" };
+  const draft = { name: "relaygauge-fixture" };
   let keyRevealed = false;
   const startingGroups = [recovered, group, goesEmpty];
   const finalGroups = [{ ...recovered, name: "官网新名" }, initiallyBlocked, group];
@@ -717,7 +717,7 @@ test("Shuai batch preserves the preparation error when it cannot verify the fina
         prepare: () => ({ ok: false, code: "group_prerequisite" }),
         backend(path) {
           assert.ok(path.endsWith("prepare"));
-          return { create: [{ group_id: group.id, name: "model-check-fixture" }] };
+          return { create: [{ group_id: group.id, name: "relaygauge-fixture" }] };
         },
       });
       const results = await app.run(undefined, shuaiTask);
@@ -760,7 +760,7 @@ test("an aborted opening still closes the batch session returned by the extensio
 
 test("creating a key sends its secret only to the backend sync request", async () => {
   const secret = "sk-test-secret";
-  const key = { id: "17", group_id: group.id, name: "model-check-dedicated", usable: true };
+  const key = { id: "17", group_id: group.id, name: "relaygauge-dedicated", usable: true };
   let prepared = false;
   const app = browser({ extension(message) {
     if (message.action === "prepare") {
@@ -892,8 +892,8 @@ test("manual sync recovers the final catalog without repeating a completed group
 function controller({ initial, request, execute, supportsParallel, timers = [], loadState = async () => {} }) {
   const nodes = new Map();
   const window = {
-    modelCheckBrowserBatch: execute,
-    modelCheckSupportsParallelBatch: supportsParallel,
+    relaygaugeBrowserBatch: execute,
+    relaygaugeSupportsParallelBatch: supportsParallel,
     setTimeout(callback, delay) { const timer = { callback, delay }; timers.push(timer); return timer; },
     clearTimeout(timer) { if (timer) timer.cleared = true; },
   };
@@ -929,14 +929,14 @@ test("first-time imports show a temporary station row, then transfer progress to
   app.context.stations = [];
   app.context.stationGroups = () => [];
   app.context.stationWebsite = value => value;
-  app.context.window.modelCheckBrowserRelayProgress({ importId: "import-1", action: "start", address: "https://relay.example", stage: "识别站点", message: "正在检查站点信息", active: true });
+  app.context.window.relaygaugeBrowserRelayProgress({ importId: "import-1", action: "start", address: "https://relay.example", stage: "识别站点", message: "正在检查站点信息", active: true });
   let rows = app.nodes.get("station-rows").children;
   assert.equal(rows.length, 1);
   assert.match(rows[0].children[0].children[1].textContent, /relay\.example/);
   assert.match(rows[0].children[3].children[0].textContent, /正在检查站点信息/);
   assert.equal(rows[0].children[4].children.length, 2);
 
-  app.context.window.modelCheckBrowserRelayProgress({ importId: "import-1", station_id: 21, name: "测试站", website: "https://relay.example", stage: "查询模型", message: "文本组", active: true });
+  app.context.window.relaygaugeBrowserRelayProgress({ importId: "import-1", station_id: 21, name: "测试站", website: "https://relay.example", stage: "查询模型", message: "文本组", active: true });
   app.context.stations = [{ id: 21, name: "测试站", official_url: "https://relay.example" }];
   app.context.renderStationList();
   rows = app.nodes.get("station-rows").children;
@@ -944,18 +944,18 @@ test("first-time imports show a temporary station row, then transfer progress to
   assert.match(rows[0].children[3].children[0].textContent, /查询模型 · 文本组/);
 
   app.context.relaySyncState = { status: "idle", station_statuses: { 21: { results: [{ kind: "group", group_name: "文本组", status: "updated" }], updated_at: new Date().toISOString() } } };
-  app.context.window.modelCheckBrowserRelayProgress({ importId: "import-1", action: "finish", station_id: 21, active: false, complete: true });
+  app.context.window.relaygaugeBrowserRelayProgress({ importId: "import-1", action: "finish", station_id: 21, active: false, complete: true });
   assert.match(app.nodes.get("station-rows").children[0].children[3].children[0].textContent, /更新成功/);
 });
 
 test("a failed import before station creation remains available for retry or removal", () => {
   const app = controller({ initial: { status: "idle", station_statuses: {} } });
   const retries = [];
-  app.context.window.modelCheckRetryRelayImport = value => retries.push(value);
+  app.context.window.relaygaugeRetryRelayImport = value => retries.push(value);
   app.context.stations = [];
   app.context.stationGroups = () => [];
   app.context.stationWebsite = value => value;
-  app.context.window.modelCheckBrowserRelayProgress({ importId: "failed-import", address: "https://relay.example",
+  app.context.window.relaygaugeBrowserRelayProgress({ importId: "failed-import", address: "https://relay.example",
     stage: "识别站点", message: "暂时无法识别", isError: true, active: false });
   let row = app.nodes.get("station-rows").children[0];
   assert.match(row.children[3].children[0].textContent, /暂时无法识别/);
@@ -1067,7 +1067,7 @@ test("station progress uses IDs and falls back only to unambiguous legacy names"
   assert.equal(cells()[0].textContent, "暂无更新记录");
   assert.equal(cells()[1].children[0].textContent, "重试中… · 甲");
   assert.equal(cells()[2].textContent, "暂无更新记录");
-  app.window.modelCheckStationSyncProgress(1, true, "乙");
+  app.window.relaygaugeStationSyncProgress(1, true, "乙");
   assert.equal(cells()[0].children[0].textContent, "更新中… · 乙");
 });
 
@@ -1266,14 +1266,14 @@ test("the clicked page renews each browser station while faster mixed results ar
   assert.notEqual(execution.get(slow.connection_id).signal, execution.get(fast.connection_id).signal);
   const waiting = { retry_until: Date.now() + 30000, processed_groups: 4, total_groups: 36, recoveries: 1 };
   stationCells(app, []);
-  app.window.modelCheckStationCooldown(slow.station_id, waiting, () => {});
+  app.window.relaygaugeStationCooldown(slow.station_id, waiting, () => {});
   for (const heartbeat of app.timers.filter(timer => !timer.cleared && timer.delay === 8000)) heartbeat.callback();
   await new Promise(setImmediate);
   assert.deepEqual(claims.filter(claim => claim.connection_id).map(claim => claim.connection_id), [slow.connection_id, fast.connection_id]);
 
   assert.deepEqual(JSON.parse(JSON.stringify(claims.find(claim => claim.connection_id === slow.connection_id).cooldown)), waiting);
   assert.equal(claims.find(claim => claim.connection_id === fast.connection_id).cooldown, undefined);
-  app.window.modelCheckStationCooldown(slow.station_id, null);
+  app.window.relaygaugeStationCooldown(slow.station_id, null);
   const finished = app.context.relayBrowserRun.finished;
   execution.get(fast.connection_id).resolve([{ status: "failed" }]);
   await new Promise(setImmediate);
@@ -1471,7 +1471,7 @@ test("rate-limited stations show progress, a countdown, stop control and remain 
     cooldown: { retry_until: retryUntil, processed_groups: 4, total_groups: 36, recoveries: 1 } }] } });
   const cells = stationCells(app, ["云影 API"]);
   let stopped = 0;
-  app.window.modelCheckStationCooldown(1,
+  app.window.relaygaugeStationCooldown(1,
     { retry_until: retryUntil, processed_groups: 4, total_groups: 36, recoveries: 1 }, () => stopped++);
   const cell = cells()[0];
   assert.match(cell.children[0].textContent, /已处理 4 \/ 36 组/);
@@ -1558,7 +1558,7 @@ test("failure to persist a shortcut result never reports a successful completion
 
 test("after an interrupted Key creation, verify the catalog and account before continuing", async () => {
   for (const changed of [false, true]) {
-    const key = { id: "17", group_id: group.id, name: "model-check-dedicated", usable: true };
+    const key = { id: "17", group_id: group.id, name: "relaygauge-dedicated", usable: true };
     let writes = 0, syncs = 0;
     const app = browser({ timers: fastTimers, extension(message) {
       if (message.action === "prepare") {
@@ -1594,11 +1594,11 @@ test("paced station status shows compact progress, automatic countdown and a con
   const cells = stationCells(app, ["云影 API"]);
   let continued;
   let fullSync;
-  app.context.window.modelCheckSyncRelayStation = (id, force) => {
+  app.context.window.relaygaugeSyncRelayStation = (id, force) => {
     if (force) fullSync = id;
     else continued = id;
   };
-  app.context.window.modelCheckStationCooldown(1, {
+  app.context.window.relaygaugeStationCooldown(1, {
     retry_until: retryUntil, processed_groups: 30, total_groups: 36, paced: true, automatic: true,
   }, () => {});
   const row = app.nodes.get("station-rows").children[0];
@@ -1620,12 +1620,12 @@ test("paced station status shows compact progress, automatic countdown and a con
 
 test("auto-resume readiness follows relay sync ownership and terminal paced results expose continue", () => {
   const app = controller({ initial: { status: "idle" } });
-  assert.equal(app.window.modelCheckAutoResumeReady(), true);
+  assert.equal(app.window.relaygaugeAutoResumeReady(), true);
   app.context.relaySyncState = { status: "paused", active_stations: [{ station_id: 1 }] };
-  assert.equal(app.window.modelCheckAutoResumeReady(), false);
+  assert.equal(app.window.relaygaugeAutoResumeReady(), false);
   app.context.relaySyncState = { status: "idle" };
   app.context.relaySyncStart = {};
-  assert.equal(app.window.modelCheckAutoResumeReady(), false);
+  assert.equal(app.window.relaygaugeAutoResumeReady(), false);
   app.context.relaySyncStart = null;
 
   const cells = stationCells(app, ["云影 API"]);
@@ -1851,7 +1851,7 @@ test("quote check explains the failing step and names unverified groups in the s
     ["site_timeout", /超时/],
     ["missing_quote", /福利组.*保留/],
   ]) {
-    const window = { modelCheckQuoteCapability: async () => true, modelCheckReadQuotes: async () => listing() };
+    const window = { relaygaugeQuoteCapability: async () => true, relaygaugeReadQuotes: async () => listing() };
     const messages = [];
     let done = false;
     vm.runInNewContext(readFileSync(join(__dirname, "relay-quotes.js"), "utf8"), {
@@ -1866,10 +1866,10 @@ test("quote check explains the failing step and names unverified groups in the s
         return { failure, verified: 7, missing: failure === "missing_quote" ? ["福利组"] : [] };
       },
     });
-    await window.modelCheckSyncQuote(task.station_id);
+    await window.relaygaugeSyncQuote(task.station_id);
     assert.match(messages.at(-1), expected);
     const result = node();
-    window.modelCheckRenderQuote({ id: task.station_id }, result, node(), false);
+    window.relaygaugeRenderQuote({ id: task.station_id }, result, node(), false);
     assert.match(result.children[0].children.at(-1).textContent, expected);
   }
 });
@@ -1936,7 +1936,7 @@ test("NexoToken connection settings retain the server sync route across batch up
   assert.match(editor.children[0].textContent,/NexoToken 全局访问令牌/);
   assert.doesNotMatch(editor.children[1].textContent,/查账/);
   assert.ok(editor.children.some(n=>n.children.some(c=>c.type==="checkbox"&&c.checked)));
-  assert.equal(app.window.modelCheckSyncPersonal(1,true),true);
+  assert.equal(app.window.relaygaugeSyncPersonal(1,true),true);
   assert.equal(calls[0].path,"/api/relay/access/sync");
   assert.deepEqual({...calls[0].data},{connection_id:7,force_full:true});
 });
@@ -1950,7 +1950,7 @@ test("NexoToken settings explain a deferred sync and refresh quote status after 
     return path.endsWith("/save") ? {sync_deferred:true} : state;
   }});
   let refreshed = 0;
-  app.window.modelCheckRefreshQuoteStatus = async () => { refreshed++; };
+  app.window.relaygaugeRefreshQuoteStatus = async () => { refreshed++; };
   vm.runInContext(appSource.slice(appSource.indexOf("async function changePersonalAccess"),appSource.indexOf("function openStationForm(")),app.context);
   app.context.renderAccessEditor({id:1});
   const editor = app.nodes.get("station-access-editor");
@@ -2002,7 +2002,7 @@ test("token sync errors stay on the originating row across status polling", asyn
   }});
   vm.runInContext(appSource.slice(appSource.indexOf("async function changePersonalAccess"),appSource.indexOf("function openStationForm(")),app.context);
   const cells = stationCells(app, ["NexoToken", "其他"]);
-  app.window.modelCheckSyncPersonal(1,false);
+  app.window.relaygaugeSyncPersonal(1,false);
   assert.match(cells()[0].children[0].textContent, /正在发起同步/);
   await new Promise(resolve => setImmediate(resolve));
   await app.context.readRelaySync();
@@ -2013,7 +2013,7 @@ test("token sync errors stay on the originating row across status polling", asyn
 
 test("extension label reports installed manifest version independently of bridge version", async () => {
   for (const [reply, expected] of [
-    [{ ok: true, version: 8, extension_version: "1.11.3" }, "扩展 v1.11.3"],
+    [{ ok: true, version: 9, extension_version: "1.12.0" }, "扩展 v1.12.0"],
     [{ ok: true, version: 8 }, "扩展已连接 · 版本未知"],
     [null, "扩展未连接"],
   ]) {

@@ -1,4 +1,4 @@
--- Run once in the selected, initialized ModelCheck schema as its migration administrator.
+-- Run once in the selected, initialized RelayGauge schema as its migration administrator.
 -- Stop on any error. Only the last statement enables the worker.
 CREATE TABLE group_ranking_meta (
  id TINYINT PRIMARY KEY, version INT NOT NULL, enabled BOOLEAN NOT NULL,

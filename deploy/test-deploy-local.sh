@@ -10,10 +10,10 @@ cleanup() {
 }
 trap cleanup EXIT
 export PATH="$fixture:$PATH"
-export MODELCHECK_DEPLOY_CONFIG="$fixture/deploy.env"
-cat >"$MODELCHECK_DEPLOY_CONFIG" <<'CONFIG'
-MODELCHECK_LOCAL_TUNNEL_SERVICE=fixture-db-tunnel.service
-MODELCHECK_LOCAL_PORT=29100
+export RELAYGAUGE_DEPLOY_CONFIG="$fixture/deploy.env"
+cat >"$RELAYGAUGE_DEPLOY_CONFIG" <<'CONFIG'
+RELAYGAUGE_LOCAL_TUNNEL_SERVICE=fixture-db-tunnel.service
+RELAYGAUGE_LOCAL_PORT=29100
 CONFIG
 touch "$fixture"/{mysql.json,master-key}
 cat >"$fixture/systemctl" <<'MOCK'
@@ -21,7 +21,7 @@ cat >"$fixture/systemctl" <<'MOCK'
 set -eu
 cd "$fixture"
 case "$*" in
-  *ExecStart*) echo "path=$fixture/modelcheck ; argv[]=modelcheck -config-dir $fixture ;" ;;
+  *ExecStart*) echo "path=$fixture/relaygauge ; argv[]=relaygauge -config-dir $fixture ;" ;;
   *ActiveState*) cat state ;;
   *MainPID*) if [[ -s pid ]]; then cat pid; else echo 0; fi ;;
   *is-active*fixture-db-tunnel.service*) exit 0 ;;
@@ -30,8 +30,8 @@ case "$*" in
     if [[ -s pid ]]; then kill "$(cat pid)"; rm pid; fi
     echo inactive >state ;;
   *' start '*)
-    if [[ -f reject ]] && cmp -s modelcheck candidate; then exit 1; fi
-    ./modelcheck 60 9>&- </dev/null >/dev/null 2>&1 &
+    if [[ -f reject ]] && cmp -s relaygauge candidate; then exit 1; fi
+    ./relaygauge 60 9>&- </dev/null >/dev/null 2>&1 &
     echo $! >pid
     echo active >state ;;
   *) exit 2 ;;
@@ -52,9 +52,9 @@ printf '#!/bin/bash\ncat "$fixture/port"\n' >"$fixture/ss"
 printf '#!/bin/bash\nexit 1\n' >"$fixture/pgrep"
 chmod +x "$fixture"/{systemctl,go,curl,ss,pgrep}
 cp /bin/sleep "$fixture/candidate"
-target="$fixture/modelcheck"
+target="$fixture/relaygauge"
 cp /bin/true "$target"
-releases="$fixture/.modelcheck-releases"
+releases="$fixture/.relaygauge-releases"
 previous="$releases/previous-good"
 touch "$fixture/port"
 run() {
@@ -79,7 +79,7 @@ run 0 --check
 run 0 --deploy
 digest=$(sha256sum "$fixture/candidate" | awk '{print $1}')
 [[ $(cat "$previous") == "$digest" ]]
-systemctl --user stop modelcheck.service
+systemctl --user stop relaygauge.service
 cp /bin/true "$target"
 echo failed >"$fixture/state"
 echo occupied >"$fixture/port"
@@ -95,7 +95,7 @@ touch "$fixture/reject"
 run 1 --deploy
 cmp /bin/sleep "$target"
 run 0 --check
-systemctl --user stop modelcheck.service
+systemctl --user stop relaygauge.service
 cp /bin/true "$target"
 rm "$fixture/reject"
 run 0 --deploy

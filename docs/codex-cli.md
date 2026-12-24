@@ -18,8 +18,8 @@ RelayGauge 独立转发 Codex CLI 和 Chat Completions 客户端的请求。工�
 在 Bash 中运行以下命令，按提示输入客户端 Key。
 
 ```bash
-read -rsp 'RelayGauge 客户端 Key: ' MODELCHECK_API_KEY && echo
-export MODELCHECK_API_KEY
+read -rsp 'RelayGauge 客户端 Key: ' RELAYGAUGE_API_KEY && echo
+export RELAYGAUGE_API_KEY
 ```
 
 ## 管理已有路由
@@ -35,17 +35,17 @@ export MODELCHECK_API_KEY
 
 在客户端的 `~/.codex/config.toml` 中填写以下配置，将 `model` 改为已保存路由的模型名称。远程使用时，将两个 URL 的协议和域名一起换成目标工作台的 HTTPS 地址，分别保留 `/v1` 和 `/v1/models` 路径。`stream_idle_timeout_ms = 240000` 为该 provider 留出 4 分钟空闲容忍，长推理时应高于 RelayGauge 默认 3 分钟上游空闲时限；RelayGauge 先分类并终止真正卡死的流。
 
-`RelayGauge` 是显示名称。提供方标识仍为 `modelcheck`，环境变量仍为 `MODELCHECK_API_KEY`，已有配置无需因更名而修改。
+`RelayGauge` 是显示名称。提供方标识为 `relaygauge`，环境变量为 `RELAYGAUGE_API_KEY`。重命名前的 Codex 配置和环境变量不会自动兼容，需按下方新示例更新客户端配置。
 
 ```toml
 model = "gpt-5.5"
-model_provider = "modelcheck"
+model_provider = "relaygauge"
 
-[model_providers.modelcheck]
+[model_providers.relaygauge]
 name = "RelayGauge"
 base_url = "http://127.0.0.1:8769/v1"
 model_catalog_url = "http://127.0.0.1:8769/v1/models"
-env_key = "MODELCHECK_API_KEY"
+env_key = "RELAYGAUGE_API_KEY"
 wire_api = "responses"
 stream_idle_timeout_ms = 240000
 supports_websockets = false
@@ -59,13 +59,13 @@ codex exec --ephemeral '请回复：连接成功'
 
 ## 使用 Chat Completions
 
-客户端的 Base URL 填 `http://127.0.0.1:8769/v1`（本地）或 `https://${MODELCHECK_MC_DOMAIN}/v1`（线上）。请求发送到 `POST /v1/chat/completions`，使用 `Authorization: Bearer <客户端 Key>`，并在 `model` 中填写已保存路由的模型。所选分组的上游须支持 Chat Completions。
+客户端的 Base URL 填 `http://127.0.0.1:8769/v1`（本地）或 `https://${RELAYGAUGE_MC_DOMAIN}/v1`（线上）。请求发送到 `POST /v1/chat/completions`，使用 `Authorization: Bearer <客户端 Key>`，并在 `model` 中填写已保存路由的模型。所选分组的上游须支持 Chat Completions。
 
 在已设置客户端 Key 的 Bash 中运行以下示例，将 `gpt-5.4` 换成自己的模型名。
 
 ```bash
 curl --silent --show-error --no-buffer http://127.0.0.1:8769/v1/chat/completions \
-  -H "Authorization: Bearer ${MODELCHECK_API_KEY}" \
+  -H "Authorization: Bearer ${RELAYGAUGE_API_KEY}" \
   -H 'Content-Type: application/json' \
   -d '{"model":"gpt-5.4","messages":[{"role":"user","content":"请回复：连接成功"}],"stream":false}'
 ```
@@ -86,7 +86,7 @@ request_max_retries = 0
 stream_max_retries = 0
 ```
 
-RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。配置示例将请求和流重试设为 0，避免工具调用在结果不明时被客户端自动重放。使用客户端默认重试设置时，含工具定义的 Responses 流会缓冲至完整成功终态后再交给客户端。客户端仍可能重连，但超时、断流或上游失败不会把半截工具调用交给客户端执行。Codex CLI 分别配置请求阶段重试和流重连，示例同时关闭两者；具体端到端验收可单独保留流重连并关闭请求阶段重试。RelayGauge 对 `client_metadata.x-codex-turn-metadata.turn_id` 的使用仅用于关联同轮、同模型和同输入的重试，不是 Codex 或上游定义的幂等键，也不保证工具副作用只执行一次。Astra 档位由服务端进程环境变量 `MODELCHECK_CODEX_CAPABILITY_PROFILE` 选择，`stable` 为默认值，声明已验证的 high reasoning 与 medium verbosity；`experimental` 仅在 CLI 版本为已审核目录版本时提供完整工具和上下文字段；`compatible` 不声明 Astra 专属能力，适合旧版 CLI 或能力未验证的渠道。未知值按 `stable` 处理。本地手动启动服务时可在启动命令前设置变量；systemd 服务可用对应用户/系统范围的 drop-in 增加 `Environment=MODELCHECK_CODEX_CAPABILITY_PROFILE=experimental`（或 `compatible`），再重启服务。切换档位会影响新目录请求，不会改写已发出的请求。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的目录值为 272000 和 872000。未配置 `auto_compact_token_limit` 时，CLI 默认按工作窗口的 90% 自动压缩，Astra 默认阈值为 244800 tokens；显式配置会覆盖此值。RelayGauge 的 `responses.context_capabilities` 诊断记录窗口值、推导默认阈值及其客户端侧来源，但无法观察 CLI 本地覆盖值。工具输出截断独立于上下文窗口，稳定/兼容档向 CLI 提供 10000-token 上限，实验档对已审核的 Astra CLI 版本提供 20000-token 上限。CLI 执行实际裁剪，RelayGauge 不能恢复裁剪前的工具内容。
+RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。配置示例将请求和流重试设为 0，避免工具调用在结果不明时被客户端自动重放。使用客户端默认重试设置时，含工具定义的 Responses 流会缓冲至完整成功终态后再交给客户端。客户端仍可能重连，但超时、断流或上游失败不会把半截工具调用交给客户端执行。Codex CLI 分别配置请求阶段重试和流重连，示例同时关闭两者；具体端到端验收可单独保留流重连并关闭请求阶段重试。RelayGauge 对 `client_metadata.x-codex-turn-metadata.turn_id` 的使用仅用于关联同轮、同模型和同输入的重试，不是 Codex 或上游定义的幂等键，也不保证工具副作用只执行一次。Astra 档位由服务端进程环境变量 `RELAYGAUGE_CODEX_CAPABILITY_PROFILE` 选择，`stable` 为默认值，声明已验证的 high reasoning 与 medium verbosity；`experimental` 仅在 CLI 版本为已审核目录版本时提供完整工具和上下文字段；`compatible` 不声明 Astra 专属能力，适合旧版 CLI 或能力未验证的渠道。未知值按 `stable` 处理。本地手动启动服务时可在启动命令前设置变量；systemd 服务可用对应用户/系统范围的 drop-in 增加 `Environment=RELAYGAUGE_CODEX_CAPABILITY_PROFILE=experimental`（或 `compatible`），再重启服务。切换档位会影响新目录请求，不会改写已发出的请求。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的目录值为 272000 和 872000。未配置 `auto_compact_token_limit` 时，CLI 默认按工作窗口的 90% 自动压缩，Astra 默认阈值为 244800 tokens；显式配置会覆盖此值。RelayGauge 的 `responses.context_capabilities` 诊断记录窗口值、推导默认阈值及其客户端侧来源，但无法观察 CLI 本地覆盖值。工具输出截断独立于上下文窗口，稳定/兼容档向 CLI 提供 10000-token 上限，实验档对已审核的 Astra CLI 版本提供 20000-token 上限。CLI 执行实际裁剪，RelayGauge 不能恢复裁剪前的工具内容。
 
 稳定档提供 `medium` 和 `high` reasoning，默认 high；verbosity 默认 medium。发布时先保持 `stable` 默认档；`experimental` 仅为明确指定的服务进程启用，需先通过合成端到端矩阵。出现能力拒绝、截断/压缩证据丢失、重试重复副作用或失败分类异常时，先将服务环境变量恢复为 `stable`（兼容旧版 CLI 时使用 `compatible`）并重启服务，再让客户端重新读取目录；不要重放状态不明的工具请求。实际部署的分阶段观察、指标定义和退出门槛见 [Astra 质量矩阵与发布门槛](astra-capability-baseline.md#质量矩阵与发布门槛)。兼容档不提示客户端启用这些 Astra 能力。客户端发出的 `reasoning.effort` 和 `text.verbosity` 均按原请求透传；中转不静默降档。上游以 HTTP 400 或 422 拒绝能力字段时，RelayGauge 返回 `upstream_capability_rejected`。未提供 `auto_compact_token_limit` 时，Codex CLI 按模型上下文窗口的 90% 推导自动压缩阈值。
 
@@ -131,7 +131,7 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 
 本机请求在开始、路由就绪、收到首字、读取响应体和结束时通过 SSE 推送。流式请求每次读取上游数据块后更新，非流式请求完整读取后更新一次。其他节点通过共享 MySQL 批量同步，通常约 1 秒内更新。短于采样间隔的远端请求可能只在历史记录里出现。连接中断时浏览器按所选范围用 HTTP 查询，重连后接收完整快照。跨节点查询失败时页面提示并暂时只显示本机请求。其他节点尚未同步、进度过期或仍使用旧版时，缺少的实时指标显示「—」。
 
-字段包括模型、请求时的线路、思考强度、首字耗时、已接收字节（按量级显示 B、KB、MB）、已用时间、距最近输出时间和实时传输速度（B/s、KB/s、MB/s）。已接收字节统计代理从上游响应体读取的全部字节，包括 SSE 事件、JSON、元数据、工具参数及帧分隔符，不包含 HTTP 响应头和传输层封装，也不保存响应正文；实时传输速度按最近 1 秒内浏览器收到的响应体字节增量计算，断线重连快照只建立基线，停止收到数据后 1 秒窗口内无新样本时显示 0；字节数按 1000 进位显示为 B、KB、MB 等，速度使用对应的每秒单位。距最近输出时间按最近一次收到响应体数据更新。默认连续 3 分钟未收到上游响应数据时，代理会取消请求并记录空闲超时；收到任何响应体数据（包括 SSE 心跳、元数据和帧分隔符）都会重置该时限。可用 `MODELCHECK_RELAY_IDLE_TIMEOUT` 设置正的 Go 时长，例如 `4m`。默认总时限为 30 分钟，可用 `MODELCHECK_RELAY_TOTAL_TIMEOUT` 设置。总时限不因心跳或正文延长。建议 Codex provider 空闲容忍设为 4 分钟，RelayGauge 默认上游空闲时限为 3 分钟、总时限为 30 分钟；这样无输出间隔由 RelayGauge 先处理，Codex CLI 不会在相同边界抢先断开。Nginx 关闭响应缓冲，并将上游读取和下游发送空闲时限设为 31 分钟，高于 Go 代理默认总时限；这也覆盖长推理期间暂时无 SSE 输出的间隔。若把 `MODELCHECK_RELAY_TOTAL_TIMEOUT` 调到 30 分钟以上，应同步提高服务器 Nginx 的两个时限。Go 代理仍负责更短的空闲和总时限；服务级 45 秒写时限在请求处理时由 `ResponseController` 重置为该笔总时限加一秒，不会把所有连接都延长到 31 分钟。首字时间、累计字节数和最近输出时间临时同步到共享库，请求结束后清理。请求开始、路由和结束记录仍按原有规则保存。
+字段包括模型、请求时的线路、思考强度、首字耗时、已接收字节（按量级显示 B、KB、MB）、已用时间、距最近输出时间和实时传输速度（B/s、KB/s、MB/s）。已接收字节统计代理从上游响应体读取的全部字节，包括 SSE 事件、JSON、元数据、工具参数及帧分隔符，不包含 HTTP 响应头和传输层封装，也不保存响应正文；实时传输速度按最近 1 秒内浏览器收到的响应体字节增量计算，断线重连快照只建立基线，停止收到数据后 1 秒窗口内无新样本时显示 0；字节数按 1000 进位显示为 B、KB、MB 等，速度使用对应的每秒单位。距最近输出时间按最近一次收到响应体数据更新。默认连续 3 分钟未收到上游响应数据时，代理会取消请求并记录空闲超时；收到任何响应体数据（包括 SSE 心跳、元数据和帧分隔符）都会重置该时限。可用 `RELAYGAUGE_RELAY_IDLE_TIMEOUT` 设置正的 Go 时长，例如 `4m`。默认总时限为 30 分钟，可用 `RELAYGAUGE_RELAY_TOTAL_TIMEOUT` 设置。总时限不因心跳或正文延长。建议 Codex provider 空闲容忍设为 4 分钟，RelayGauge 默认上游空闲时限为 3 分钟、总时限为 30 分钟；这样无输出间隔由 RelayGauge 先处理，Codex CLI 不会在相同边界抢先断开。Nginx 关闭响应缓冲，并将上游读取和下游发送空闲时限设为 31 分钟，高于 Go 代理默认总时限；这也覆盖长推理期间暂时无 SSE 输出的间隔。若把 `RELAYGAUGE_RELAY_TOTAL_TIMEOUT` 调到 30 分钟以上，应同步提高服务器 Nginx 的两个时限。Go 代理仍负责更短的空闲和总时限；服务级 45 秒写时限在请求处理时由 `ResponseController` 重置为该笔总时限加一秒，不会把所有连接都延长到 31 分钟。首字时间、累计字节数和最近输出时间临时同步到共享库，请求结束后清理。请求开始、路由和结束记录仍按原有规则保存。
 
 请求统计页仍显示历史记录及原有 Token 输出速度。「请求统计」汇总共库各节点的历史中转请求，默认每页 10 笔，可按「只看失败」筛选。该列表涵盖 Responses 和 Chat Completions，合并显示请求时的站点与分组，不展示协议列，依次显示开始时间（精确到秒）、模型、请求时的线路、出站方式、首字耗时、完整耗时、缓存率、状态和 Token 输出速度。出站方式按请求当时的站点绑定记录为“直连”或“代理 · 节点名”；未选择线路时显示“未选择线路”，采集前的历史请求显示“历史记录未采集”。请求详情也显示同一出站快照、渠道顺序位置和是否自动切换；代理连接失败时仍显示当时选用的代理节点。思考强度显示在模型名下方，输出速度在列表中简写为 t/s，详情中使用 Token/秒。详情保留协议，并分别显示请求时的站点和分组，也显示处理节点、失败原因及其他请求数据。处理节点默认取主机名。需要排查线路时，可点「查看请求当时的分组」，或从「查看模型当前路由」改绑后返回同一笔请求。
 
@@ -176,7 +176,7 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 在仓库根目录，以普通用户为本次 `full` 指定本机 Codex 可执行文件的绝对路径。`full` 使用[私有临时 MySQL](mysql-test-environment.md)，无需提供数据库连接或创建常驻账号。真实的是客户端，模型请求走本机模拟上游，不使用日常工作台或真实模型凭据。
 
 ```bash
-MODELCHECK_TEST_CODEX=/path/to/codex ./scripts/test.sh full
+RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh full
 ```
 
 测试使用临时用户目录。若 `codex` 是依赖用户目录的启动脚本，请改指向实际二进制。核对 `TestResponsesCodexCLI` 和 `TestResponsesCodexHTTPSCatalogAndRouting` 的执行结果，包括 HTTPS 模型目录、流式输出、工具回传、鉴权和改绑。未指定程序时这两项跳过，不能据 `full` 通过认定真实 CLI 已验证。浏览器另跑 `./scripts/test.sh accept`。[协议与验收记录](../.trellis/research/codex-cli-custom-provider.md)

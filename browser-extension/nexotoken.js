@@ -2,10 +2,10 @@
 
 (() => {
   const origin = "https://www.nexotoken.net";
-  const dedicatedKeyName = /^model-check-[A-Za-z0-9]{1,98}$/;
-  const generatedKeyName = /^model-check-[a-f0-9]{24}$/;
-  if (location.origin !== origin || window.top !== window || globalThis.modelCheckNexoTokenInstalled) return;
-  globalThis.modelCheckNexoTokenInstalled = true;
+  const dedicatedKeyName = /^(?:relaygauge|model-check)-[A-Za-z0-9]{1,98}$/;
+  const generatedKeyName = /^(?:relaygauge|model-check)-[a-f0-9]{24}$/;
+  if (location.origin !== origin || window.top !== window || globalThis.relaygaugeNexoTokenInstalled) return;
+  globalThis.relaygaugeNexoTokenInstalled = true;
   let operationID;
 
   // 官网使用保存在 IndexedDB 中的设备私钥为每个请求签发短期证明。
@@ -17,7 +17,7 @@
   let deviceChallengeFlight;
 
   function siteFetch(input, options) {
-    if (globalThis.modelCheckRequestControl) return globalThis.modelCheckRequestControl.fetch(input, options);
+    if (globalThis.relaygaugeRequestControl) return globalThis.relaygaugeRequestControl.fetch(input, options);
     const { prepareHeaders, ...rest } = options;
     if (!prepareHeaders) return fetch(input, rest);
     return prepareHeaders().then(headers => fetch(input, { ...rest, headers }));
@@ -272,7 +272,7 @@
       outcome = error?.code || "request_failed";
       throw error;
     } finally {
-      globalThis.modelCheckDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage, method,
+      globalThis.relaygaugeDebugLog?.({ event: "request", ...stats, operation_id: operationID, stage, method,
         path: endpoint, request_data: body, response_data: result?.data ?? result,
         duration_ms: Date.now() - started, status: response?.status, result: outcome });
     }
@@ -377,7 +377,7 @@
     const token = localStorage.getItem("token");
     if (typeof token !== "string" || !token) throw failure("login_required", "account");
     const officialAccountID = await verifyAccount(token);
-    globalThis.modelCheckRequestControl?.bindAccount(String(officialAccountID));
+    globalThis.relaygaugeRequestControl?.bindAccount(String(officialAccountID));
     const listing = await readListing(token, officialAccountID, message.batch === true || message.model_evidence === true, message.quote_only);
     if (localStorage.getItem("token") !== token) throw failure("account_changed", "account");
     return {
@@ -392,7 +392,7 @@
     const token = localStorage.getItem("token");
     if (typeof token !== "string" || !token) throw failure("login_required", "account");
     const officialAccountID = await verifyAccount(token);
-    globalThis.modelCheckRequestControl?.bindAccount(String(officialAccountID));
+    globalThis.relaygaugeRequestControl?.bindAccount(String(officialAccountID));
     if (String(officialAccountID) !== message.official_account_id ||
         (await accountID(officialAccountID)).account_id !== message.account_id) {
       throw failure("account_changed", "account");
@@ -456,10 +456,10 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    const respond = result => reply(globalThis.modelCheckRequestControl?.finish(result) ?? result);
-    if (sender.id !== chrome.runtime.id || message?.type !== "modelcheck-site" ||
+    const respond = result => reply(globalThis.relaygaugeRequestControl?.finish(result) ?? result);
+    if (sender.id !== chrome.runtime.id || message?.type !== "relaygauge-site" ||
         message.site_id !== "nexotoken" || message.origin !== origin || !["list", "prepare"].includes(message.action)) return false;
-    globalThis.modelCheckSiteID = "nexotoken";
+    globalThis.relaygaugeSiteID = "nexotoken";
     const validPrepare = message.action !== "prepare" || (typeof message.account_id === "string" &&
       /^browser:nexotoken:[a-f0-9]{64}$/.test(message.account_id) && typeof message.official_account_id === "string" &&
       /^[1-9][0-9]{0,15}$/.test(message.official_account_id) && typeof message.group_id === "string" &&
@@ -472,7 +472,7 @@
     }
     const operation = message.action === "list" ? list : prepare;
     operationID = message.operation_id;
-    globalThis.modelCheckRequestControl?.begin(operationID,
+    globalThis.relaygaugeRequestControl?.begin(operationID,
       message.action === "list" && message.refresh_groups !== false, { deadline: message.deadline });
     void operation(message).then(respond, error => respond({ ok: false,
       code: typeof error?.code === "string" ? error.code : "site_api_unavailable",

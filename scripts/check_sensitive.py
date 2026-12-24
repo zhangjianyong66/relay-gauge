@@ -28,7 +28,7 @@ def git(*args):
 
 def private_rules():
     try:
-        name = os.fsdecode(git('config', '--get', 'modelcheck.sensitivePatterns')).rstrip('\n')
+        name = os.fsdecode(git('config', '--get', 'relaygauge.sensitivePatterns')).rstrip('\n')
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:
             return []  # Public checkout, no private list configured.
@@ -116,7 +116,7 @@ def blocked(name):
     if path.name in ('.env.example', '.env.sample') or str(path) == 'deploy/config.example.env':
         return False
     return (any(fnmatch.fnmatchcase(path.name, p) for p in BLOCKED) or
-            '.modelcheck' in path.parts)
+            '.relaygauge' in path.parts)
 
 
 def run_gitleaks(folder, files):

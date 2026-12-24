@@ -48,7 +48,7 @@
   const openPassword = byId("workspace-password-open");
   const logout = byId("logout");
   const mobileLayout = window.matchMedia("(max-width: 760px)");
-  const sidebarPreference = "modelcheck.workspace.sidebar-collapsed";
+  const sidebarPreference = "relaygauge.workspace.sidebar-collapsed";
   let drawerOpen = false;
   let lastFocus;
   const overviewSubpages = new Map([["channels", "渠道统计"], ["channel-requests", "渠道请求明细"]]);
@@ -97,8 +97,8 @@
     if (writing) return;
     const previousPage = currentPage;
     if (previousPage === "stations" && page !== "stations") {
-      window.modelCheckCloseRelayImportPanel?.();
-      window.modelCheckDiscardBrowserRelayProgress?.();
+      window.relaygaugeCloseRelayImportPanel?.();
+      window.relaygaugeDiscardBrowserRelayProgress?.();
     }
     const subpageTitle = overviewSubpages.get(page);
     const section = sections.get(page);
@@ -823,13 +823,13 @@
   function renderConfigExample() {
     byId("codex-config-example").textContent = [
       "model = " + JSON.stringify(exampleModel || "填写已保存路由的模型名"),
-      'model_provider = "modelcheck"',
+      'model_provider = "relaygauge"',
       "",
-      "[model_providers.modelcheck]",
+      "[model_providers.relaygauge]",
       'name = "RelayGauge"',
       "base_url = " + JSON.stringify(baseURL.value),
       "model_catalog_url = " + JSON.stringify(baseURL.value + "/models"),
-      'env_key = "MODELCHECK_API_KEY"',
+      'env_key = "RELAYGAUGE_API_KEY"',
       'wire_api = "responses"',
       "supports_websockets = false",
     ].join("\n");
@@ -1061,7 +1061,7 @@
     resume();
   });
   byId("browser-relay-models").addEventListener("click", () => {
-    window.modelCheckCloseRelayImportPanel?.();
+    window.relaygaugeCloseRelayImportPanel?.();
     showWorkspacePage("models", { step: "route" });
   });
   relayRetry.addEventListener("click", () => void readRelaySettings());

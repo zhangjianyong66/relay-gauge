@@ -14,7 +14,7 @@ const primaryGroup = { id: 10, name: "主分组", models: [primaryModel], codex_
 const secondaryGroup = { id: 20, name: "备用分组", models: [primaryModel, secondaryModel], codex_routable: true };
 const unreviewedGroup = { id: 21, name: "待评审分组", models: [primaryModel, unreviewedModel], codex_routable: true };
 const alternateUnreviewedGroup = { id: 22, name: "待检测备用组", models: [primaryModel, unreviewedModel], codex_routable: true };
-const sidebarPreference = "modelcheck.workspace.sidebar-collapsed";
+const sidebarPreference = "relaygauge.workspace.sidebar-collapsed";
 const settle = () => new Promise(setImmediate);
 
 class Element extends EventTarget {
@@ -742,9 +742,9 @@ test("client access starts collapsed and copies the base URL and selected Codex 
   page.configModel.value = secondaryModel;
   page.configModel.dispatchEvent(new Event("change"));
   assert.match(page.config.textContent, /model = "gpt-5-mini"/);
-  assert.match(page.config.textContent, /^model_provider = "modelcheck"$/m);
-  assert.match(page.config.textContent, /^\[model_providers\.modelcheck\]\nname = "RelayGauge"$/m);
-  assert.match(page.config.textContent, /^env_key = "MODELCHECK_API_KEY"$/m);
+  assert.match(page.config.textContent, /^model_provider = "relaygauge"$/m);
+  assert.match(page.config.textContent, /^\[model_providers\.relaygauge\]\nname = "RelayGauge"$/m);
+  assert.match(page.config.textContent, /^env_key = "RELAYGAUGE_API_KEY"$/m);
   assert.match(page.config.textContent, /model_catalog_url = "https:\/\/fixture\.example\/v1\/models"/);
   page.node("codex-config-copy").click();
   await settle();

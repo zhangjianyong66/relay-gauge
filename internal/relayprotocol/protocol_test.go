@@ -2,7 +2,9 @@ package relayprotocol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"modelcheck/internal/relaytransport"
+	"relaygauge/internal/relaytransport"
 )
 
 func TestRelayImportURLs(t *testing.T) {
@@ -33,6 +35,51 @@ func TestRelayImportURLs(t *testing.T) {
 		if _, _, err := ImportURLs(input); !errors.Is(err, ErrAddress) {
 			t.Errorf("ImportURLs(%q) = %v, want ErrAddress", input, err)
 		}
+	}
+}
+
+func TestDedicatedKeyNamesUseRelayGaugeAndRecognizePersistedLegacyKeys(t *testing.T) {
+	for _, name := range []string{"relaygauge-a1b2", "model-check-a1b2"} {
+		if !IsDedicatedKey(name) {
+			t.Errorf("IsDedicatedKey(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"relaygauge-", "model-check-", "other-a1b2", "model-check-a1-b2"} {
+		if IsDedicatedKey(name) {
+			t.Errorf("IsDedicatedKey(%q) = true, want false", name)
+		}
+	}
+	if DedicatedKeyPrefix != "relaygauge-" {
+		t.Fatalf("new dedicated Key prefix = %q, want relaygauge-", DedicatedKeyPrefix)
+	}
+}
+
+func TestRegisterMCPUsesRelayGaugeClientName(t *testing.T) {
+	client := &http.Client{Transport: relayTestTransport(func(request *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/.well-known/oauth-protected-resource/api/v1/mcp":
+			body = `{"resource":"https://panel.example.com/api/v1/mcp","authorization_servers":["https://panel.example.com"],"scopes_supported":["mcp"],"bearer_methods_supported":["header"]}`
+		case request.Method == http.MethodGet && request.URL.Path == "/.well-known/oauth-authorization-server":
+			body = `{"issuer":"https://panel.example.com","authorization_endpoint":"https://panel.example.com/oauth/mcp/authorize","registration_endpoint":"https://panel.example.com/api/v1/mcp/oauth/register","token_endpoint":"https://panel.example.com/api/v1/mcp/oauth/token","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["mcp"]}`
+		case request.Method == http.MethodPost && request.URL.Path == "/api/v1/mcp/oauth/register":
+			var payload struct {
+				ClientName string `json:"client_name"`
+			}
+			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+				return nil, err
+			}
+			if payload.ClientName != "RelayGauge" {
+				t.Errorf("registered client name = %q, want RelayGauge", payload.ClientName)
+			}
+			body = `{"client_id":"client-fixture"}`
+		default:
+			return nil, fmt.Errorf("unexpected OAuth request %s %s", request.Method, request.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	if _, err := RegisterMCP(context.Background(), client, "https://panel.example.com", "http://127.0.0.1/callback"); err != nil {
+		t.Fatal(err)
 	}
 }
 

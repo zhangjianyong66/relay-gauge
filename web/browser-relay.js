@@ -2,7 +2,7 @@
 
 (() => {
   const extension = "edeohaoiifolceckohblbpaacjehfjaa";
-  const bridgeVersion = 8;
+  const bridgeVersion = 9;
   const marketplaceMissing = "marketplace_multiplier_unavailable";
   const marketplaceRecovered = "商家渠道已恢复统一计费倍率，本轮已跳过，下次同步时核验。";
   const skippedBlocks = new Set(["group_prerequisite", marketplaceMissing]);
@@ -19,7 +19,7 @@
   const progress = byId("browser-relay-import");
   const groupList = byId("browser-relay-groups");
   const groupActions = byId("browser-relay-group-actions");
-  const resumeKey = "modelcheck-browser-relay-progress";
+  const resumeKey = "relaygauge-browser-relay-progress";
   const labels = {
     login_required: "请在已打开的官网标签页完成登录，工作台会继续读取。",
     permission_required: "请在浏览器扩展授权页允许访问此官网。授权页已关闭或权限已撤销时，可重新打开授权页。",
@@ -107,22 +107,22 @@
     const stop = () => {
       window.clearTimeout(timer);
       scheduled.delete(key);
-      window.modelCheckStationCooldown?.(key, null);
+      window.relaygaugeStationCooldown?.(key, null);
     };
     const addressValue = typeof key === "string" ? address.value : "";
     const tick = () => {
       const left = progress.retry_until - Date.now();
-      if (left > 0 || busy || loadingShortcut || window.modelCheckAutoResumeReady?.() === false) {
+      if (left > 0 || busy || loadingShortcut || window.relaygaugeAutoResumeReady?.() === false) {
         timer = window.setTimeout(tick, left > 0 ? Math.min(left, 2147483647) : 2000);
         return;
       }
       stop();
       const options = { resume: run.id || run.resume, attempts: paced ? run.attempts : run.attempts + 1, processed: progress.processed_groups };
       if (addressValue) startAddressImport(addressValue, options);
-      else if (!run.batch || !window.modelCheckResumeBatch?.(key, options)) window.modelCheckSyncRelayStation(key, Boolean(run.force), options);
+      else if (!run.batch || !window.relaygaugeResumeBatch?.(key, options)) window.relaygaugeSyncRelayStation(key, Boolean(run.force), options);
     };
     scheduled.set(key, stop);
-    window.modelCheckStationCooldown?.(key, { ...progress, automatic: true, paced }, stop);
+    window.relaygaugeStationCooldown?.(key, { ...progress, automatic: true, paced }, stop);
     timer = window.setTimeout(tick, Math.max(1, Math.min(2147483647, progress.retry_until - Date.now())));
   }
 
@@ -164,7 +164,7 @@
   function reportImport(update) {
     const importId = activeImportId || (targetStationID ? `station-${targetStationID}` : "");
     if (!importId) return;
-    window.modelCheckBrowserRelayProgress?.({ importId, ...(targetStationID ? { station_id: targetStationID } : {}), ...update });
+    window.relaygaugeBrowserRelayProgress?.({ importId, ...(targetStationID ? { station_id: targetStationID } : {}), ...update });
   }
 
   function rememberSession(remember = true) {
@@ -200,7 +200,7 @@
     panelOpen = true;
   }
 
-  window.modelCheckAttachSiteTools = (id, importId, cell) => {
+  window.relaygaugeAttachSiteTools = (id, importId, cell) => {
     if (!panelOpen || !panel.hidden) return;
     if (id !== targetStationID && !(activeImportId && activeImportId === importId)) return;
     cell.append(siteTools);
@@ -241,7 +241,7 @@
   }
   method.addEventListener("change", () => { editConnection = undefined; updateMethod(); });
 
-  window.modelCheckEditAccess = (view) => {
+  window.relaygaugeEditAccess = (view) => {
     resetPanel();
     editConnection = view;
     method.value = view.provider === "nexotoken" ? "nexotoken" : "personal";
@@ -263,7 +263,7 @@
       token.value = "";
       closePanel();
       await readRelaySync();
-      if (nexo) window.modelCheckRefreshQuoteStatus?.();
+      if (nexo) window.relaygaugeRefreshQuoteStatus?.();
       if (result?.sync_deferred) showActionMessage("令牌已保存。可在暂停站点行点击「继续同步」，或在顶部点击「继续更新」恢复剩余批次。");
     } catch (error) {
       feedback.textContent = error.message;
@@ -315,7 +315,7 @@
     if (busy) return;
     resetPanel();
     manualOptions = options;
-    window.modelCheckDiscardBrowserRelayProgress?.();
+    window.relaygaugeDiscardBrowserRelayProgress?.();
     activeImportId = crypto.randomUUID();
     reportImport({ action: "start", address: value, name: "", website: "", stage: "识别站点", message: "正在检查站点信息", active: true });
     useStationRow();
@@ -323,15 +323,15 @@
     void perform(() => discoverAndStart(value));
   }
 
-  window.modelCheckCloseRelayImportPanel = closePanel;
-  window.modelCheckOpenRelayImportPanel = () => {
+  window.relaygaugeCloseRelayImportPanel = closePanel;
+  window.relaygaugeOpenRelayImportPanel = () => {
     if (busy) return;
     resetPanel();
     showPanel();
     siteTools.hidden = false;
     byId("browser-relay-install").hidden = false;
   };
-  window.modelCheckRetryRelayImport = (value) => startAddressImport(value);
+  window.relaygaugeRetryRelayImport = (value) => startAddressImport(value);
 
   function officialURL(value) {
     const text = typeof value === "string" ? value.trim() : "";
@@ -363,7 +363,7 @@
   }
 
   let detectingVersion;
-  window.modelCheckDetectExtension = () => {
+  window.relaygaugeDetectExtension = () => {
     if (detectingVersion) return detectingVersion;
     const label = byId("relay-extension-version");
     detectingVersion = send("hello").then(hello => {
@@ -376,7 +376,7 @@
     return detectingVersion;
   };
   window.addEventListener("focus", () => {
-    if (byId("page-stations")?.hidden === false) void window.modelCheckDetectExtension();
+    if (byId("page-stations")?.hidden === false) void window.relaygaugeDetectExtension();
   });
 
   function send(action, data = {}, onSuccess) {
@@ -389,7 +389,7 @@
       const timeoutMS = ["prepare", "list", "quote_check", "model_start"].includes(action) ? 90000 : 8000;
       const timeout = window.setTimeout(() => reject(bridgeError(timeoutCode)), timeoutMS);
       try {
-        chrome.runtime.sendMessage(extension, { type: "modelcheck-browser-relay", action, session, ...data }, (response) => {
+        chrome.runtime.sendMessage(extension, { type: "relaygauge-browser-relay", action, session, ...data }, (response) => {
           window.clearTimeout(timeout);
           if (chrome.runtime.lastError || !response) reject(bridgeError("unavailable"));
           else if (!response.ok) {
@@ -519,11 +519,11 @@
       const timer = window.setTimeout(() => resolve(false), Math.max(0, until - Date.now()));
       run.stop = stop;
       run.signal?.addEventListener("abort", stop, { once: true });
-      window.modelCheckStationCooldown?.(key, { ...progress, automatic: true, paced, recoveries: run.attempts + (paced ? 0 : 1) }, stop);
+      window.relaygaugeStationCooldown?.(key, { ...progress, automatic: true, paced, recoveries: run.attempts + (paced ? 0 : 1) }, stop);
     }).finally(() => {
       run.signal?.removeEventListener("abort", run.stop);
       run.stop = undefined;
-      window.modelCheckStationCooldown?.(key, null);
+      window.relaygaugeStationCooldown?.(key, null);
     });
     run.signal?.throwIfAborted();
     if (stopped) finish("已停止该站同步，冷却结束后可重试。");
@@ -621,7 +621,7 @@
   }
 
   async function runBatchSite(task, { job_id: jobID, owner, signal, parallel }) {
-    const run = { signal, attempts: 0, batch: true, ...window.modelCheckTakeResume?.(owner, task.station_id) };
+    const run = { signal, attempts: 0, batch: true, ...window.relaygaugeTakeResume?.(owner, task.station_id) };
     let batchSession;
     let closing;
     let ended = false;
@@ -755,7 +755,7 @@
       const completed = run.done || 0;
       const total = startingGroups.length + completed;
       for (const [index, row] of startingGroups.entries()) {
-        window.modelCheckBatchGroup?.(task.station_id, { group_name: row.name, stage: "核验专用 Key 和模型", processed_groups: completed + index, total_groups: total });
+        window.relaygaugeBatchGroup?.(task.station_id, { group_name: row.name, stage: "核验专用 Key 和模型", processed_groups: completed + index, total_groups: total });
         const syncGroup = async (refresh, rotate = false) => {
           await readBatchSnapshot(refresh);
           const currentGroup = groupFrom(currentSnapshot, row);
@@ -825,17 +825,17 @@
       });
       return outcomes;
     } finally {
-      window.modelCheckBatchGroup?.(task.station_id, null);
+      window.relaygaugeBatchGroup?.(task.station_id, null);
       signal.removeEventListener("abort", closeBatch);
       await closeBatch();
     }
   }
 
-  window.modelCheckQuoteCapability = async () => {
+  window.relaygaugeQuoteCapability = async () => {
     const hello = await send("hello");
     return hello.version === bridgeVersion && hello.quote_check === true && hello.batch_sync_parallel === true;
   };
-  window.modelCheckReadQuotes = async ({ site_id, origin }) => {
+  window.relaygaugeReadQuotes = async ({ site_id, origin }) => {
     const worker = { site_id, origin, batch: true, batch_sync_parallel: true };
     const opened = await send("batch_open", worker);
     worker.session = opened.session;
@@ -855,9 +855,9 @@
     }
   };
 
-  window.modelCheckSupportsParallelBatch = supportsParallelBatch;
-  window.modelCheckBrowserBatch = runBatchSite;
-  window.modelCheckOpenAuthorization = async ({ site_id, origin }) => {
+  window.relaygaugeSupportsParallelBatch = supportsParallelBatch;
+  window.relaygaugeBrowserBatch = runBatchSite;
+  window.relaygaugeOpenAuthorization = async ({ site_id, origin }) => {
     const hello = await send("hello");
     if (hello.version !== bridgeVersion || hello.authorization_recovery !== true) {
       throw bridgeError("version_mismatch");
@@ -1053,7 +1053,7 @@
     };
     stationLeaseLifecycle = lifecycle;
     schedule();
-    if (targetStationID) window.modelCheckStationSyncProgress?.(targetStationID, true);
+    if (targetStationID) window.relaygaugeStationSyncProgress?.(targetStationID, true);
   }
 
   async function finishStationLease() {
@@ -1075,7 +1075,7 @@
       if (results) throw Object.assign(new Error("保存同步结果失败：" + error.message), { stage: "保存更新结果" });
     } finally {
       stationLeaseLifecycle = undefined;
-      if (results) window.modelCheckStationSyncProgress?.(targetStationID, false);
+      if (results) window.relaygaugeStationSyncProgress?.(targetStationID, false);
     }
   }
 
@@ -1232,7 +1232,7 @@
   async function importGroup(row, refresh, rotate = false) {
     row.syncStatus = undefined;
     row.code = undefined;
-    if (stationLease) window.modelCheckStationSyncProgress?.(targetStationID, true, row.name);
+    if (stationLease) window.relaygaugeStationSyncProgress?.(targetStationID, true, row.name);
     if (genericSites.has(siteID) && !discovery) await refreshDiscovery();
     row.stage = "读取分组";
     stageStatus(row.stage, row.name);
@@ -1334,7 +1334,7 @@
     }
     const { saved, ids } = pending;
     if (nexoShortcut) {
-      if (stationLease) window.modelCheckStationSyncProgress?.(targetStationID, true);
+      if (stationLease) window.relaygaugeStationSyncProgress?.(targetStationID, true);
       stageStatus("核对分组下架", "正在读取最新官网分组目录…");
       await runWithCooldown(manualRecovery, targetStationID || activeImportId, ids.length, ids.length, () => {
         stationLease?.assertActive();
@@ -1520,7 +1520,7 @@
             discoverAndStart(station.origin, station) : startSite(station.site_id, station, true));
         });
         button.addEventListener("click", () => {
-          if (!window.modelCheckSyncPersonal?.(station.station_id, false)) start();
+          if (!window.relaygaugeSyncPersonal?.(station.station_id, false)) start();
         });
         shortcuts.append(button);
         if (syncStationID === station.station_id) {
@@ -1541,10 +1541,10 @@
     refreshControls();
   }
 
-  window.modelCheckSyncRelayStation = (stationID, force = false, options = {}) => {
+  window.relaygaugeSyncRelayStation = (stationID, force = false, options = {}) => {
     if (busy) return;
     cancelResume(stationID);
-    if (window.modelCheckSyncPersonal?.(stationID, force)) return;
+    if (window.relaygaugeSyncPersonal?.(stationID, force)) return;
     resetPanel();
     manualOptions = { ...options, force };
     targetStationID = stationID;

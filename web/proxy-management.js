@@ -101,7 +101,7 @@ const proxyUI = (() => {
   }
   const name = (n) => n.name || n.server;
   const address = (n) => n.server + ":" + n.port;
-  const riskKey = (n) => "modelcheck:vless-tcp-confirmed:" + n.id;
+  const riskKey = (n) => "relaygauge:vless-tcp-confirmed:" + n.id;
   function confirmRisk(nodes) {
     const risks = nodes.filter((n) => {
       if (!n.unencrypted) return false;

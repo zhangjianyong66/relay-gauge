@@ -20,7 +20,7 @@ Codex CLI 对未完整结束的 Responses 流会主动重连。包含工具定�
 
 超时测试分别覆盖首字前网络等待、流式空闲、总时限和客户端断开。Codex 合成 provider 配置将流空闲容忍设为 4 分钟，高于 RelayGauge 的 3 分钟空闲时限；HTTP 集成测试通过短暂 Go `WriteTimeout` 后延迟发送 Responses 终态，确认动态写截止时间不会截断该流。
 
-能力档位由 `MODELCHECK_CODEX_CAPABILITY_PROFILE` 选择：未设置及未知值回退 `stable`，`experimental` 只对已审核目录版本（0.179.0、0.180.0）补充版本专属字段，`compatible` 不声明 Astra reasoning/verbosity 能力。稳定档 HTTP 回归验证默认 high reasoning、medium verbosity；代理 HTTP 回归实际检查合成上游收到的 `reasoning.effort=high` 和 `text.verbosity=medium` 未被改写。此项证明 RelayGauge 的目录和透传行为，不证明真实 CLI 在所有设置下均发送这些字段。
+能力档位由 `RELAYGAUGE_CODEX_CAPABILITY_PROFILE` 选择：未设置及未知值回退 `stable`，`experimental` 只对已审核目录版本（0.179.0、0.180.0）补充版本专属字段，`compatible` 不声明 Astra reasoning/verbosity 能力。稳定档 HTTP 回归验证默认 high reasoning、medium verbosity；代理 HTTP 回归实际检查合成上游收到的 `reasoning.effort=high` 和 `text.verbosity=medium` 未被改写。此项证明 RelayGauge 的目录和透传行为，不证明真实 CLI 在所有设置下均发送这些字段。
 
 实际请求以观察到的上游请求为准。客户端 `reasoning.effort`、`text.verbosity`、模型 slug、图像 detail、工具定义和工具结果回传均在合成测试上检查。RelayGauge 不替客户端补写推理强度，也不根据目录值推断上游实际使用的推理预算。
 
@@ -41,7 +41,7 @@ go test -count=1 ./internal/responses
 使用已安装的 Codex CLI 对 loopback 合成上游运行纯文本、推理强度、图像、工具调用、多代理及 MCP 用例：
 
 ```bash
-MODELCHECK_TEST_CODEX="/path/to/codex-binary" go test -count=1 -run '^TestAstraCLI$' ./internal/modelcheck
+RELAYGAUGE_TEST_CODEX="/path/to/codex-binary" go test -count=1 -run '^TestAstraCLI$' ./internal/relaygauge
 ```
 
 将变量指向 Codex CLI 可执行文件。若 `command -v codex` 返回依赖用户环境的启动脚本，应改用它启动的实际二进制。测试使用临时 `CODEX_HOME`、合成 Key、合成图像和临时工作目录。上游 fixture 只在内存检查请求字段，不保存完整请求或响应正文。测试失败信息不打印认证值、完整请求体或工具参数。
@@ -64,14 +64,14 @@ MODELCHECK_TEST_CODEX="/path/to/codex-binary" go test -count=1 -run '^TestAstraC
 | MCP | 本地 stdio MCP fixture 被目录发现、工具调用及返回结果回到后续 Responses 请求 | CLI `0.180.0` 下 6 种显式 reasoning × 3 种 verbosity（low/medium/high）共 18 组组合全部通过；每组 Responses 请求 2 次，MCP fixture 执行计数文件验证恰好调用 1 次，结果仅回传一次并闭环。`persistent` 另由独立 reasoning 子用例覆盖。MCP fixture 每次产生 30,000 个重复词，稳定档实测将其截短至约 5,323 个并回传首尾标记。仅证明该本地 fixture 和调用时序。 |
 | 失败归因 | 上游业务失败/HTTP 错误、网络中断、空闲/总时限、客户端取消、格式/路由配置错误 | 日志/记录提供失败类别；不记录完整请求、认证头或真实业务数据。 |
 
-MCP 场景的计时从临时 CLI 子进程启动开始，到模拟上游首个 SSE 事件完成写入并 Flush 为“上游首事件延迟”；它不是 CLI 可见文本的 TTFT。“完整耗时”到 CLI 子进程退出；“最大空闲间隔”是 fixture 首个工具事件 Flush 后到完成事件写入前的间隔。2026-12-24 在 CLI `0.180.0` 的 18 组 MCP 组合全部通过。并发本机运行中，上游首事件 Flush 延迟约 208–360 ms、上游首文本事件 Flush 延迟约 288–394 ms、完整 CLI 耗时约 282–412 ms、最大事件间隔约 25.0–25.7 ms；每组 2 次 Responses 请求，fixture 执行计数均为 1。首文本时间是上游合成 SSE 首个 assistant 文本事件的 Flush 时间，不是客户端可见 TTFT；这些均为本机合成 fixture 的诊断值，不是生产 SLA。长流时限按独立延迟测试场景验收，不通过缩短到毫秒级推断分钟级行为。 同日完整 `TestAstraCLI`（含 reasoning 档位、组合工具、多代理、压缩和 MCP）通过；全仓 `MODELCHECK_TEST_CODEX="/path/to/codex-binary" ./scripts/test.sh full --parallel 4 --shuffle` 在 Node.js 24 运行 Codex CLI `0.180.0` 的环境中通过，Node 314 项、Go 912 项通过，6 项按需跳过；全量测试 195.99 秒。tmpfs 无法启动 MySQL，测试脚本回退至私有磁盘临时实例并确认清理。该全仓回归不含浏览器；真实 CLI 验收使用合成上游，不依赖外部部署环境。
+MCP 场景的计时从临时 CLI 子进程启动开始，到模拟上游首个 SSE 事件完成写入并 Flush 为“上游首事件延迟”；它不是 CLI 可见文本的 TTFT。“完整耗时”到 CLI 子进程退出；“最大空闲间隔”是 fixture 首个工具事件 Flush 后到完成事件写入前的间隔。2026-12-24 在 CLI `0.180.0` 的 18 组 MCP 组合全部通过。并发本机运行中，上游首事件 Flush 延迟约 208–360 ms、上游首文本事件 Flush 延迟约 288–394 ms、完整 CLI 耗时约 282–412 ms、最大事件间隔约 25.0–25.7 ms；每组 2 次 Responses 请求，fixture 执行计数均为 1。首文本时间是上游合成 SSE 首个 assistant 文本事件的 Flush 时间，不是客户端可见 TTFT；这些均为本机合成 fixture 的诊断值，不是生产 SLA。长流时限按独立延迟测试场景验收，不通过缩短到毫秒级推断分钟级行为。 同日完整 `TestAstraCLI`（含 reasoning 档位、组合工具、多代理、压缩和 MCP）通过；全仓 `RELAYGAUGE_TEST_CODEX="/path/to/codex-binary" ./scripts/test.sh full --parallel 4 --shuffle` 在 Node.js 24 运行 Codex CLI `0.180.0` 的环境中通过，Node 314 项、Go 912 项通过，6 项按需跳过；全量测试 195.99 秒。tmpfs 无法启动 MySQL，测试脚本回退至私有磁盘临时实例并确认清理。该全仓回归不含浏览器；真实 CLI 验收使用合成上游，不依赖外部部署环境。
 
 分阶段发布与快速回退：
 
 1. **基线/开发**：保留 stable 默认；在本机隔离环境跑目录、代理、CLI 合成矩阵及 `./scripts/test.sh full`。任一关键工具副作用、结果连续性、鉴权隔离、成本记录或错误分类断言失败，不进入下一阶段。
 2. **限定观察**：在明确授权且隔离的真实部署范围内，先只启用 stable；按请求编号汇总成功率、首事件/首字、完整耗时、最大空闲间隔、截断/压缩、重复副作用及失败分类。以同一环境的既有基线比较，不将本机合成毫秒数作为生产阈值。实际部署观察属于独立工作，须另行明确授权和隔离范围。
 3. **扩大 stable**：只有关键场景通过且无安全、隔离、重复副作用或账单可追踪性回归时，继续扩大 stable 使用范围。experimental 始终显式启用，不随目录声明或版本号自动推广。
-4. **回退**：新目录只影响后续目录请求。服务侧把 `MODELCHECK_CODEX_CAPABILITY_PROFILE` 恢复为 `stable`（常规默认）或 `compatible`（旧客户端/未验证能力），重启相应服务并重启客户端以重新取目录。必要时恢复已知稳定服务构建；不重放状态不明的工具请求。失败请求按请求编号检查分类，勿导出凭据、Cookie、完整请求体或用户数据。
+4. **回退**：新目录只影响后续目录请求。服务侧把 `RELAYGAUGE_CODEX_CAPABILITY_PROFILE` 恢复为 `stable`（常规默认）或 `compatible`（旧客户端/未验证能力），重启相应服务并重启客户端以重新取目录。必要时恢复已知稳定服务构建；不重放状态不明的工具请求。失败请求按请求编号检查分类，勿导出凭据、Cookie、完整请求体或用户数据。
 
 ## 失败归因
 

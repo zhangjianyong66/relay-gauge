@@ -1,5 +1,5 @@
 // Package logging contains the process-wide structured logging setup and
-// request context helpers used by ModelCheck services.
+// request context helpers used by RelayGauge services.
 package logging
 
 import (
@@ -20,7 +20,7 @@ import (
 
 type requestIDKey struct{}
 
-// New creates the JSON logger used by ModelCheck processes.
+// New creates the JSON logger used by RelayGauge processes.
 func New(level string, output io.Writer) (*slog.Logger, error) {
 	var minimum slog.Level
 	switch strings.ToLower(strings.TrimSpace(level)) {

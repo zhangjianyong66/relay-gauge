@@ -19,7 +19,7 @@ from typing import Iterator
 
 DEFAULT_RUN_ID = "homepage"
 ID_PREFIX = "codex-fixture-overview-"
-LOCK_PREFIX = "modelcheck:request:"
+LOCK_PREFIX = "relaygauge:request:"
 UTC = timezone.utc
 
 
@@ -128,7 +128,7 @@ def open_connection(config_dir: Path) -> Iterator[Connection]:
         connection = Connection(process)
         identity = connection.query(
             "SELECT DATABASE(), CURRENT_USER(), @@server_uuid, "
-            "(SELECT database_id FROM modelcheck_database_identity WHERE id=1), "
+            "(SELECT database_id FROM relaygauge_database_identity WHERE id=1), "
             "@@socket, @@datadir, @@skip_networking, @@hostname;"
         ).split("\t")
         if (len(identity) != 8 or identity[0] != target["database"] or identity[1] != target["account"]
@@ -289,12 +289,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="构造并清理首页实时/时段统计验收数据。", allow_abbrev=False)
     parser.add_argument("command", choices=["seed", "status", "clean"])
     parser.add_argument("--run-id", default=DEFAULT_RUN_ID, help="数据隔离标识，默认 homepage")
-    parser.add_argument("--config-dir", default=os.getenv("MODELCHECK_TEST_WORKSPACE"),
-                        help="本次 serve 提供的 workspace 目录，也可设置 MODELCHECK_TEST_WORKSPACE")
+    parser.add_argument("--config-dir", default=os.getenv("RELAYGAUGE_TEST_WORKSPACE"),
+                        help="本次 serve 提供的 workspace 目录，也可设置 RELAYGAUGE_TEST_WORKSPACE")
     parser.add_argument("--hold-active", type=int, metavar="SECONDS", help="seed 后保持 running 请求的 MySQL 命名锁")
     args = parser.parse_args()
     if not args.config_dir or not args.config_dir.strip():
-        parser.error("必须指定 --config-dir 或设置 MODELCHECK_TEST_WORKSPACE。")
+        parser.error("必须指定 --config-dir 或设置 RELAYGAUGE_TEST_WORKSPACE。")
     if args.hold_active is not None and (args.command != "seed" or not 1 <= args.hold_active <= 3600):
         parser.error("--hold-active 仅用于 seed，秒数必须在 1 到 3600 之间。")
     return args

@@ -1,4 +1,4 @@
-"""ModelCheck 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
+"""RelayGauge 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
 
 import argparse
 from datetime import datetime, timezone
@@ -24,7 +24,7 @@ from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, class
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
-ADMIN = "modelcheck_test_admin"
+ADMIN = "relaygauge_test_admin"
 WORKSPACE = "TestLocalWorkspaceMySQL"
 
 
@@ -88,7 +88,7 @@ def affected_selection(paths):
         path = raw_path.replace("\\", "/")
         if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
                             "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
-                path.startswith("internal/modelcheck/") and re.search(
+                path.startswith("internal/relaygauge/") and re.search(
                     r"(http|browser|site_egress|station_egress|overview|route_fixture|local_workspace|app_startup|workspace_auth|codex_routes)", path)):
             selection["accept"] = True
         if path.startswith(("web/", "browser-extension/")):
@@ -108,7 +108,7 @@ def affected_selection(paths):
         if path.startswith("deploy/") and ("ranking" in path or path.endswith(".sql")):
             selection["go"] = True
             selection["needs_mysql"] = True
-            selection["go_packages"].add("./internal/modelcheck")
+            selection["go_packages"].add("./internal/relaygauge")
             selection["go_regex"].append(FILTERS["billing"])
             reason("数据库/排名部署脚本改动 → billing 专项")
         if path in {"go.mod", "go.sum"} or path.startswith("cmd/") and path.endswith(".go"):
@@ -118,27 +118,27 @@ def affected_selection(paths):
             selection["go_regex"] = []
             reason("Go 入口或依赖改动 → 全部 Go 回归")
             continue
-        if path.startswith("internal/modelcheck/") and path.endswith(".go"):
+        if path.startswith("internal/relaygauge/") and path.endswith(".go"):
             selection["go"] = True
-            selection["go_packages"].add("./internal/modelcheck")
+            selection["go_packages"].add("./internal/relaygauge")
             domain = classify_go_path(path)
-            if domain and domain["name"] == "modelcheck_core":
+            if domain and domain["name"] == "relaygauge_core":
                 whole_package = True
                 selection["accept"] = True
                 selection["needs_mysql"] = True
                 selection["go_regex"] = []
-                reason(f"{path} 属于 modelcheck_core 公共入口 → modelcheck 全包测试")
+                reason(f"{path} 属于 relaygauge_core 公共入口 → relaygauge 全包测试")
             elif domain and domain.get("regex"):
                 selection["needs_mysql"] = bool(domain.get("mysql"))
                 selection["go_regex"].append(domain["regex"])
                 reason(f"{path} 属于 {domain['name']} 测试域 → {domain['name']} 专项")
             else:
-                # Unknown modelcheck changes can alter database-backed behavior.
+                # Unknown relaygauge changes can alter database-backed behavior.
                 # A full package run must therefore receive the disposable DB.
                 whole_package = True
                 selection["needs_mysql"] = True
                 selection["go_regex"] = []
-                reason(f"{path} 无法细分 → 带临时 MySQL 的 modelcheck 全包测试")
+                reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
             continue
         domain = classify_go_path(path) if path.endswith(".go") else None
         if domain and domain["kind"] == "go_package":
@@ -160,11 +160,11 @@ def affected_selection(paths):
         reason("涉及工作台或验收流程 → 本地浏览器、扩展及路线验收")
         selection["needs_mysql"] = True
         selection["go"] = True
-        selection["go_packages"].add("./internal/modelcheck")
+        selection["go_packages"].add("./internal/relaygauge")
         selection["go_regex"].append(f"^{WORKSPACE}$")
     if selection["go"] and not selection["go_packages"]:
-        selection["go_packages"].add("./internal/modelcheck")
-    if any(package != "./internal/modelcheck" for package in selection["go_packages"]):
+        selection["go_packages"].add("./internal/relaygauge")
+    if any(package != "./internal/relaygauge" for package in selection["go_packages"]):
         selection["go_regex"] = []
         reason("包含独立 Go 包改动 → 该包运行全部测试")
     if selection["go_regex"] and not selection["full"] and not whole_package:
@@ -262,14 +262,14 @@ def initialize_mysql(args, env, root, storage):
 @contextmanager
 def temporary_mysql(env, disk):
     parent, storage = storage_root(disk)
-    with tempfile.TemporaryDirectory(prefix="mc-test-", dir=parent) as work:
+    with tempfile.TemporaryDirectory(prefix="relaygauge-test-", dir=parent) as work:
         root = Path(work)
         data = root / "data"
         data.mkdir()
         path = str(root / "mysql.sock")
         env["PELICAN_TEST_MYSQL_PASSWORD"] = secrets.token_hex(24)
         env.update(PELICAN_TEST_MYSQL_SOCKET=path, PELICAN_TEST_MYSQL_USER=ADMIN,
-                   MODELCHECK_TEST_PARALLEL_DB="1", MODELCHECK_TEST_MYSQL_STORAGE=storage, TMPDIR=work)
+                   RELAYGAUGE_TEST_PARALLEL_DB="1", RELAYGAUGE_TEST_MYSQL_STORAGE=storage, TMPDIR=work)
         args = ["mysqld", "--no-defaults", f"--datadir={data}", f"--tmpdir={work}",
                 f"--socket={path}", f"--pid-file={work}/mysqld.pid", "--secure-file-priv=NULL",
                 "--skip-networking", "--mysqlx=OFF", "--log-error-verbosity=1"]
@@ -288,7 +288,7 @@ def temporary_mysql(env, disk):
                     raise RuntimeError("临时 MySQL 未就绪")
                 time.sleep(0.05)
             check_socket(path, server.pid)
-            env["MODELCHECK_TEST_MYSQL_PID"] = str(server.pid)
+            env["RELAYGAUGE_TEST_MYSQL_PID"] = str(server.pid)
             mysql(env, f"""
                 CREATE USER '{ADMIN}'@'localhost' IDENTIFIED BY '{env["PELICAN_TEST_MYSQL_PASSWORD"]}';
                 GRANT ALL ON *.* TO '{ADMIN}'@'localhost' WITH GRANT OPTION;
@@ -314,7 +314,7 @@ def database(mode, env, report):
     if mode == "quick":
         report["cleanup"] = "not_required"
         for key in list(env):
-            if key.startswith(("PELICAN_TEST_", "MODELCHECK_TEST_")) or key == "MODELCHECK_LIVE_PRICE_TEST":
+            if key.startswith(("PELICAN_TEST_", "RELAYGAUGE_TEST_")) or key == "RELAYGAUGE_LIVE_PRICE_TEST":
                 del env[key]
         yield
         return
@@ -326,7 +326,7 @@ def database(mode, env, report):
         with measured_stage(report, "mysql_startup"):
             instance = temporary_mysql(env, mode == "disk")
             data, pid = instance.__enter__()
-            report["mysql_storage"] = env.get("MODELCHECK_TEST_MYSQL_STORAGE", "unknown")
+            report["mysql_storage"] = env.get("RELAYGAUGE_TEST_MYSQL_STORAGE", "unknown")
         try:
             before = snapshot(env, data, pid)
             try:
@@ -349,12 +349,12 @@ def database(mode, env, report):
 
 
 def test_environment(source, mode):
-    allowed = {"MODELCHECK_TEST_INTERPOLATE", "MODELCHECK_RANKING_ROWS", "MODELCHECK_RANKING_WRITES"}
+    allowed = {"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES"}
     if mode == "full":
-        allowed.update({"PELICAN_TEST_BACKUP_DIR", "MODELCHECK_TEST_CODEX"})
+        allowed.update({"PELICAN_TEST_BACKUP_DIR", "RELAYGAUGE_TEST_CODEX"})
         allowed.update("PELICAN_TEST_WORKBENCH_" + name for name in (
             "A", "B", "C", "LEGACY", "PRE_STREAMING", "PRE_RETIREMENT"))
-    env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "MODELCHECK_")))
+    env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "RELAYGAUGE_")))
            and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "pythonoptimize")}
     env["GOFLAGS"] = ""
     return env
@@ -367,7 +367,7 @@ def local_upstream(env, mode):
         return
     root = Path(env["TMPDIR"])
     binary = root / "test-upstream"
-    child_env = {k: v for k, v in env.items() if not k.startswith(("PELICAN_", "MODELCHECK_"))}
+    child_env = {k: v for k, v in env.items() if not k.startswith(("PELICAN_", "RELAYGAUGE_"))}
     subprocess.run(["go", "build", "-o", binary, "./cmd/test-upstream"], env=child_env, check=True)
     log = root / "upstream.log"
     with log.open("x") as stream:
@@ -392,8 +392,8 @@ def local_upstream(env, mode):
                 raise RuntimeError("模拟上游健康检查失败")
         finally:
             conn.close()
-        env.update(MODELCHECK_TEST_SESSION=mode, MODELCHECK_TEST_PYTHON=sys.executable,
-                   MODELCHECK_TEST_UPSTREAM="http://" + address)
+        env.update(RELAYGAUGE_TEST_SESSION=mode, RELAYGAUGE_TEST_PYTHON=sys.executable,
+                   RELAYGAUGE_TEST_UPSTREAM="http://" + address)
         print(f"本地模拟上游已启动 http://{address}", flush=True)
         yield
     finally:
@@ -413,7 +413,7 @@ def run_go(args, env, selection, report):
     command = ["go", "test", "-json", f"-timeout={timeout}", f"-parallel={args.parallel}"]
     if args.mode != "quick":
         command.append("-count=1")
-        env["MODELCHECK_TEST_TIMINGS"] = "1"
+        env["RELAYGAUGE_TEST_TIMINGS"] = "1"
     if args.mode == "race":
         command.append("-race")
     if args.mode in ("serve", "accept"):
@@ -425,7 +425,7 @@ def run_go(args, env, selection, report):
     if args.shuffle:
         command.append("-shuffle=on")
     if args.mode in ("race", "route", "serve", "accept"):
-        command.append("./internal/modelcheck")
+        command.append("./internal/relaygauge")
     elif args.mode == "affected" and selection:
         command.extend(selection["go_packages"])
     else:
@@ -449,7 +449,7 @@ def run_go(args, env, selection, report):
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
-                if test == WORKSPACE and env.get("MODELCHECK_TEST_SESSION") and not output.startswith(("===", "---", "    ")):
+                if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") and not output.startswith(("===", "---", "    ")):
                     print(output, end="", flush=True)
                 logs[name].append(output)
                 if output.startswith("-test.shuffle "):
@@ -470,8 +470,8 @@ def run_go(args, env, selection, report):
                 if action == "skip":
                     reason = next((s.strip() for s in reversed(logs[name]) if s.startswith("    ") and "---" not in s), "")
                     tests[name]["reason"] = reason
-                    test_name = name.removeprefix("modelcheck/internal/modelcheck/")
-                    test_name = test_name.removeprefix("modelcheck/internal/")
+                    test_name = name.removeprefix("relaygauge/internal/relaygauge/")
+                    test_name = test_name.removeprefix("relaygauge/internal/")
                     if test_name in OPTIONAL_TESTS:
                         tests[name]["skip_category"] = OPTIONAL_TESTS[test_name]
                     if args.mode != "quick":
@@ -500,7 +500,7 @@ def run_go(args, env, selection, report):
     print("最慢的 20 项（父子用例耗时可能重叠）")
     for name in sorted(tests, key=lambda n: tests[n]["seconds"], reverse=True)[:20]:
         if tests[name]["seconds"]:
-            print(f'{tests[name]["seconds"]:7.2f}s  {name.removeprefix("modelcheck/internal/")}')
+            print(f'{tests[name]["seconds"]:7.2f}s  {name.removeprefix("relaygauge/internal/")}')
     seconds = {k: round(v / 1e6, 3) for k, v in phases.items()}
     if seconds:
         print("测试准备和清理累计秒数（含并行）", seconds)
@@ -508,10 +508,10 @@ def run_go(args, env, selection, report):
     if ddl is not None:
         print(f"其中 CREATE TABLE 累计 {ddl} 秒")
     unexpected = [name for name, result in tests.items() if result["status"] == "skip"
-                  and name.removeprefix("modelcheck/internal/modelcheck/") not in OPTIONAL]
+                  and name.removeprefix("relaygauge/internal/relaygauge/") not in OPTIONAL]
     report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests)
-    if env.get("MODELCHECK_TEST_SESSION") == "accept":
-        report["accept"] = tests.get("modelcheck/internal/modelcheck/" + WORKSPACE, {}).get("status", "not_run")
+    if env.get("RELAYGAUGE_TEST_SESSION") == "accept":
+        report["accept"] = tests.get("relaygauge/internal/relaygauge/" + WORKSPACE, {}).get("status", "not_run")
         if report["accept"] != "pass":
             raise RuntimeError("本地工作台验收未执行或失败")
     if status or not tests:

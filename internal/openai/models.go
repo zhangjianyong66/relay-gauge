@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"modelcheck/internal/gptmodel"
+	"relaygauge/internal/gptmodel"
 )
 
 func FetchModels(ctx context.Context, baseURL, apiKey string, transport http.RoundTripper) ([]string, error) {

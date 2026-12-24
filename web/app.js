@@ -191,7 +191,7 @@ function relaySyncHasActiveWork(state) {
   return state?.status === "running" || (state?.status === "paused" && state.active_stations?.length > 0);
 }
 
-window.modelCheckAutoResumeReady = () => !relaySyncHasActiveWork(relaySyncState) && !relaySyncStart;
+window.relaygaugeAutoResumeReady = () => !relaySyncHasActiveWork(relaySyncState) && !relaySyncStart;
 
 function showStationSyncError(message) {
   const error = byId("station-sync-error");
@@ -284,8 +284,8 @@ async function runRelayBrowserStation(task, owner, run, parallel) {
   try {
     let results;
     try {
-      results = typeof window.modelCheckBrowserBatch === "function"
-        ? await window.modelCheckBrowserBatch(task, { ...owner, signal, parallel })
+      results = typeof window.relaygaugeBrowserBatch === "function"
+        ? await window.relaygaugeBrowserBatch(task, { ...owner, signal, parallel })
         : [{ kind: "station", status: "disconnected", message: "浏览器同步组件未就绪，已跳过。" }];
     } catch (error) {
       signal.throwIfAborted();
@@ -373,7 +373,7 @@ function setWorkspaceDataPage(page) {
   workspaceDataPage = page;
   if (page === "stations") {
     renderStationList();
-    void window.modelCheckDetectExtension?.();
+    void window.relaygaugeDetectExtension?.();
   }
   window.clearTimeout(pollTimer);
   if (page === "overview" || page === "stations" || page === "groups") {
@@ -403,13 +403,13 @@ async function readRelaySync() {
 }
 
 const batchResumes = new Map();
-window.modelCheckTakeResume = (owner, id) => {
+window.relaygaugeTakeResume = (owner, id) => {
   const entry = batchResumes.get(id);
   if (entry?.owner !== owner) return;
   batchResumes.delete(id);
   return entry.options;
 };
-window.modelCheckResumeBatch = (id, options) => {
+window.relaygaugeResumeBatch = (id, options) => {
   if (relaySyncState?.status !== "completed" || !relaySyncState.results?.some(item =>
       item.station_id === id && ["paced", "rate_limited"].includes(item.status))) return false;
   void startRelaySync(id, options);
@@ -430,7 +430,7 @@ async function startRelaySync(stationId = 0, resumeOptions, sourceRow = stationI
   window.clearTimeout(relaySyncTimer);
   try {
     const owner = crypto.randomUUID();
-    const parallel = await window.modelCheckSupportsParallelBatch?.();
+    const parallel = await window.relaygaugeSupportsParallelBatch?.();
     signal.throwIfAborted();
     const retryBatch=relaySyncState;
     const state = await request("/api/relay/sync/start", { owner, ...(parallel ? { browser_parallel: true } : {}),
@@ -1029,7 +1029,7 @@ function createHistoryGroup() {
   identity.append(toggle, title);
   const quote = element("button", "button button-text button-small");
   quote.type = "button";
-  quote.addEventListener("click", () => window.modelCheckSyncQuote?.(group.requestGroup.station_id));
+  quote.addEventListener("click", () => window.relaygaugeSyncQuote?.(group.requestGroup.station_id));
   ranking.append(multiplier, source, samples, quote);
   actions.append(requests, detect);
   header.append(identity, ranking, metrics, latest, actions);
@@ -1388,7 +1388,7 @@ function renderHistoryGroup(group, details, configured, model, website) {
   group.quote.hidden = !details.station_id || details.total === undefined;
   const quoteTime = details.quote_updated_at ? new Date(details.quote_updated_at).toLocaleString("zh-CN") : "更新时间未知";
   const quoteValue = details.declared_multiplier == null ? "未知" : details.declared_multiplier + "×";
-  const quoteState = window.modelCheckQuoteStatus?.(details.station_id);
+  const quoteState = window.relaygaugeQuoteStatus?.(details.station_id);
   group.quote.textContent = (quoteState?.deviation ? "报价可能已变化 · 核查" : quoteState?.overdue ? "待核查报价" : "核查报价");
   group.quote.disabled = Boolean(quoteState?.running);
   group.quote.title = "核查站点报价，上次更新 " + quoteTime;
@@ -1581,7 +1581,7 @@ let stationResultFilter="all";
 const expandedStationResults=new Set();
 const manualStationSyncs = new Map();
 const batchGroups = new Map();
-window.modelCheckBatchGroup = (id, group) => {
+window.relaygaugeBatchGroup = (id, group) => {
   if (group) batchGroups.set(id, group);
   else batchGroups.delete(id);
   renderStationList();
@@ -1597,7 +1597,7 @@ function formatStationCooldown(retryUntil, now = Date.now(), automatic = false) 
   return `${seconds} 秒后${action}`;
 }
 
-window.modelCheckStationCooldown = (key, cooldown, stop) => {
+window.relaygaugeStationCooldown = (key, cooldown, stop) => {
   const id = String(key);
   if (!cooldown) {
     stationCooldowns.delete(id);
@@ -1629,7 +1629,7 @@ function scheduleStationCooldownRefresh(retryUntil) {
   }
 }
 
-window.modelCheckBrowserRelayProgress = (update = {}) => {
+window.relaygaugeBrowserRelayProgress = (update = {}) => {
   if (typeof workspaceDataPage !== "undefined" && workspaceDataPage !== "stations") return;
   const importId = update.importId || "current";
   const previous = relayImportProgress.get(importId) || {};
@@ -1645,11 +1645,11 @@ window.modelCheckBrowserRelayProgress = (update = {}) => {
   relayImportProgress.set(importId, next);
   renderStationList();
 };
-window.modelCheckDiscardBrowserRelayProgress = () => {
+window.relaygaugeDiscardBrowserRelayProgress = () => {
   relayImportProgress.clear();
   renderStationList();
 };
-window.modelCheckStationSyncProgress = (id, running, groupName) => {
+window.relaygaugeStationSyncProgress = (id, running, groupName) => {
   if (running) manualStationSyncs.set(id, groupName);
   else {
     manualStationSyncs.delete(id);
@@ -1840,7 +1840,7 @@ function renderStationList() {
         if(groups.length)line.append(element("span","station-result-groups",groups.join("、")));
         if(item.old_value&&item.new_value&&item.old_value!==item.new_value)line.lastChild.textContent+=`（${item.old_value} → ${item.new_value}）`;
         if(item.kind==="station"&&item.code==="login_required"){const link=element("a","relay-result-action","去登录");try{const url=new URL(item.origin);if(url.protocol==="https:"&&url.origin===item.origin){link.href=new URL(item.login_path==="/sign-in"?"/sign-in":"/login",url).href;link.target="_blank";line.append(link);}}catch{}}
-        if(item.kind==="station"&&item.code==="permission_required"){const auth=element("button","relay-result-action","去授权");auth.type="button";auth.addEventListener("click",async()=>{try{await window.modelCheckOpenAuthorization(item);}catch(error){showActionMessage(error.message,true);}});line.append(auth);}
+        if(item.kind==="station"&&item.code==="permission_required"){const auth=element("button","relay-result-action","去授权");auth.type="button";auth.addEventListener("click",async()=>{try{await window.relaygaugeOpenAuthorization(item);}catch(error){showActionMessage(error.message,true);}});line.append(auth);}
         detail.append(line);
       }
       badge.addEventListener("click",()=>{detail.hidden=!detail.hidden;if(detail.hidden)expandedStationResults.delete(station.id);else expandedStationResults.add(station.id);badge.setAttribute("aria-expanded",String(!detail.hidden));});
@@ -1891,7 +1891,7 @@ function renderStationList() {
       result.append(error);
     }
     if (access?.issue) result.append(element("span", "station-result-badge is-error", "请更新令牌 · " + access.issue));
-    window.modelCheckAttachSiteTools?.(station.id, progressState?.importId, result);
+    window.relaygaugeAttachSiteTools?.(station.id, progressState?.importId, result);
     const action = element("td");
     action.setAttribute("data-label", "操作");
     action.className = "station-row-actions";
@@ -1907,8 +1907,8 @@ function renderStationList() {
       if (cooling) retry.textContent = "等待重试";
       if (access?.issue) retry.textContent = "更新令牌";
       retry.addEventListener("click", () => {
-        if (!access) return window.modelCheckRetryRelayImport?.(progressState?.address || "");
-        if (access.issue) return window.modelCheckEditAccess(access);
+        if (!access) return window.relaygaugeRetryRelayImport?.(progressState?.address || "");
+        if (access.issue) return window.relaygaugeEditAccess(access);
         void syncPersonalAccess(access, station.id, false);
       });
       const remove = element("button", "button button-quiet button-small", "移除"); remove.type = "button";
@@ -1936,7 +1936,7 @@ function renderStationList() {
     sync.setAttribute("aria-label", `${sync.textContent} ${station.name}`);
     if (issues && !active && !resumePending) {
       if(recoveryEntry?.code==="login_required"){try{const url=new URL(recoveryEntry.origin);if(url.protocol==="https:"&&url.origin===recoveryEntry.origin){const login=element("a","button button-outline button-small","去登录");login.href=new URL(recoveryEntry.login_path==="/sign-in"?"/sign-in":"/login",url).href;login.target="_blank";login.rel="noopener noreferrer";action.append(login);}}catch{}}
-      if(recoveryEntry?.code==="permission_required"){const authorize=element("button","button button-outline button-small","去授权");authorize.type="button";authorize.addEventListener("click",()=>window.modelCheckOpenAuthorization(recoveryEntry).catch(error=>showActionMessage(error.message,true)));action.append(authorize);}
+      if(recoveryEntry?.code==="permission_required"){const authorize=element("button","button button-outline button-small","去授权");authorize.type="button";authorize.addEventListener("click",()=>window.relaygaugeOpenAuthorization(recoveryEntry).catch(error=>showActionMessage(error.message,true)));action.append(authorize);}
       sync.textContent = "重试";
       sync.setAttribute("aria-label", "重试 " + station.name);
     }
@@ -1944,7 +1944,7 @@ function renderStationList() {
     const runStation = force => {
       if (inPausedBatch) return startRelaySync(station.id, undefined, station.id, true, force);
       if (retryBatch) return startRelaySync(station.id, undefined, station.id, false, force);
-      return window.modelCheckSyncRelayStation?.(station.id, force);
+      return window.relaygaugeSyncRelayStation?.(station.id, force);
     };
     sync.addEventListener("click", () => void runStation(false));
     const open = element("button", "button button-outline button-small", "设置");
@@ -1963,7 +1963,7 @@ function renderStationList() {
       fullSync.addEventListener("click", () => void runStation(true));
       action.append(fullSync);
     }
-    const quote = window.modelCheckRenderQuote?.(station, result, action, active || cooling);
+    const quote = window.relaygaugeRenderQuote?.(station, result, action, active || cooling);
     action.append(open);
     row.append(name, groupCount, egress, result, action);
     row.dataset.actionable = String(issues > 0 || resumePending || cooling || Boolean(access?.issue) || Boolean(quote?.needsAction));
@@ -2078,7 +2078,7 @@ async function loadStateOnce() {
       generationStateChanged = true;
     }
     renderState(data, generationStateChanged);
-    window.modelCheckQuotesStart?.();
+    window.relaygaugeQuotesStart?.();
     nextPollDelay = activeGenerationGroups.size > 0 ? 2000 : 5000;
   } catch (error) {
     if (requestNumber !== stateRequestNumber) return;
@@ -2100,7 +2100,7 @@ async function loadStateOnce() {
 async function changePersonalAccess(action, view, fields = {}) {
   const result = await request("/api/relay/access/" + action, { connection_id: view.connection_id, ...fields });
   await readRelaySync();
-  if (view.provider === "nexotoken" && action !== "sync") window.modelCheckRefreshQuoteStatus?.();
+  if (view.provider === "nexotoken" && action !== "sync") window.relaygaugeRefreshQuoteStatus?.();
   return result;
 }
 
@@ -2123,7 +2123,7 @@ async function syncPersonalAccess(view, rowID, force) {
   }
 }
 
-window.modelCheckSyncPersonal = (stationID, force) => {
+window.relaygaugeSyncPersonal = (stationID, force) => {
   const view = relayAccessViews().find(item => item.station_id === stationID);
   if (!view?.verified_ms) return false;
   void syncPersonalAccess(view, stationID, force);

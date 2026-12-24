@@ -4,7 +4,7 @@
 
 ## 真实官网只读核价
 
-通过 ECS2 隔离工作台和 Chrome 扩展的 `modelCheckReadQuotes` 读取。统计范围为官网返回的全部分组。
+通过 ECS2 隔离工作台和 Chrome 扩展的 `relayGaugeReadQuotes` 读取。统计范围为官网返回的全部分组。
 
 | 站点 | 返回分组 | 有效倍率 | 结果 |
 | --- | ---: | ---: | --- |

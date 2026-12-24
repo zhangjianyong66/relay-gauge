@@ -16,31 +16,31 @@ source ./timing.sh
 timing_start ECS2 核验主机
 trap 'timing_finish "$?"' EXIT
 
-domain=${MODELCHECK_MC_DOMAIN:?}
-old_domain=${MODELCHECK_LEGACY_DOMAIN:?}
-dir=${MODELCHECK_MC_APP_DIR:?}
-binary=$dir/modelcheck
-unit=${MODELCHECK_MC_SERVICE:?}
+domain=${RELAYGAUGE_MC_DOMAIN:?}
+old_domain=${RELAYGAUGE_LEGACY_DOMAIN:?}
+dir=${RELAYGAUGE_MC_APP_DIR:?}
+binary=$dir/relaygauge
+unit=${RELAYGAUGE_MC_SERVICE:?}
 unit_file=/etc/systemd/system/$unit
-old_unit=${MODELCHECK_LEGACY_SERVICE:?}
+old_unit=${RELAYGAUGE_LEGACY_SERVICE:?}
 old_unit_file=/etc/systemd/system/$old_unit
-old_dir=${MODELCHECK_LEGACY_APP_DIR:?}
-old_binary=$old_dir/modelcheck
+old_dir=${RELAYGAUGE_LEGACY_APP_DIR:?}
+old_binary=$old_dir/relaygauge
 retired_dir=$old_dir/retired
 retired_unit=$retired_dir/$old_unit
-nginx_conf=${MODELCHECK_NGINX_CONF:?}
-nginx_site_dir=${MODELCHECK_NGINX_SITE_DIR:?}
+nginx_conf=${RELAYGAUGE_NGINX_CONF:?}
+nginx_site_dir=${RELAYGAUGE_NGINX_SITE_DIR:?}
 site=$nginx_site_dir/$domain.conf
 old_site=$nginx_site_dir/$old_domain.conf
-proxy=${MODELCHECK_PROXY_SERVICE:?}
-config=${MODELCHECK_CONFIG_DIR:?}
-cert_dir=${MODELCHECK_CERT_DIR:?}
-mc_port=${MODELCHECK_MC_PORT:?}
-legacy_port=${MODELCHECK_LEGACY_PORT:?}
-remote_work_root=${MODELCHECK_REMOTE_WORK_ROOT:?}
-releases=$dir/.modelcheck-releases
+proxy=${RELAYGAUGE_PROXY_SERVICE:?}
+config=${RELAYGAUGE_CONFIG_DIR:?}
+cert_dir=${RELAYGAUGE_CERT_DIR:?}
+mc_port=${RELAYGAUGE_MC_PORT:?}
+legacy_port=${RELAYGAUGE_LEGACY_PORT:?}
+remote_work_root=${RELAYGAUGE_REMOTE_WORK_ROOT:?}
+releases=$dir/.relaygauge-releases
 previous_file=$releases/previous-good
-[[ $PWD == "$remote_work_root"/modelcheck-upgrade.* ]] || usage
+[[ $PWD == "$remote_work_root"/relaygauge-upgrade.* ]] || usage
 
 fail() { echo "$*" >&2; exit 1; }
 pid_of() { systemctl show "$1" --property=MainPID --value; }
@@ -121,15 +121,15 @@ check_host() {
   else
     fail "ECS2 旧主站 unit 文件缺失。"
   fi
-  if [[ $mode != --rollback ]] && ! cmp -s modelcheck-mc.service "$unit_file"; then
-    grep -Fvx "LoadCredential=node-id:$config/node-id" modelcheck-mc.service | cmp -s "$unit_file" - ||
+  if [[ $mode != --rollback ]] && ! cmp -s relaygauge-mc.service "$unit_file"; then
+    grep -Fvx "LoadCredential=node-id:$config/node-id" relaygauge-mc.service | cmp -s "$unit_file" - ||
       fail "现有 MC 服务配置与项目模板不符，请先核对差异。"
   fi
   [[ $(systemctl show "$unit" --property=ExecStart --value) == *"path=$binary "* ]] || fail "MC 服务程序配置与预期不符。"
   [[ ! -L $site && ! -L $old_site && ! -L "$old_site.disabled" ]] || fail "Nginx 站点路径不能是符号链接。"
-  if [[ -f $site ]]; then site_matches_template "$site" modelcheck-mc.nginx.conf || fail "MC 站点配置与项目模板不符。"; fi
-  if [[ -f $old_site ]]; then site_matches_template "$old_site" modelcheck.nginx.conf || fail "旧主站点配置与项目模板不符，拒绝自动停用。"; fi
-  if [[ -f $old_site.disabled ]]; then site_matches_template "$old_site.disabled" modelcheck.nginx.conf || fail "旧主站点停用文件与模板不符。"; fi
+  if [[ -f $site ]]; then site_matches_template "$site" relaygauge-mc.nginx.conf || fail "MC 站点配置与项目模板不符。"; fi
+  if [[ -f $old_site ]]; then site_matches_template "$old_site" relaygauge.nginx.conf || fail "旧主站点配置与项目模板不符，拒绝自动停用。"; fi
+  if [[ -f $old_site.disabled ]]; then site_matches_template "$old_site.disabled" relaygauge.nginx.conf || fail "旧主站点停用文件与模板不符。"; fi
   if [[ -f $old_unit_file && ! -f $old_site ]]; then fail "旧主站服务存在，但启用的旧站点配置缺失。"; fi
   if [[ ! -f $old_unit_file && ! -f $old_site.disabled && ! -f $old_site ]]; then fail "旧主站已归档，但未找到旧站点配置归档。"; fi
   nginx -t -c "$nginx_conf" >/dev/null || fail "Nginx 配置检查失败。"
@@ -143,7 +143,7 @@ check_host() {
       -o /dev/null -w '%{http_code}' "https://$old_domain/login") == 200 ]] || fail "旧主站 HTTPS 健康检查失败。"
   fi
   if getent ahostsv4 "$domain" | awk '{print $1}' | sort -u >mc.address &&
-      getent ahostsv4 "$MODELCHECK_DNS_TARGET" | awk '{print $1}' | sort -u >dns.address; then
+      getent ahostsv4 "$RELAYGAUGE_DNS_TARGET" | awk '{print $1}' | sort -u >dns.address; then
     [[ -s mc.address ]] && cmp -s mc.address dns.address || fail "$domain DNS 未指向配置的远端目标。"
   else
     fail "无法核对 $domain DNS。"
@@ -151,16 +151,16 @@ check_host() {
 }
 
 if [[ $mode != --rollback ]]; then
-  [[ -x ./modelcheck && ! -L ./modelcheck ]] || fail "缺少候选程序。"
+  [[ -x ./relaygauge && ! -L ./relaygauge ]] || fail "缺少候选程序。"
 fi
 
 check_host
 if [[ $mode != --rollback ]]; then
   timing_phase 校验程序
-  computed_digest=$(sha256sum modelcheck | awk '{print $1}')
+  computed_digest=$(sha256sum relaygauge | awk '{print $1}')
   [[ $computed_digest == "$digest" ]] || fail "候选程序 SHA-256 与上传声明不符。"
   timing_phase 核验数据库
-  ./modelcheck -config-dir "$config" -check-db
+  ./relaygauge -config-dir "$config" -check-db
 fi
 if [[ $mode == --check ]]; then
   timing_phase 检查当前服务
@@ -171,23 +171,23 @@ if [[ $mode == --check ]]; then
 fi
 
 timing_phase 获取部署锁
-exec 9>"${MODELCHECK_UPGRADE_LOCK:-/run/modelcheck-billing-upgrade.lock}"
+exec 9>"${RELAYGAUGE_UPGRADE_LOCK:-/run/relaygauge-billing-upgrade.lock}"
 flock -n 9 || fail "ECS2 已有升级操作正在运行。"
 deploy_tag=$(date -u +%Y%m%dT%H%M%S%N)
 hash_file() { sha256sum -- "$1" | awk '{print $1}'; }
-release_path() { printf '%s/%s/modelcheck' "$releases" "$1"; }
+release_path() { printf '%s/%s/relaygauge' "$releases" "$1"; }
 save_release() {
   local source=$1 version=$2 release_dir
   release_dir="$releases/$version"
   mkdir -p -m 700 -- "$release_dir"
-  if [[ -e $release_dir/modelcheck ]]; then
-    [[ -f $release_dir/modelcheck && ! -L $release_dir/modelcheck && $(hash_file "$release_dir/modelcheck") == "$version" ]] ||
-      fail "版本留存文件校验失败：$release_dir/modelcheck"
+  if [[ -e $release_dir/relaygauge ]]; then
+    [[ -f $release_dir/relaygauge && ! -L $release_dir/relaygauge && $(hash_file "$release_dir/relaygauge") == "$version" ]] ||
+      fail "版本留存文件校验失败：$release_dir/relaygauge"
   else
-    install -m 755 -- "$source" "$release_dir/modelcheck.tmp.$deploy_tag"
-    mv -T -- "$release_dir/modelcheck.tmp.$deploy_tag" "$release_dir/modelcheck"
+    install -m 755 -- "$source" "$release_dir/relaygauge.tmp.$deploy_tag"
+    mv -T -- "$release_dir/relaygauge.tmp.$deploy_tag" "$release_dir/relaygauge"
   fi
-  install -m 644 -- "$unit_file" "$release_dir/modelcheck-mc.service"
+  install -m 644 -- "$unit_file" "$release_dir/relaygauge-mc.service"
 }
 write_previous() {
   local version=$1 temporary="$releases/previous-good.tmp.$deploy_tag"
@@ -200,7 +200,7 @@ write_previous() {
   fi
 }
 install_binary() {
-  local source=$1 temporary="$dir/modelcheck.new.$deploy_tag"
+  local source=$1 temporary="$dir/relaygauge.new.$deploy_tag"
   install -m 755 -- "$source" "$temporary"
   mv -T -- "$temporary" "$binary"
 }
@@ -235,8 +235,8 @@ if [[ $mode == --rollback ]]; then
   fi
   timing_phase 安装回滚版本
   install_binary "$rollback_binary"
-  if ! cmp -s "$releases/$previous/modelcheck-mc.service" "$unit_file"; then
-    install -m 644 -- "$releases/$previous/modelcheck-mc.service" "$unit_file"
+  if ! cmp -s "$releases/$previous/relaygauge-mc.service" "$unit_file"; then
+    install -m 644 -- "$releases/$previous/relaygauge-mc.service" "$unit_file"
     systemctl daemon-reload
   fi
   timing_phase 启动回滚版本
@@ -268,8 +268,8 @@ cleanup_deploy() {
     local recovery_status=1
     systemctl stop "$unit" >/dev/null 2>&1 || true
     install_binary "$(release_path "$old_digest")" || true
-    if ! cmp -s "$releases/$old_digest/modelcheck-mc.service" "$unit_file"; then
-      install -m 644 -- "$releases/$old_digest/modelcheck-mc.service" "$unit_file" || true
+    if ! cmp -s "$releases/$old_digest/relaygauge-mc.service" "$unit_file"; then
+      install -m 644 -- "$releases/$old_digest/relaygauge-mc.service" "$unit_file" || true
       systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     if [[ $legacy_site_moved == true && -e $old_site.disabled ]]; then mv -T -- "$old_site.disabled" "$old_site" || true; fi
@@ -326,9 +326,9 @@ if [[ -n $remaining_listeners ]]; then
 fi
 timing_phase 安装新版本
 ensure_node_id
-install_binary modelcheck
-if ! cmp -s modelcheck-mc.service "$unit_file"; then
-  install -m 644 -- modelcheck-mc.service "$unit_file"
+install_binary relaygauge
+if ! cmp -s relaygauge-mc.service "$unit_file"; then
+  install -m 644 -- relaygauge-mc.service "$unit_file"
   systemctl daemon-reload
 fi
 timing_phase 启动服务

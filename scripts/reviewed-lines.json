@@ -23,37 +23,37 @@
       "090247ec234b2e3b0b926a63d80dce26c4f2cb4091b74354a992e945541e14c5"
     ]
   },
-  "internal/modelcheck/browser_relay_discovery_test.go": {
+  "internal/relaygauge/browser_relay_discovery_test.go": {
     "credential-url": [
       "5b16e3ceda83b64fd93a6c2bba7c9a60c9b8310e5eb52ec95b6dbc8c59886811"
     ]
   },
-  "internal/modelcheck/codex_chat_requests_integration_test.go": {
+  "internal/relaygauge/codex_chat_requests_integration_test.go": {
     "generic-api-key": [
       "445a89c70f730f20918e904330cdf49577eda4954e35124fcfdf0d0e0b7278bd"
     ]
   },
-  "internal/modelcheck/codex_request_cost_test.go": {
+  "internal/relaygauge/codex_request_cost_test.go": {
     "authorization-header": [
       "a58ced0f57afab1d2ca9b06156d1730971f147b260de96c3612638dc5a4f6010"
     ]
   },
-  "internal/modelcheck/detection_timeout_settings_test.go": {
+  "internal/relaygauge/detection_timeout_settings_test.go": {
     "credential-url": [
       "7eb68a1e9050e6fb03c605a1604b9db95f4b95a91d1ae40ca6f1ef7fc3bb3247"
     ]
   },
-  "internal/modelcheck/proxy_management_test.go": {
+  "internal/relaygauge/proxy_management_test.go": {
     "credential-url": [
       "339e7fc77d18a7b70fef7827824debe41ad19e954ef1c75ade7eb295002d8c2c"
     ]
   },
-  "internal/modelcheck/recent_codex_targets_test.go": {
+  "internal/relaygauge/recent_codex_targets_test.go": {
     "authorization-header": [
       "da3edb65ec9394020bca3fe52b947709f706ce5b26e90775fab9a8016d4f97ab"
     ]
   },
-  "internal/modelcheck/upstream_proxy_settings_test.go": {
+  "internal/relaygauge/upstream_proxy_settings_test.go": {
     "credential-url": [
       "ec5f59ac0a22ee4af72cf87c7d717a20347e39a1cf56f6fff39d5af7903474fd"
     ]

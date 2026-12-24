@@ -8,7 +8,7 @@ const { createContext, runInContext } = require("node:vm");
 
 const source = readFileSync(require.resolve("./worker.js"), "utf8");
 const debugSource = readFileSync(require.resolve("./debug-log.js"), "utf8");
-const debugLogsKey = "modelcheck-debug-logs";
+const debugLogsKey = "relaygauge-debug-logs";
 const workspace = "https://workbench.example/";
 const neko = { site_id: "neko", origin: "https://www.999555999.com" };
 const shuai = { site_id: "shuai", origin: "https://api.shuaiapi.com" };
@@ -97,7 +97,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
         async update(id, update) { Object.assign(tabs.get(id), update); },
         async sendMessage(id, message) {
           messages.push({ id, message });
-          if (message.type === "modelcheck-site" && siteOperationFailure === "dispatch") {
+          if (message.type === "relaygauge-site" && siteOperationFailure === "dispatch") {
             throw new Error("Could not establish connection. Receiving end does not exist.");
           }
           if (message.action === "list") return typeof list === "function" ? list(id, message) : list;
@@ -144,7 +144,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
     if (!internal.some(callback => callback(message, who, resolve))) reject(new Error("message rejected"));
   });
   const send = (action, data = {}, who = sender) => new Promise((resolve, reject) => {
-    const listened = external({ type: "modelcheck-browser-relay", action, ...data }, who,
+    const listened = external({ type: "relaygauge-browser-relay", action, ...data }, who,
       response => resolve(JSON.parse(JSON.stringify(response))));
     if (!listened) reject(new Error("message rejected"));
   });
@@ -155,7 +155,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
     workspaceSender() { return { ...sender, documentId: workbench.documentId }; },
     authorize(action, tab, recovery = false) {
       return sendInternal({
-        type: "modelcheck-site-authorization", action, workspace_tab_id: workbench.id, recovery,
+        type: "relaygauge-site-authorization", action, workspace_tab_id: workbench.id, recovery,
       }, { id: "test", url: tab.url, frameId: 0, documentLifecycle: "active", tab });
     },
     setList(response) { list = response; },
@@ -190,7 +190,7 @@ test("debug logging stores response shapes and known metadata without arbitrary 
   let contentMessage;
   const content = createContext({ chrome: { runtime: { sendMessage(message) { contentMessage = message; } } } });
   runInContext(debugSource, content);
-  content.modelCheckDebugLog({
+  content.relaygaugeDebugLog({
     operation_id: operationID, event: "request", method: "POST", stage: "request",
     path: "/api/user/auth/refresh?session=" + sentinel, duration_ms: 17, status: 200,
     result: "unexpected response: " + sentinel,
@@ -203,7 +203,7 @@ test("debug logging stores response shapes and known metadata without arbitrary 
   assert.equal(JSON.stringify(contentMessage).includes(sentinel), false);
   await app.sendInternal(contentMessage, sender);
   await app.sendInternal({
-    type: "modelcheck-debug-log", operation_id: operationID, event: "request",
+    type: "relaygauge-debug-log", operation_id: operationID, event: "request",
     stage: sentinel, result: sentinel, path: "/" + sentinel,
     request_data: { type: "object", fields: 2, data: sentinel, [sentinel]: 1 },
     response_data: { type: "string", text: sentinel },
@@ -235,7 +235,7 @@ test("derives request stages from the allowlisted endpoint and method", async ()
   ];
   for (const [method, path] of routes) {
     await app.sendInternal({
-      type: "modelcheck-debug-log", operation_id: webcrypto.randomUUID(), event: "request",
+      type: "relaygauge-debug-log", operation_id: webcrypto.randomUUID(), event: "request",
       stage: "request", method, path, result: "success",
     }, sender);
   }
@@ -258,7 +258,7 @@ test("debug storage read and write failures leave listing and Key preparation us
   app.failDebugStorage("set");
   const prepared = await app.send("prepare", {
     ...session, ...account, group_id: group.id, official_id: group.official_id,
-    name: "model-check-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
+    name: "relaygauge-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
   });
   assert.equal(prepared.ok, true);
   assert.equal(app.messages.at(-1).message.action, "prepare");
@@ -293,7 +293,7 @@ test("the same import ID is used after the service worker restarts and across Ke
   assert.notEqual(resumed.session, opened.session);
   assert.equal((await app.send("prepare", {
     ...session, session: resumed.session, ...account, group_id: group.id, official_id: group.official_id,
-    name: "model-check-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
+    name: "relaygauge-" + "b".repeat(24), secret: "sk-" + "c".repeat(64),
   })).ok, true);
   assert.equal(app.messages.at(-1).message.operation_id, operationID);
   await app.settle();
@@ -303,7 +303,7 @@ test("the same import ID is used after the service worker restarts and across Ke
 test("batch requires existing authorization and never starts the interactive grant flow", async () => {
   const app = browser();
   assert.deepEqual(await app.send("hello"), {
-    ok: true, version: 8, extension_version: require("./manifest.json").version, quote_check: true, batch: true, batch_sync_parallel: true, authorization_recovery: true,
+    ok: true, version: 9, extension_version: require("./manifest.json").version, quote_check: true, batch: true, batch_sync_parallel: true, authorization_recovery: true,
     rate_limit_recovery: true, proactive_sync: true, newapi_retry_missing: true, shuai_retry_missing: true,
   });
   for (const grant of [undefined, false]) {
@@ -375,7 +375,7 @@ test("Sub2API reports explicit model exclusions only to compatible clients and r
     const listed = await app.send("list", { ...request, sub2api_model_evidence: true });
     assert.deepEqual(listed.blocked_groups, [blocked]);
     assert.deepEqual(listed.groups, [{ ...candidate, multiplier: 1 }]);
-    const prepare = { ...request, ...identity, name: "model-check-" + "c".repeat(24) };
+    const prepare = { ...request, ...identity, name: "relaygauge-" + "c".repeat(24) };
     assert.equal((await app.send("prepare", { ...prepare, group_id: "11", official_id: "11" })).code, "invalid_request");
     app.setPrepare(() => ({ ok: true, key: { id: "5", group_id: "2", name: prepare.name, usable: true }, secret: "fixture-group-key" }));
     assert.equal((await app.send("prepare", { ...prepare, group_id: "2", official_id: "2" })).ok, true);
@@ -410,13 +410,13 @@ test("NexoToken is a fixed official site and its signed-in account is bound by t
   const groupSnapshot = { ...verified,
     groups: [{ id: "gpt-fast", official_id: "gpt-fast", name: "GPT Fast", multiplier: 0.25, models: ["gpt-6.2-astra"] }],
     present_groups: [{ id: "gpt-fast", official_id: "gpt-fast", name: "GPT Fast" }],
-    keys: [{ id: "7", name: "model-check-fast", group_id: "gpt-fast", usable: true }],
+    keys: [{ id: "7", name: "relaygauge-fast", group_id: "gpt-fast", usable: true }],
   };
   withGroups.setList(groupSnapshot);
   assert.equal((await withGroups.send("list", { ...nexotoken, session: groupOpened.session })).ok, true);
   const saved = [...withGroups.sessionStorage.values()].find(value => value.siteID === "nexotoken");
   assert.deepEqual(JSON.parse(JSON.stringify(saved.groups)), [{ id: "gpt-fast", official_id: "gpt-fast" }]);
-  assert.deepEqual(JSON.parse(JSON.stringify(saved.keys)), [{ id: "7", name: "model-check-fast", group_id: "gpt-fast" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.keys)), [{ id: "7", name: "relaygauge-fast", group_id: "gpt-fast" }]);
 });
 
 test("NexoToken shortcut and batch require access and forward only a complete group directory", async () => {
@@ -445,6 +445,22 @@ test("NexoToken shortcut and batch require access and forward only a complete gr
     app.denyKnownSite();
     assert.deepEqual(await app.send("list", request), { ok: false, code: "permission_required" });
     assert.equal(app.messages.length, reads);
+  }
+});
+
+test("extension recognizes existing legacy dedicated Key names while accepting new RelayGauge names", async () => {
+  for (const name of ["relaygauge-" + "a".repeat(24), "model-check-" + "b".repeat(24)]) {
+    const app = browser();
+    const opened = await app.send("open", nexotoken);
+    app.openedTabs.at(-1).status = "complete";
+    const siteAccount = { account_id: "browser:nexotoken:" + "c".repeat(64), official_account_id: "42" };
+    const siteGroup = { id: "gpt-fast", official_id: "gpt-fast", name: "GPT Fast" };
+    app.setList({ ok: true, ...siteAccount, catalog_complete: true, present_groups: [siteGroup],
+      groups: [{ ...siteGroup, multiplier: 1, models: ["gpt-5"] }],
+      keys: [{ id: "17", name, group_id: siteGroup.id, usable: true }] });
+    const listed = await app.send("list", { ...nexotoken, session: opened.session, expected_account_id: siteAccount.account_id });
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.keys, [{ id: "17", name, group_id: siteGroup.id, usable: true }]);
   }
 });
 
@@ -496,7 +512,7 @@ test("batch session, null rate and Key preparation leave the ordinary import ses
   assert.equal(Object.hasOwn(listed, "secret"), false);
 
   const draft = { ...account, group_id: group.id, official_id: group.official_id,
-    name: "model-check-" + "a".repeat(24), secret: "sk-" + "b".repeat(64) };
+    name: "relaygauge-" + "a".repeat(24), secret: "sk-" + "b".repeat(64) };
   const prepared = await app.send("prepare", { ...batch, ...draft });
   assert.deepEqual(prepared, {
     ok: true, key: { id: "6", name: draft.name, group_id: group.id, usable: true },
@@ -604,7 +620,7 @@ test("parallel sites keep separate tabs, locks, accounts, groups and dedicated K
   assert.equal(listed.account_id, shuaiAccount.account_id);
   assert.deepEqual(listed.present_groups, [shuaiGroup]);
   const draft = { ...shuaiAccount, group_id: shuaiGroup.id, official_id: shuaiGroup.official_id,
-    name: "model-check-" + "d".repeat(24) };
+    name: "relaygauge-" + "d".repeat(24) };
   assert.deepEqual(await app.send("prepare", { ...fastBatch, ...draft, ...account }), { ok: false, code: "invalid_request" });
   assert.deepEqual(await app.send("prepare", { ...fastBatch, ...draft, official_id: group.official_id }),
     { ok: false, code: "invalid_request" });
@@ -650,7 +666,7 @@ test("parallel cleanup closes every old tab and rejects a prepare reply after re
   const ready = new Promise(resolve => { started = resolve; });
   app.setPrepare(() => new Promise(resolve => { reply = resolve; started(); }));
   const draft = { ...shuaiAccount, group_id: shuaiGroup.id, official_id: shuaiGroup.official_id,
-    name: "model-check-" + "d".repeat(24) };
+    name: "relaygauge-" + "d".repeat(24) };
   const preparing = app.send("prepare", { ...firstBatch, ...draft });
   await ready;
 
@@ -828,35 +844,35 @@ test("same-origin throttle survives worker restart and a new import", async () =
 test("rate permits persist across worker restarts and honor Retry-After zero with pacing", async () => {
   const app = browser();
   const sender = { id: "test", url: generic.origin + "/keys", frameId: 0 };
-  const first = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const first = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin }, sender);
   assert.equal(first.ok, true);
-  const limited = await app.sendInternal({ type: "modelcheck-rate-control", action: "result",
+  const limited = await app.sendInternal({ type: "relaygauge-rate-control", action: "result",
     site_id: "newapi", origin: generic.origin, permit: first.permit, outcome: "site_rate_limited",
     retry_after_valid: true, retry_after_ms: 0 }, sender);
   assert.equal(limited.ok, false);
   assert.ok(limited.retry_until <= Date.now());
 
   app.restartWorker();
-  const next = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const next = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin }, sender);
   assert.equal(next.ok, true);
   assert.equal(next.rate_level, 1);
-  await app.sendInternal({ type: "modelcheck-rate-control", action: "result", site_id: "newapi",
+  await app.sendInternal({ type: "relaygauge-rate-control", action: "result", site_id: "newapi",
     origin: generic.origin, permit: next.permit, outcome: "success" }, sender);
 });
 
 test("rate permits persist explicit quota resets and label sensitive-operation limits", async () => {
   const app = browser();
   const sender = { id: "test", url: generic.origin + "/keys", frameId: 0 };
-  const first = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const first = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin, stage: "create" }, sender);
-  const limited = await app.sendInternal({ type: "modelcheck-rate-control", action: "result",
+  const limited = await app.sendInternal({ type: "relaygauge-rate-control", action: "result",
     site_id: "newapi", origin: generic.origin, permit: first.permit, outcome: "quota_exhausted",
     retry_after_valid: true, retry_after_ms: 30000, limited_stage: "create" }, sender);
   assert.equal(limited.limited_stage, "create");
   app.restartWorker();
-  const blocked = await app.sendInternal({ type: "modelcheck-rate-control", action: "permit",
+  const blocked = await app.sendInternal({ type: "relaygauge-rate-control", action: "permit",
     site_id: "newapi", origin: generic.origin, stage: "reveal" }, sender);
   assert.equal(blocked.code, "site_rate_limited");
   assert.equal(blocked.limited_stage, "create");
@@ -877,6 +893,6 @@ test("NexoToken marketplace skip is scoped and never authorizes Key preparation"
     if (result.ok) assert.deepEqual(result.blocked_groups, [blocked]);
   }
   const prepared = await app.send("prepare", { ...request, ...account, group_id: "marketplace",
-    official_id: "marketplace", name: "model-check-" + "a".repeat(24) });
+    official_id: "marketplace", name: "relaygauge-" + "a".repeat(24) });
   assert.equal(prepared.code, "invalid_request");
 });

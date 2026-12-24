@@ -162,21 +162,21 @@ func TestSub2APIGroupsKeysAndReveal(t *testing.T) {
 			switch query.Get("page") {
 			case "1":
 				fmt.Fprint(w, `{"code":0,"data":{"page":1,"pages":2,"total":5,"items":[
-					{"id":11,"name":"model-check-k7p4x9","group_id":42,"status":"active","key":"test-key"},
-					{"id":12,"name":"model-check-disabled","group_id":42,"status":"disabled","key":"test-disabled"},
-					{"id":99,"name":"model-check-other-group","group_id":99,"status":"active","key":"test-other"}]}}`)
+					{"id":11,"name":"relaygauge-k7p4x9","group_id":42,"status":"active","key":"test-key"},
+					{"id":12,"name":"relaygauge-disabled","group_id":42,"status":"disabled","key":"test-disabled"},
+					{"id":99,"name":"relaygauge-other-group","group_id":99,"status":"active","key":"test-other"}]}}`)
 			case "2":
 				fmt.Fprint(w, `{"code":0,"data":{"page":2,"pages":2,"total":5,"items":[
-					{"id":13,"name":"model-check-expired","group_id":42,"status":"active","expires_at":"2000-01-01T00:00:00Z","key":"test-expired"},
-					{"id":14,"name":"model-check-spent","group_id":42,"status":"active","quota":5,"quota_used":5,"key":"test-spent"}]}}`)
+					{"id":13,"name":"relaygauge-expired","group_id":42,"status":"active","expires_at":"2000-01-01T00:00:00Z","key":"test-expired"},
+					{"id":14,"name":"relaygauge-spent","group_id":42,"status":"active","quota":5,"quota_used":5,"key":"test-spent"}]}}`)
 			default:
 				t.Errorf("unexpected page %s", query.Get("page"))
 				http.NotFound(w, request)
 			}
 		case "/api/v1/keys/11":
-			fmt.Fprint(w, `{"code":0,"data":{"id":11,"name":"model-check-k7p4x9","group_id":42,"status":"active","key":"test-key"}}`)
+			fmt.Fprint(w, `{"code":0,"data":{"id":11,"name":"relaygauge-k7p4x9","group_id":42,"status":"active","key":"test-key"}}`)
 		case "/api/v1/keys/12":
-			fmt.Fprint(w, `{"code":0,"data":{"id":12,"name":"model-check-disabled","group_id":42,"status":"disabled","key":"test-disabled"}}`)
+			fmt.Fprint(w, `{"code":0,"data":{"id":12,"name":"relaygauge-disabled","group_id":42,"status":"disabled","key":"test-disabled"}}`)
 		case "/api/v1/keys/13":
 			fmt.Fprint(w, `{"code":0,"data":{"id":13,"name":"renamed-key","group_id":42,"status":"active","key":"test-renamed"}}`)
 		default:
@@ -192,10 +192,10 @@ func TestSub2APIGroupsKeysAndReveal(t *testing.T) {
 	}
 	keys, err := r.Keys(t.Context(), session, "42")
 	wantKeys := []Key{
-		{ID: "11", Name: "model-check-k7p4x9", GroupID: "42", Usable: true},
-		{ID: "12", Name: "model-check-disabled", GroupID: "42", UnavailableReason: "Key 已停用。"},
-		{ID: "13", Name: "model-check-expired", GroupID: "42", UnavailableReason: "Key 已过期。"},
-		{ID: "14", Name: "model-check-spent", GroupID: "42", UnavailableReason: "Key 配额已用尽。"},
+		{ID: "11", Name: "relaygauge-k7p4x9", GroupID: "42", Usable: true},
+		{ID: "12", Name: "relaygauge-disabled", GroupID: "42", UnavailableReason: "Key 已停用。"},
+		{ID: "13", Name: "relaygauge-expired", GroupID: "42", UnavailableReason: "Key 已过期。"},
+		{ID: "14", Name: "relaygauge-spent", GroupID: "42", UnavailableReason: "Key 配额已用尽。"},
 	}
 	if err != nil || !reflect.DeepEqual(keys, wantKeys) {
 		t.Fatalf("Keys() = %+v, %v", keys, err)
@@ -216,9 +216,9 @@ func TestSub2APIKeysListsAllGroups(t *testing.T) {
 			t.Error("full account listing specified a group filter")
 		}
 		fmt.Fprint(w, `{"code":0,"data":{"page":1,"pages":1,"total":3,"items":[
-			{"id":11,"name":"model-check","group_id":42,"status":"active"},
-			{"id":12,"name":"model-check","group_id":99,"status":"active"},
-			{"id":13,"name":"model-check","group_id":null,"status":"active"}]}}`)
+			{"id":11,"name":"relaygauge","group_id":42,"status":"active"},
+			{"id":12,"name":"relaygauge","group_id":99,"status":"active"},
+			{"id":13,"name":"relaygauge","group_id":null,"status":"active"}]}}`)
 	})
 	keys, err := r.Keys(t.Context(), &Session{AccessToken: "access"}, "")
 	if err != nil || len(keys) != 3 || keys[0].GroupID != "42" || keys[1].GroupID != "99" || keys[2].GroupID != "" {
@@ -229,7 +229,7 @@ func TestSub2APIKeysListsAllGroups(t *testing.T) {
 func TestSub2APIKeysRejectsIncompletePage(t *testing.T) {
 	r := newSub2APITestRelay(t, func(w http.ResponseWriter, request *http.Request) {
 		if request.URL.Query().Get("page") == "1" {
-			fmt.Fprint(w, `{"code":0,"data":{"page":1,"pages":2,"total":2,"items":[{"id":11,"name":"model-check","group_id":42,"status":"active"}]}}`)
+			fmt.Fprint(w, `{"code":0,"data":{"page":1,"pages":2,"total":2,"items":[{"id":11,"name":"relaygauge","group_id":42,"status":"active"}]}}`)
 			return
 		}
 		fmt.Fprint(w, `{"code":0,"data":{"page":2,"pages":2,"total":2,"items":[]}}`)
@@ -247,7 +247,7 @@ func TestSub2APICreate(t *testing.T) {
 		body   string
 		want   error
 	}{
-		{"success", http.StatusOK, `{"code":0,"data":{"id":21,"name":"model-check","group_id":42,"status":"active","key":"test-new-key"}}`, nil},
+		{"success", http.StatusOK, `{"code":0,"data":{"id":21,"name":"relaygauge","group_id":42,"status":"active","key":"test-new-key"}}`, nil},
 		{"in progress", http.StatusConflict, `{"code":409,"reason":"IDEMPOTENCY_IN_PROGRESS"}`, ErrCreateUnknown},
 		{"storage failure", http.StatusServiceUnavailable, `{"code":503,"reason":"IDEMPOTENCY_STORE_UNAVAILABLE"}`, ErrCreateUnknown},
 		{"request timeout", http.StatusRequestTimeout, `{"code":408}`, ErrCreateUnknown},
@@ -264,15 +264,15 @@ func TestSub2APICreate(t *testing.T) {
 					request.Header.Get("Idempotency-Key") != "unique-operation" || request.Header.Get("Authorization") != "Bearer access" {
 					t.Errorf("unexpected create request %s %s", request.Method, request.URL)
 				}
-				checkSub2APITestBody(t, request, map[string]any{"name": "model-check", "group_id": json.Number("42")})
+				checkSub2APITestBody(t, request, map[string]any{"name": "relaygauge", "group_id": json.Number("42")})
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, tc.body)
 			})
-			key, err := r.Create(t.Context(), &Session{AccessToken: "access"}, "42", "model-check", "unique-operation")
+			key, err := r.Create(t.Context(), &Session{AccessToken: "access"}, "42", "relaygauge", "unique-operation")
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Create() error = %v, want %v", err, tc.want)
 			}
-			if tc.want == nil && key != (Key{ID: "21", Name: "model-check", GroupID: "42", Usable: true}) {
+			if tc.want == nil && key != (Key{ID: "21", Name: "relaygauge", GroupID: "42", Usable: true}) {
 				t.Fatalf("unexpected created key %+v", key)
 			}
 		})
@@ -281,10 +281,10 @@ func TestSub2APICreate(t *testing.T) {
 
 func TestSub2APICreateRetainsUnknownOnLostResponse(t *testing.T) {
 	r := newSub2APITestRelay(t, func(w http.ResponseWriter, request *http.Request) {
-		checkSub2APITestBody(t, request, map[string]any{"name": "model-check", "group_id": json.Number("42")})
+		checkSub2APITestBody(t, request, map[string]any{"name": "relaygauge", "group_id": json.Number("42")})
 		panic(http.ErrAbortHandler)
 	})
-	key, err := r.Create(t.Context(), &Session{AccessToken: "access"}, "42", "model-check", "unique-operation")
+	key, err := r.Create(t.Context(), &Session{AccessToken: "access"}, "42", "relaygauge", "unique-operation")
 	if !errors.Is(err, ErrCreateUnknown) || key != (Key{}) {
 		t.Fatalf("Create() = %+v, %v for lost response", key, err)
 	}

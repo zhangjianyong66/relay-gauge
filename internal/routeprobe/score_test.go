@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"modelcheck/internal/routeprobe"
+	"relaygauge/internal/routeprobe"
 )
 
 func TestGroupScoreUsesSpecSampleRules(t *testing.T) {

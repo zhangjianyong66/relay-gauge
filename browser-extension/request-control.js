@@ -1,7 +1,7 @@
 "use strict";
 
 (() => {
-  if (globalThis.modelCheckRequestControl) return;
+  if (globalThis.relaygaugeRequestControl) return;
 
   const DEFAULT_TASK_TIMEOUT_MS = 90000;
   let task;
@@ -105,7 +105,7 @@
     if (!globalThis.chrome?.runtime?.sendMessage) return Promise.resolve(undefined);
     return new Promise(resolve => {
       try {
-        chrome.runtime.sendMessage({ type: "modelcheck-rate-control", ...message }, response => {
+        chrome.runtime.sendMessage({ type: "relaygauge-rate-control", ...message }, response => {
           void chrome.runtime.lastError;
           resolve(response);
         });
@@ -180,7 +180,7 @@
         let response;
         let permit;
         try {
-          permit = await extensionMessage({ action: "permit", site_id: globalThis.modelCheckSiteID,
+          permit = await extensionMessage({ action: "permit", site_id: globalThis.relaygaugeSiteID,
             origin: location.origin, stage });
           if (globalThis.chrome?.runtime?.sendMessage && !permit?.permit && permit?.code !== "site_rate_limited") {
             throw new DOMException("请求调度不可用", "AbortError");
@@ -219,7 +219,7 @@
           }
         } catch (error) {
           if (permit?.permit) {
-            await extensionMessage({ action: "result", site_id: globalThis.modelCheckSiteID,
+            await extensionMessage({ action: "result", site_id: globalThis.relaygaugeSiteID,
               origin: location.origin, permit: permit.permit, outcome: "failed" });
           }
           permit = undefined;
@@ -244,7 +244,7 @@
         const delay = retryDelay(response);
         const quota = response && response.status < 400 ? quotaReset(response) : { valid: false, delay: 0 };
         if (quota.valid && permit?.permit) {
-          const limitedResult = await extensionMessage({ action: "result", site_id: globalThis.modelCheckSiteID,
+          const limitedResult = await extensionMessage({ action: "result", site_id: globalThis.relaygaugeSiteID,
             origin: location.origin, permit: permit?.permit, outcome: "quota_exhausted",
             retry_after_valid: true, retry_after_ms: quota.delay, limited_stage: stage });
           permit = undefined;
@@ -256,7 +256,7 @@
         }
         if (rateLimited) {
           const retry = retryAfter(response);
-          const limitedResult = await extensionMessage({ action: "result", site_id: globalThis.modelCheckSiteID,
+          const limitedResult = await extensionMessage({ action: "result", site_id: globalThis.relaygaugeSiteID,
             origin: location.origin, permit: permit?.permit, outcome: "site_rate_limited",
             retry_after_valid: retry.valid, retry_after_ms: retry.delay, limited_stage: limitedStage(stage) });
           const fallbackRetryUntil = Date.now() + [30000, 60000, 120000][Math.min(current.rateFailures || 0, 2)];
@@ -269,7 +269,7 @@
           return response;
         }
         if (permit?.permit) {
-          const report = await extensionMessage({ action: "result", site_id: globalThis.modelCheckSiteID,
+          const report = await extensionMessage({ action: "result", site_id: globalThis.relaygaugeSiteID,
             origin: location.origin, permit: permit.permit, outcome: response?.ok ? "success" : "failed" });
           if (report?.code === "site_rate_limited") {
             current.retryUntil = report.retry_until;
@@ -298,7 +298,7 @@
     }
   }
 
-  globalThis.modelCheckRequestControl = { begin, clear, bindAccount, fetch, retryDelay, quotaReset,
+  globalThis.relaygaugeRequestControl = { begin, clear, bindAccount, fetch, retryDelay, quotaReset,
     finish(result) {
       if (task?.controller.signal.aborted) {
         const reason = task.controller.signal.reason;

@@ -167,7 +167,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     closed = false;
 
     constructor(path) {
-      this.url = new URL(path, "https://model-check.example.test");
+      this.url = new URL(path, "https://relaygauge.example.test");
       eventSources.push(this);
       setImmediate(() => {
         if (this.closed) return;
@@ -220,7 +220,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
       "relay-channels": channels, "relay-channel-requests": channelRequests })[id],
     element: (...args) => new Node(...args),
     request: async (path, _, options) => {
-      const url = new URL(path, "https://model-check.example.test");
+      const url = new URL(path, "https://relaygauge.example.test");
       if (url.pathname.startsWith("/api/codex/overview/cache")) {
         cacheReads.push({ url, signal: options?.signal });
         const configured = url.pathname.endsWith("/requests") ? cacheRequestResponse : cacheResponse;
