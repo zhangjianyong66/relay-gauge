@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,7 @@ func checkAstraTools(t *testing.T, bin, version string) {
 	run := func(args ...string) []byte {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Dir = home
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 		out, err := cmd.Output()
 		if err != nil {
 			if slices.Contains(args, "multi_agent_v2") || slices.Contains(args, "--subagents") {
@@ -509,7 +510,7 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run two independent child tasks concurrently and merge both results")
 	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Codex CLI did not complete concurrent child recovery: %v\noutput: %s", err, output)
@@ -598,7 +599,7 @@ enabled = false
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Run the synthetic tasks and retain the literal boundary markers returned by tools across context compaction. Complete the protocol check.")
 	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 	out, err := cmd.CombinedOutput()
 	if err != nil || calls.Load() != 14 || !bytes.Contains(out, []byte("compact-ok")) {
 		t.Fatalf("compaction scenario failed: err=%v requests=%d", err, calls.Load())
@@ -667,7 +668,7 @@ enabled = false
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
 	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 	_, err := cmd.CombinedOutput()
 	if err == nil || calls.Load() != 1 {
 		t.Fatalf("synthetic %s failure should end after one CLI request, got err=%v requests=%d", failure, err, calls.Load())
@@ -735,7 +736,7 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run the synthetic task")
 	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Codex CLI did not complete the recovered tool task: %v\noutput: %s", err, output)
@@ -753,4 +754,211 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 	if string(count) != "x" {
 		t.Fatalf("side-effect execution count = %q, want exactly one execution", count)
 	}
+}
+
+// Exercise each supported reasoning choice with all supported verbosity values
+// while preserving the MCP tool round trip.
+func checkAstraMCPMatrix(t *testing.T, bin string) {
+	t.Helper()
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra"} {
+		for _, verbosity := range []string{"low", "medium", "high"} {
+			effort, verbosity := effort, verbosity
+			t.Run(effort+"_"+verbosity, func(t *testing.T) {
+				t.Parallel()
+				checkAstraMCP(t, bin, effort, verbosity)
+			})
+		}
+	}
+}
+
+// Verify an explicitly configured local MCP server participates in the full
+// Codex -> RelayGauge -> synthetic upstream tool round trip.
+func checkAstraMCP(t *testing.T, bin, effort, verbosity string) {
+	t.Helper()
+	const model = "gpt-6.3-astra"
+	home := t.TempDir()
+	callCountPath := filepath.Join(home, "mcp-call-count.txt")
+	mcpServer := `import json, sys
+call_count_path = sys.argv[1]
+call_count = 0
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "probe", "description": "Return the synthetic MCP marker", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}]}
+    elif method == "tools/call":
+        call_count += 1
+        with open(call_count_path, "w", encoding="utf-8") as count_file:
+            count_file.write(str(call_count))
+        result = {"content": [{"type": "text", "text": "mcp-fixture-result-call-" + str(call_count)}]}
+    elif method == "ping":
+        result = {}
+    else:
+        result = {}
+    if "id" in req:
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+`
+	serverPath := filepath.Join(home, "mcp-fixture.py")
+	if err := os.WriteFile(serverPath, []byte(mcpServer), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	var sawTool, sawResult atomic.Bool
+	var mcpResults atomic.Int32
+	var observedTools, observedOutputs atomic.Value
+	observedTools.Store("")
+	observedOutputs.Store("")
+	var firstEventLatency, maxIdleGap time.Duration
+	var started time.Time
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read MCP fixture request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			Input []struct {
+				Type   string          `json:"type"`
+				Name   string          `json:"name"`
+				CallID string          `json:"call_id"`
+				Output json.RawMessage `json:"output"`
+			} `json:"input"`
+			Tools []struct {
+				Name  string
+				Tools []struct{ Name string }
+			} `json:"tools"`
+			Reasoning struct {
+				Effort *string `json:"effort"`
+			} `json:"reasoning"`
+			Text struct {
+				Verbosity *string `json:"verbosity"`
+			} `json:"text"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil || r.URL.Path != "/v1/responses" {
+			t.Errorf("decode MCP fixture request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		wantEffort := effort
+		if effort == "xhigh" || effort == "max" || effort == "ultra" {
+			wantEffort = "high"
+		} else if effort == "persistent" {
+			wantEffort = "disabled"
+		}
+		if req.Reasoning.Effort == nil || *req.Reasoning.Effort != wantEffort {
+			gotEffort := "<unset>"
+			if req.Reasoning.Effort != nil {
+				gotEffort = *req.Reasoning.Effort
+			}
+			t.Errorf("MCP matrix reasoning = %q, want %q", gotEffort, wantEffort)
+		}
+		if req.Text.Verbosity == nil || *req.Text.Verbosity != verbosity {
+			t.Errorf("MCP matrix verbosity = %v, want %q", req.Text.Verbosity, verbosity)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		finish := func(item any, id string) {
+			encoded, _ := json.Marshal(item)
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\n", encoded)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			lastWrite := time.Now()
+			if firstEventLatency == 0 {
+				firstEventLatency = lastWrite.Sub(started)
+			}
+			if id == "mcp-probe" {
+				time.Sleep(25 * time.Millisecond)
+			}
+			gap := time.Since(lastWrite)
+			if gap > maxIdleGap {
+				maxIdleGap = gap
+			}
+			fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":20,\"output_tokens\":2,\"total_tokens\":22}}}\n\n", id)
+		}
+		if calls.Add(1) == 1 {
+			var names []string
+			for _, tool := range req.Tools {
+				names = append(names, tool.Name)
+				for _, nested := range tool.Tools {
+					names = append(names, tool.Name+"."+nested.Name)
+					if strings.Contains(tool.Name, "fixture") && nested.Name == "probe" {
+						sawTool.Store(true)
+					}
+				}
+			}
+			observedTools.Store(strings.Join(names, ","))
+			finish(map[string]string{"type": "function_call", "namespace": "mcp__fixture", "name": "probe", "call_id": "mcp-probe", "arguments": "{}"}, "mcp-probe")
+			return
+		}
+		var outputValues []string
+		for _, item := range req.Input {
+			if item.Output != nil {
+				outputValues = append(outputValues, string(item.Output))
+			}
+			if item.CallID == "mcp-probe" && item.Output != nil && strings.Contains(string(item.Output), "mcp-fixture-result") {
+				mcpResults.Add(1)
+				if strings.Contains(string(item.Output), "mcp-fixture-result-call-1") && !strings.Contains(string(item.Output), "mcp-fixture-result-call-2") {
+					sawResult.Store(true)
+				}
+			}
+		}
+		observedOutputs.Store(strings.Join(outputValues, "|"))
+		finish(map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": "mcp-closed"}}}, "mcp-done")
+	}))
+	defer upstream.Close()
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, upstream.Client().Transport)
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	cfg := fmt.Sprintf(`model = %q
+model_provider = "fixture"
+model_reasoning_effort = %q
+model_verbosity = %q
+approval_policy = "never"
+[model_providers.fixture]
+name = "Fixture"
+base_url = %q
+model_catalog_url = %q
+env_key = "FIXTURE_KEY"
+wire_api = "responses"
+[mcp_servers.fixture]
+command = "python3"
+args = [%q, %q]
+startup_timeout_sec = 10
+[analytics]
+enabled = false
+`, model, effort, verbosity, server.URL+"/v1", server.URL+"/v1/models", serverPath, callCountPath)
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "Use the configured fixture MCP probe, then report its result.")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	started = time.Now()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("MCP acceptance command failed: %v; output: %s", err, out)
+	}
+	fullDuration := time.Since(started)
+	countBytes, err := os.ReadFile(callCountPath)
+	if err != nil {
+		t.Fatalf("read synthetic MCP execution count: %v", err)
+	}
+	mcpExecutions, err := strconv.Atoi(strings.TrimSpace(string(countBytes)))
+	if err != nil {
+		t.Fatalf("parse synthetic MCP execution count: %v", err)
+	}
+	if calls.Load() != 2 || !sawTool.Load() || !sawResult.Load() || mcpResults.Load() != 1 || mcpExecutions != 1 || !bytes.Contains(out, []byte("mcp-closed")) {
+		t.Fatalf("MCP round trip incomplete: responses=%d tool-advertised=%t result-returned-once=%t mcp-executions=%d final=%t tools=%v outputs=%v", calls.Load(), sawTool.Load(), sawResult.Load(), mcpExecutions, bytes.Contains(out, []byte("mcp-closed")), observedTools.Load(), observedOutputs.Load())
+	}
+	t.Logf("synthetic MCP metrics: upstream-first-event-flushed=%s full-cli-duration=%s max-between-event-idle=%s responses=%d mcp-results-returned=%d mcp-executions=%d", firstEventLatency, fullDuration, maxIdleGap, calls.Load(), mcpResults.Load(), mcpExecutions)
 }

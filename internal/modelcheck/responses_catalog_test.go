@@ -315,7 +315,7 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "app-server")
 	cmd.Dir = codexHome
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + codexHome, "CODEX_HOME=" + codexHome, "CODEX_CA_CERTIFICATE=" + caFile, "MODELCHECK_API_KEY=" + clientKey}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + codexHome, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + codexHome, "CODEX_CA_CERTIFICATE=" + caFile, "MODELCHECK_API_KEY=" + clientKey}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -397,6 +397,7 @@ func TestAstraCLI(t *testing.T) {
 	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin, version) })
 	t.Run("concurrent_agents", func(t *testing.T) { checkAstraConcurrentAgents(t, bin) })
 	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
+	t.Run("mcp_reasoning_verbosity", func(t *testing.T) { checkAstraMCPMatrix(t, bin) })
 	const model = "gpt-6.3-astra"
 	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", ""} {
 		name := effort
@@ -507,7 +508,7 @@ enabled = false
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
 			cmd.Dir = home
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 			output, err := cmd.CombinedOutput()
 			if err != nil || calls.Load() != 1 || catalogs.Load() == 0 || !bytes.Contains(output, []byte("fixture-ok")) {
 				t.Fatalf("CLI %v, calls %d, catalogs %d", err, calls.Load(), catalogs.Load())
