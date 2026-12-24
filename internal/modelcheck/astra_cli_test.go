@@ -23,7 +23,7 @@ import (
 	"modelcheck/internal/responses"
 )
 
-func checkAstraTools(t *testing.T, bin string) {
+func checkAstraTools(t *testing.T, bin, version string) {
 	const model = "gpt-6.3-astra"
 	home := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -85,12 +85,13 @@ func checkAstraTools(t *testing.T, bin string) {
 			return
 		}
 		worker := r.Header.Get("X-OpenAI-Subagent") != ""
-		var instructions, original bool
+		var instructions, original, userPrompt bool
 		outputs := map[string]string{}
 		for _, item := range req.Input {
 			for _, part := range item.Content {
 				instructions = instructions || item.Role == "developer" && strings.Contains(part.Text, base)
-				original = original || part.Type == "input_image" && part.Detail == "original"
+				original = original || item.Role == "user" && part.Type == "input_image" && part.Detail == "original"
+				userPrompt = userPrompt || item.Role == "user" && part.Type == "input_text" && strings.Contains(part.Text, "Protocol check")
 			}
 			if item.Output != nil {
 				outputs[item.CallID] = string(item.Output)
@@ -118,8 +119,17 @@ func checkAstraTools(t *testing.T, bin string) {
 		switch parent.Add(1) {
 		case 1:
 			patchCalls.Add(1)
-			if !instructions || !original || req.Text.Verbosity != "medium" {
-				t.Errorf("instructions=%v original=%v verbosity=%q", instructions, original, req.Text.Verbosity)
+			if !instructions {
+				t.Error("bundled Astra developer instructions did not reach the synthetic upstream")
+			}
+			if !userPrompt {
+				t.Error("user prompt did not reach the synthetic upstream")
+			}
+			if !original {
+				t.Error("original-detail image input did not reach the synthetic upstream")
+			}
+			if req.Text.Verbosity != "medium" {
+				t.Errorf("request verbosity = %q, want medium", req.Text.Verbosity)
 			}
 			finish("edit", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "edit", "input": `text(await tools.exec_command({cmd:"python3 -c 'from pathlib import Path; Path(\"result.txt\").write_text(\"patched\\n\"); print(\"BEGINMARK \" + \"evidence \" * 16000 + \" ENDMARK\")'"}))`})
 		case 2:
@@ -258,15 +268,39 @@ request_max_retries = 0
 	}
 	gotCatalogVersion, _ := catalogVersion.Load().(string)
 	gotAgentVersion, _ := catalogAgentVersion.Load().(string)
-	if gotCatalogVersion != "0.179.0" || gotAgentVersion != "v2" || catalogTruncationLimit.Load() != 20_000 {
-		t.Fatalf("client catalog metadata = version %q, multi_agent_version %q, truncation limit %d; want 0.179.0, v2, and 20000", gotCatalogVersion, gotAgentVersion, catalogTruncationLimit.Load())
+	wantCatalogVersion := codexCLIVersionNumber(version)
+	if gotCatalogVersion != wantCatalogVersion {
+		t.Fatalf("model catalog client_version = %q, want running Codex CLI version %q", gotCatalogVersion, wantCatalogVersion)
 	}
-	if downstreamSpawnDrops.Load() != 1 {
-		t.Fatalf("downstream spawn tool item drop count = %d, want one forced client disconnect", downstreamSpawnDrops.Load())
+	if gotAgentVersion != "v2" {
+		t.Fatalf("Codex CLI %s requested multi_agent_v2 but the model catalog declared multi_agent_version=%q; update the CLI capability allowlist or disable this scenario until v2 is advertised", version, gotAgentVersion)
 	}
-	if !bytes.Contains(out, []byte("parent-ok")) || parent.Load() != 6 || child.Load() != 1 || patchCalls.Load() != 1 || readCalls.Load() != 1 || spawnCalls.Load() != 2 || waitCalls.Load() != 1 {
-		t.Fatalf("expected recovered multi-agent loop to execute patch/read once, request spawn twice, start one child, and wait once, got parent=%d child=%d patch=%d read=%d spawn responses=%d wait=%d parent result=%t",
-			parent.Load(), child.Load(), patchCalls.Load(), readCalls.Load(), spawnCalls.Load(), waitCalls.Load(), bytes.Contains(out, []byte("parent-ok")))
+	if limit := catalogTruncationLimit.Load(); limit != 20_000 {
+		t.Fatalf("experimental Astra tool truncation limit = %d, want 20000 for audited CLI %s", limit, version)
+	}
+	if drops := downstreamSpawnDrops.Load(); drops != 1 {
+		t.Fatalf("injected incomplete spawn stream count = %d, want one forced client disconnect", drops)
+	}
+	if calls := parent.Load(); calls != 6 {
+		t.Fatalf("parent Responses calls = %d, want six to complete and recover the multi-agent loop", calls)
+	}
+	if calls := child.Load(); calls != 1 {
+		t.Fatalf("child-agent Responses calls = %d, want one", calls)
+	}
+	if calls := patchCalls.Load(); calls != 1 {
+		t.Fatalf("edit tool calls = %d, want one", calls)
+	}
+	if calls := readCalls.Load(); calls != 1 {
+		t.Fatalf("file-read tool calls = %d, want one", calls)
+	}
+	if calls := spawnCalls.Load(); calls != 2 {
+		t.Fatalf("spawn tool responses = %d, want one incomplete response and one recovered response", calls)
+	}
+	if calls := waitCalls.Load(); calls != 1 {
+		t.Fatalf("wait tool calls = %d, want one", calls)
+	}
+	if !bytes.Contains(out, []byte("parent-ok")) {
+		t.Fatal("CLI output did not contain the final parent response")
 	}
 	retryGroups := map[string][]responses.RequestRecord{}
 	for {

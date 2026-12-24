@@ -27,8 +27,13 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/mod/semver"
 	"modelcheck/internal/responses"
 )
+
+func codexCLIVersionNumber(version string) string {
+	return strings.TrimPrefix(version, "codex-cli ")
+}
 
 func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	bin := os.Getenv("MODELCHECK_TEST_CODEX")
@@ -385,10 +390,11 @@ func TestAstraCLI(t *testing.T) {
 		t.Fatalf("read Codex CLI version: %v", err)
 	}
 	version := strings.TrimSpace(string(versionOutput))
-	if version != "codex-cli 0.179.0" {
-		t.Fatalf("TestAstraCLI reasoning contract is audited for Codex CLI 0.179.0, got %q", version)
+	versionNumber := codexCLIVersionNumber(version)
+	if !semver.IsValid("v"+versionNumber) || semver.Compare("v"+versionNumber, "v0.179.0") < 0 {
+		t.Fatalf("TestAstraCLI requires Codex CLI 0.179.0 or newer, got %q", version)
 	}
-	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin) })
+	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin, version) })
 	t.Run("concurrent_agents", func(t *testing.T) { checkAstraConcurrentAgents(t, bin) })
 	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
 	const model = "gpt-6.3-astra"
