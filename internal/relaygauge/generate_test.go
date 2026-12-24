@@ -17,10 +17,14 @@ import (
 )
 
 type generationResponsesRequest struct {
-	Model  string `json:"model"`
-	Input  any    `json:"input"`
-	Stream bool   `json:"stream"`
-	Store  *bool  `json:"store"`
+	Model             string         `json:"model"`
+	Input             any            `json:"input"`
+	Stream            bool           `json:"stream"`
+	Store             *bool          `json:"store"`
+	Tools             []any          `json:"tools"`
+	ToolChoice        string         `json:"tool_choice"`
+	ParallelToolCalls *bool          `json:"parallel_tool_calls"`
+	Reasoning         map[string]any `json:"reasoning"`
 }
 
 func (r generationResponsesRequest) valid() bool {
@@ -35,6 +39,11 @@ func (r generationResponsesRequest) valid() bool {
 	return r.Model != "" && r.Stream && r.Store != nil && !*r.Store && err == nil &&
 		json.Unmarshal(raw, &input) == nil && len(input) == 1 && input[0].Role == "user" && len(input[0].Content) == 1 &&
 		input[0].Content[0].Type == "input_text" && input[0].Content[0].Text == fixedPrompt
+}
+
+func (r generationResponsesRequest) codexResponsesBaseShape() bool {
+	return r.valid() && r.Tools != nil && len(r.Tools) == 0 && r.ToolChoice == "auto" && r.ParallelToolCalls != nil &&
+		*r.ParallelToolCalls && r.Reasoning["summary"] == "auto"
 }
 
 func generationStream(parts ...string) string {
@@ -66,6 +75,12 @@ func TestGenerateRequest(t *testing.T) {
 		var body map[string]any
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			t.Errorf("invalid request JSON: %v", err)
+		}
+		var compatible generationResponsesRequest
+		encoded, err := json.Marshal(body)
+		if err != nil || json.Unmarshal(encoded, &compatible) != nil || !compatible.codexResponsesBaseShape() {
+			t.Errorf("API request does not match the Codex Responses base shape: %#v", body)
+			return
 		}
 		input, ok := body["input"].([]any)
 		if body["model"] != "gpt-5" || body["stream"] != true || body["store"] != false || !ok || len(input) != 1 {
