@@ -36,18 +36,16 @@ func (s *store) scheduleGenerations() {
 		case <-reap.C:
 			// A failed query is not proof that a peer has stopped. Retry on the next tick.
 			_ = s.reapStoppedInstances()
+			continue
 		case <-autoCheck.C:
 			_ = s.processAutoPelican(time.Time{})
-			for s.dispatchNextGeneration() {
-			}
 		case <-retry.C:
-			for s.dispatchNextGeneration() {
-			}
 		case <-s.schedulerWake:
 			_ = s.processAutoPelican(time.Time{})
-			for s.dispatchNextGeneration() {
-			}
 		}
+		for s.dispatchNextGeneration() {
+		}
+		s.dispatchNextFingerprint()
 	}
 }
 
@@ -122,6 +120,10 @@ func (s *store) dispatchNextGeneration() bool {
 }
 
 func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error=?,finished_at=CURRENT_TIMESTAMP(3)
+		WHERE accepted_instance=? AND status IN ('queued','running')`, stoppedMessage, instance); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM auto_pelican_targets WHERE instance_id = ? AND run_id IS NULL", instance); err != nil {
 		return err
 	}
@@ -148,7 +150,9 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 
 func (s *store) reapStoppedInstances() error {
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT instance_id FROM (SELECT instance_id FROM generation_jobs WHERE phase IN ('queued', 'running') UNION SELECT instance_id FROM auto_pelican_targets WHERE run_id IS NULL) owners
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT instance_id FROM (SELECT instance_id FROM generation_jobs WHERE phase IN ('queued', 'running')
+			UNION SELECT instance_id FROM auto_pelican_targets WHERE run_id IS NULL
+			UNION SELECT accepted_instance FROM model_fingerprint_runs WHERE status IN ('queued','running')) owners
             WHERE IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), instance_id)) = 1`, instanceLockPrefix)
 		if err != nil {
 			return err

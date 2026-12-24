@@ -1,0 +1,149 @@
+package relaygauge
+
+import (
+	"context"
+	"errors"
+	"math"
+	"math/big"
+)
+
+type fingerprintPrice struct {
+	Version        string     `json:"version"`
+	Rate           *priceRate `json:"rate"`
+	Multiplier     *string    `json:"multiplier"`
+	QuoteUpdatedAt string     `json:"quote_updated_at"`
+}
+
+type fingerprintQuestion struct {
+	Number        int     `json:"number"`
+	Sent          bool    `json:"sent"`
+	Completed     bool    `json:"completed"`
+	ReturnedModel string  `json:"returned_model"`
+	Parsed        int     `json:"parsed"`
+	DurationMS    int64   `json:"duration_ms"`
+	InputTokens   *int64  `json:"input_tokens"`
+	CachedTokens  *int64  `json:"cached_tokens"`
+	OutputTokens  *int64  `json:"output_tokens"`
+	EstimateUSD   *string `json:"estimate_usd"`
+	CostReason    string  `json:"cost_reason,omitempty"`
+}
+
+type fingerprintCandidate struct {
+	ID          string   `json:"id"`
+	Score       float64  `json:"score"`
+	Probability *float64 `json:"probability,omitempty"`
+}
+
+type fingerprintResult struct {
+	Questions   []fingerprintQuestion  `json:"questions"`
+	EstimateUSD *string                `json:"estimate_usd"`
+	Ranking     []fingerprintCandidate `json:"ranking,omitempty"`
+	Calibration string                 `json:"calibration,omitempty"`
+}
+
+func (result *fingerprintResult) estimate(price fingerprintPrice) {
+	var snapshot codexRequestCostSnapshot
+	if price.Rate != nil {
+		snapshot = price.Rate.snapshot()
+	}
+	snapshot.GroupMultiplier = price.Multiplier
+	total := new(big.Rat)
+	known := false
+	result.EstimateUSD = nil
+	for index := range result.Questions {
+		question := &result.Questions[index]
+		question.Number = index + 1
+		question.EstimateUSD, question.CostReason = nil, ""
+		if !question.Sent {
+			continue
+		}
+		snapshot.CachedTokens = question.CachedTokens
+		cost := estimateCodexRequestCost(snapshot, question.InputTokens, question.OutputTokens)
+		question.EstimateUSD, question.CostReason = cost.EstimateAmount, cost.Reason
+		if cost.EstimateAmount == nil {
+			total = nil
+		} else if total != nil {
+			amount, _ := new(big.Rat).SetString(*cost.EstimateAmount)
+			total.Add(total, amount)
+			known = true
+		}
+	}
+	if total != nil && known {
+		amount := formatRequestCost(total)
+		result.EstimateUSD = &amount
+	}
+}
+
+func (result fingerprintResult) validRanking(pack fingerprintPackage) bool {
+	if len(result.Ranking) != len(pack.Candidates) || len(pack.Candidates) == 0 {
+		return false
+	}
+	remaining := make(map[string]bool, len(pack.Candidates))
+	for _, id := range pack.Candidates {
+		remaining[id] = true
+	}
+	previous, sum := math.Inf(1), 0.0
+	for _, candidate := range result.Ranking {
+		if !remaining[candidate.ID] || math.IsNaN(candidate.Score) || math.IsInf(candidate.Score, 0) || candidate.Score > previous {
+			return false
+		}
+		previous = candidate.Score
+		delete(remaining, candidate.ID)
+		if pack.Calibrated != (candidate.Probability != nil) {
+			return false
+		}
+		if candidate.Probability != nil {
+			probability := *candidate.Probability
+			if probability < 0 || probability > 1 || math.IsNaN(probability) {
+				return false
+			}
+			sum += probability
+		}
+	}
+	return !pack.Calibrated || math.Abs(sum-1) <= 1e-9
+}
+
+func (result *fingerprintResult) finalize(task fingerprintTask, runErr error) string {
+	result.estimate(task.Price)
+	result.Calibration = ""
+	reason := result.failure(task.Package, runErr)
+	if reason != "" {
+		result.Ranking = nil
+	} else if task.Package.Calibrated {
+		result.Calibration = "calibrated"
+	} else {
+		result.Calibration = "unavailable"
+	}
+	return reason
+}
+
+func (result fingerprintResult) failure(pack fingerprintPackage, runErr error) string {
+	switch {
+	case errors.Is(runErr, context.DeadlineExceeded):
+		return "模型指纹运行超时。"
+	case errors.Is(runErr, context.Canceled):
+		return "模型指纹运行中断。"
+	case runErr != nil:
+		return "模型指纹执行器失败。"
+	}
+	minimum := [...]int{163, 172, 180}
+	if len(result.Questions) != len(minimum) {
+		return "模型指纹题目未完成。"
+	}
+	var model string
+	for index, question := range result.Questions {
+		if !question.Sent || !question.Completed || question.Parsed < minimum[index] {
+			return "模型指纹回答未达到评分要求。"
+		}
+		if question.ReturnedModel != "" {
+			if model != "" && question.ReturnedModel != model {
+				return "响应模型不一致。"
+			}
+			model = question.ReturnedModel
+		}
+	}
+	if !result.validRanking(pack) {
+		return "模型指纹排名或校准结果无效。"
+	}
+	return ""
+}

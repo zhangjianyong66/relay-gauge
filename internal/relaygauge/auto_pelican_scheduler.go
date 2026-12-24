@@ -36,6 +36,14 @@ func (s *store) processAutoPelican(now time.Time) error {
 			if !isGPTModel(target.Model) {
 				continue
 			}
+			var fingerprintActive bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_runs
+				WHERE group_id = ? AND status IN ('queued','running'))`, target.GroupID).Scan(&fingerprintActive); err != nil {
+				return err
+			}
+			if fingerprintActive {
+				continue
+			}
 			var manual bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_groups g JOIN runs r ON r.id=g.run_id
      WHERE g.group_id=? AND r.status='running' AND NOT EXISTS(SELECT 1 FROM auto_pelican_targets a WHERE a.run_id=r.id))`, target.GroupID).Scan(&manual); err != nil {

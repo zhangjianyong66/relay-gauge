@@ -247,6 +247,21 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
+	case "/api/model-fingerprint/runs":
+		fingerprints, ok := h.store.(interface {
+			fingerprintRunsForWork(int64) ([]fingerprintRunView, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
+		if err != nil || workID <= 0 {
+			writeError(w, http.StatusBadRequest, "作品编号无效。")
+			return
+		}
+		runs, err := fingerprints.fingerprintRunsForWork(workID)
+		writeStoreResult(w, http.StatusOK, runs, err)
 	case "/api/relays/browser/sites":
 		if h.relay == nil {
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
@@ -655,6 +670,27 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.saveDetectionDefaultModel(w, data)
 	case "/api/detection/runs":
 		h.startDetection(w, data)
+	case "/api/model-fingerprint/runs":
+		var input struct {
+			WorkID       int64  `json:"work_id"`
+			SubmissionID string `json:"submission_id"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || input.WorkID <= 0 || !validFingerprintSubmissionID(input.SubmissionID) {
+			writeError(w, http.StatusBadRequest, "作品或提交编号无效。")
+			return
+		}
+		fingerprints, ok := h.store.(interface {
+			startFingerprintRun(int64, string) (int64, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		id, err := fingerprints.startFingerprintRun(input.WorkID, input.SubmissionID)
+		writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget
