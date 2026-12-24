@@ -33,6 +33,15 @@ class StageTimingTests(unittest.TestCase):
         self.assertIn("finished_at", report["stages"][0])
 
 
+class ExecutionPolicyTests(unittest.TestCase):
+    def test_framework_suite_runs_once_for_each_non_dry_run_entry(self):
+        selection = {"node": False, "go": False, "tooling": False, "paths": []}
+        with patch.object(run_tests, "run_framework_tests") as framework_tests:
+            run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
+            run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
+        self.assertEqual(framework_tests.call_count, 2)
+
+
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
@@ -177,6 +186,15 @@ class AffectedSelectionTests(unittest.TestCase):
         for domain in test_manifest.TEST_DOMAINS:
             if domain["kind"] == "relaygauge" and domain["name"] != "relaygauge_core":
                 self.assertTrue(domain["regex"])
+
+    def test_unexpected_skips_fail_closed_but_declared_optional_skips_are_allowed(self):
+        tests = {
+            "relaygauge/internal/relaygauge/TestFetchOfficialPricesLive": {"status": "skip"},
+            "relaygauge/internal/relaygauge/TestUnexpectedSkip": {"status": "skip"},
+            "relaygauge/internal/relaygauge/TestPass": {"status": "pass"},
+        }
+        self.assertEqual(run_tests.unexpected_skips(tests),
+                         ["relaygauge/internal/relaygauge/TestUnexpectedSkip"])
 
     def test_optional_skips_have_a_report_category(self):
         expected = {"benchmark", "external_service", "external_cli", "historical_binary"}
