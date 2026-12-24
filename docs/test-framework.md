@@ -83,6 +83,8 @@ GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。�
 
 全量回归目前约 3 分钟，已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
 
+**已确认的优化方向（待实施）**：日常本机优先使用 `affected`；`full` 保留为合并前和 CI 的完整回归，不因提速而削减全部 Node、Go 或 MySQL 集成覆盖。浏览器验收继续独立于 `full`，浏览器相关的 `affected` 仍追加 `accept`，CI 保留浏览器验收。先补齐阶段耗时并审计测试矩阵，再根据证据决定编排器自测频率和优化瓶颈；不凭猜测删除测试。对应工单：[阶段耗时基线](https://github.com/zhangjianyong66/relay-gauge/issues/279)、[测试矩阵审计](https://github.com/zhangjianyong66/relay-gauge/issues/280)、[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)、[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)。
+
 ## 验收标准
 
 - 所有日常测试经统一入口运行，实际结果与选测理由可追踪。
