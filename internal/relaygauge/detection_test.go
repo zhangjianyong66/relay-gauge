@@ -32,7 +32,7 @@ func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 	upstreamCalls := make(chan generation, 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input generationResponsesRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || !input.valid() ||
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || !input.codexResponsesBaseShape() ||
 			r.Method != http.MethodPost || r.URL.Path != "/v1/responses" ||
 			r.Header.Get("Authorization") != "Bearer group-key" {
 			t.Error("detection upstream did not receive the fixed prompt and saved group credential")

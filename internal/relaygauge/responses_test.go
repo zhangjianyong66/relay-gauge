@@ -64,17 +64,48 @@ func TestResponsesCodexCLI(t *testing.T) {
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
 				var req struct {
-					Model  string
-					Stream bool
+					Model  string `json:"model"`
+					Stream bool   `json:"stream"`
+					Store  *bool  `json:"store"`
 					Input  []struct {
-						Type   string
-						CallID string `json:"call_id"`
-						Output json.RawMessage
-					}
-					Tools []struct{ Name string }
+						Type    string `json:"type"`
+						Role    string `json:"role"`
+						Content []struct {
+							Type string `json:"type"`
+							Text string `json:"text"`
+						} `json:"content"`
+						CallID string          `json:"call_id"`
+						Output json.RawMessage `json:"output"`
+					} `json:"input"`
+					Tools             json.RawMessage `json:"tools"`
+					ToolChoice        *string         `json:"tool_choice"`
+					ParallelToolCalls *bool           `json:"parallel_tool_calls"`
+					Reasoning         struct {
+						Summary *string `json:"summary"`
+					} `json:"reasoning"`
 				}
-				if r.Header.Get("Authorization") != "Bearer "+groupKey || r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != model || !req.Stream {
-					t.Error("wrong upstream credentials or request")
+				decodeErr := json.NewDecoder(r.Body).Decode(&req)
+				hasUserText := false
+				for _, item := range req.Input {
+					if item.Type != "message" || item.Role != "user" {
+						continue
+					}
+					for _, part := range item.Content {
+						if part.Type == "input_text" && part.Text != "" {
+							hasUserText = true
+						}
+					}
+				}
+				validTools := len(req.Tools) == 0 || string(req.Tools) == "null"
+				if len(req.Tools) > 0 {
+					var tools []json.RawMessage
+					validTools = json.Unmarshal(req.Tools, &tools) == nil
+				}
+				if r.Header.Get("Authorization") != "Bearer "+groupKey || r.URL.Path != "/v1/responses" || decodeErr != nil ||
+					req.Model != model || !req.Stream || req.Store != nil && *req.Store || !hasUserText || !validTools ||
+					req.ToolChoice != nil && *req.ToolChoice != "auto" || req.ParallelToolCalls != nil && !*req.ParallelToolCalls ||
+					req.Reasoning.Summary != nil && *req.Reasoning.Summary != "auto" {
+					t.Error("Codex upstream request did not match the Responses base shape")
 					w.WriteHeader(400)
 					return
 				}
@@ -96,7 +127,13 @@ func TestResponsesCodexCLI(t *testing.T) {
 				case "tool":
 					if n == 1 {
 						offered := false
-						for _, tool := range req.Tools {
+						var tools []struct {
+							Name string `json:"name"`
+						}
+						if err := json.Unmarshal(req.Tools, &tools); err != nil {
+							t.Errorf("decode tools: %v", err)
+						}
+						for _, tool := range tools {
 							if tool.Name == "exec_command" {
 								offered = true
 							}
