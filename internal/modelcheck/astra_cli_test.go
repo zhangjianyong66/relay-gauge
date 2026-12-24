@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +35,10 @@ func checkAstraTools(t *testing.T, bin, version string) {
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 		out, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("CLI %s: %v", args[0], err)
+			if slices.Contains(args, "multi_agent_v2") || slices.Contains(args, "--subagents") {
+				t.Fatalf("Codex CLI %s cannot start the multi-agent acceptance scenario (%v); verify that this CLI supports multi_agent_v2 and --subagents, then update the audited capability baseline before treating the version as supported", version, err)
+			}
+			t.Fatalf("Codex CLI %s command %q failed: %v", version, args[0], err)
 		}
 		return out
 	}
