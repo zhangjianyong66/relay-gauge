@@ -202,7 +202,7 @@ func mysqlTestAdminConfig(t *testing.T) *mysql.Config {
 	// Reject legacy shell exports before issuing any administrative SQL.
 	root := os.TempDir()
 	pid, err := os.ReadFile(filepath.Join(root, "mysqld.pid"))
-	if err != nil || !strings.HasPrefix(filepath.Base(root), "mc-test-") ||
+	if err != nil || !strings.HasPrefix(filepath.Base(root), "relaygauge-test-") ||
 		strings.TrimSpace(string(pid)) != os.Getenv("RELAYGAUGE_TEST_MYSQL_PID") ||
 		os.Getenv("PELICAN_TEST_MYSQL_SOCKET") != filepath.Join(root, "mysql.sock") ||
 		user != "relaygauge_test_admin" || os.Getenv("PELICAN_TEST_MYSQL_PASSWORD") == "" {

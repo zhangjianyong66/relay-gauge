@@ -12,6 +12,27 @@ import run_tests
 import test_manifest
 
 
+class StageTimingTests(unittest.TestCase):
+    def test_stage_records_utc_boundaries_duration_and_status(self):
+        report = {}
+        with run_tests.measured_stage(report, "node_tests"):
+            pass
+        stage = report["stages"][0]
+        self.assertEqual(stage["name"], "node_tests")
+        self.assertEqual(stage["status"], "pass")
+        self.assertRegex(stage["started_at"], r"Z$")
+        self.assertRegex(stage["finished_at"], r"Z$")
+        self.assertGreaterEqual(stage["duration_seconds"], 0)
+
+    def test_failed_stage_is_recorded_before_error_propagates(self):
+        report = {}
+        with self.assertRaisesRegex(RuntimeError, "stage failure"):
+            with run_tests.measured_stage(report, "go_tests"):
+                raise RuntimeError("stage failure")
+        self.assertEqual(report["stages"][0]["status"], "fail")
+        self.assertIn("finished_at", report["stages"][0])
+
+
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))

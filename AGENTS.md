@@ -52,5 +52,6 @@ Managed by mini-trellis. Edits outside this block are preserved.
 ## 开发与验证
 
 - 所有分支（含 main）按 `docs/test-environment.md` 与 `docs/mysql-test-environment.md` 在本机隔离验证。不为测试部署或复用常驻服务、账号及数据库。临时 MySQL 优先 tmpfs，不可用时自动使用私有磁盘临时目录；`disk` 强制使用私有磁盘临时实例。
-- 日常用 `./scripts/test.sh affected`，浏览器相关改动自动运行整套 `accept`。`full` 和 CI 不含浏览器，单独验收用 `./scripts/test.sh accept`。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
+- 普通需求本机默认运行 `./scripts/test.sh affected`；成功且覆盖改动风险时，不要求再重复运行 `full`，完整 Node、Go、MySQL 回归交由 PR CI。只有测试编排/测试基础设施改动、跨领域大改、数据库或并发核心逻辑改动，或无法确认选测范围覆盖风险时，才在本机追加 `full`。CI 未通过时按失败项本机复现和修复；PR 因基线过期而跳过完整 job 时，先更新分支，不能把跳过视为通过。
+- 浏览器相关改动由 `affected` 自动运行整套 `accept`；`full` 不含浏览器。若 `affected` 已完成 `accept`，无需重复运行。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
 - 测试中的模型请求只走模拟上游。外部站点仅限另行授权的独立手动验收。真实 CLI 通过 `RELAYGAUGE_TEST_CODEX` 指定本机可执行程序运行 `full`。常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，真实在线价格仅限单独授权的指定 `go test` 用例。

@@ -49,9 +49,22 @@
 
 ## 验证基线
 
-### 2026-12-23 本机隔离验收
+### 2026-12-24 阶段耗时基线
 
-`./scripts/test.sh full --parallel 4` 用时约 214 秒，编排器 19 项、Node 314 项、Go 828 项通过。Go 另有 8 项条件跳过：历史版本迁移 3 项、真实 CLI 2 项、性能基准 2 项、在线价格 1 项。该机的 tmpfs 无法初始化 mysqld，自动回退到本轮私有磁盘实例，数据库和账号清单复核通过。
+本机执行 `./scripts/test.sh full --parallel 4 --report <新 JSON 文件>`：端到端 191.975 秒，编排器自测 22 项、Node 314 项、Go 869 项通过。Go 有 11 项条件跳过：历史版本二进制 3 项、真实 CLI 5 项、性能基准 2 项、在线价格 1 项。MySQL 清理通过。
+
+| 阶段 | 耗时（秒） | 说明 |
+| --- | ---: | --- |
+| 编排器（`orchestrator`） | 191.975 | 编排执行的总墙钟跨度，包含下面各子阶段 |
+| 编排器自测（`orchestrator_tests`） | 0.072 | 运行测试选择与安全逻辑回归 |
+| Node（`node_tests`） | 0.732 | 314 项 |
+| MySQL 启动（`mysql_startup`） | 3.572 | 初始化并启动本轮实例 |
+| Go（`go_tests`） | 185.922 | 含 Go 子用例 |
+| MySQL 清理（`mysql_cleanup`） | 1.582 | 资源回收阶段 |
+| 临时 MySQL 生命周期（`mysql_lifecycle`） | 191.171 | 含启动、Go 和清理；与这些子阶段重叠 |
+| 端到端（`end_to_end`） | 191.975 | 命令总时长，包含报告收尾 |
+
+本机 tmpfs 无法初始化 mysqld，实际回退到私有磁盘实例；并行度为 4。每个阶段都记录 UTC 开始、结束、墙钟秒数和状态。父子阶段有意重叠，比较时不要把阶段秒数相加。JSON 还保留每个 Go 用例状态与耗时、跳过类别、MySQL 清理结果和既有建库/账号/存储计时。CI 的 `full` job 继续上传同一 JSON 格式的 artifact，可直接跨运行比较；artifact 保留 14 天。
 
 本次 `affected` 选中全仓回归并通过整套浏览器验收。`affected` 与 `disk --shuffle` 的 Go 用例名、结果和跳过类别均与 `full` 一致；`race` 的 456 项通过、8 项跳过与 `full` 中的工作台包一致。三轮并发运行，临时实例各自清理通过。
 
@@ -83,7 +96,7 @@ GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。P
 
 全量回归目前约 3 分钟，已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
 
-**已确认的优化方向（待实施）**：日常本机优先使用 `affected`；`full` 保留为合并前和 CI 的完整回归，不因提速而削减全部 Node、Go 或 MySQL 集成覆盖。浏览器验收继续独立于 `full`，浏览器相关的 `affected` 仍追加 `accept`，CI 保留浏览器验收。先补齐阶段耗时并审计测试矩阵，再根据证据决定编排器自测频率和优化瓶颈；不凭猜测删除测试。对应工单：[阶段耗时基线](https://github.com/zhangjianyong66/relay-gauge/issues/279)、[测试矩阵审计](https://github.com/zhangjianyong66/relay-gauge/issues/280)、[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)、[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)。
+**当前本机开发流程约定**：普通需求默认运行 `affected`；若选测通过且覆盖改动风险，本机无需重复运行 `full`，分支包含最新 main 基线时，PR CI 负责完整 Node、Go 和 MySQL 回归。测试编排或测试基础设施改动、跨领域大改、数据库或并发核心逻辑，以及无法确认选测范围覆盖风险时，本机追加 `full`。CI 失败时按失败项本机复现；PR 分支过期导致完整 job 跳过时，须更新分支并等待完整检查通过。浏览器验收继续独立于 `full`，浏览器相关的 `affected` 仍追加 `accept`，CI 保留浏览器验收。该约定不削减测试覆盖；阶段耗时、测试矩阵和编排器自测优化仍按证据推进，不凭猜测删除测试。对应工单：[阶段耗时基线](https://github.com/zhangjianyong66/relay-gauge/issues/279)、[测试矩阵审计](https://github.com/zhangjianyong66/relay-gauge/issues/280)、[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)、[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)。
 
 ## 验收标准
 

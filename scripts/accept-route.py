@@ -114,9 +114,12 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
 
     page.reload()
     load_models(page)
-    rows = page.locator("#codex-relay-models tr")
-    if f"与 gpt-5.5 共用" not in rows.nth(1).inner_text():
-        fail("刷新后同站两条模型路由没有共同显示出口")
+    second_row = page.locator("#codex-relay-models tr").nth(1)
+    second_row.get_by_text("与 gpt-5.5 共用", exact=False).wait_for(
+        state="visible", timeout=10000
+    )
+    if "与 gpt-5.5 共用" not in second_row.inner_text():
+        fail(f"刷新后同站两条模型路由没有共同显示出口: {second_row.inner_text()!r}")
     data, persisted = site_data(page, station_id)
     if persisted["mode"] != "fixed" or persisted["current"] != proxy_id:
         fail("刷新后的 API 状态没有保留关闭探测前的路线")

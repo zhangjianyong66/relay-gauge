@@ -13,11 +13,13 @@
 | 日常开发 | `./scripts/test.sh affected` | 命中页面、扩展或其他浏览器验收相关改动时，除选中的回归外自动运行整套 `accept` |
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果，不启动服务或浏览器 |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
-| 全仓回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
+| 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
 | 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理 |
 | 手动检查或调试 | `./scripts/test.sh serve` | 保持临时工作台运行，手动打开页面，不算自动验收通过 |
 
-需要同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
+普通需求本机以 `affected` 为默认；选测通过且覆盖改动风险时，通常无需再运行 `full`。测试编排或基础设施、跨领域大改、数据库或并发核心逻辑，以及选测范围无法确认时，本机再运行 `full`。分支包含最新 main 基线时，PR CI 负责完整 Node、Go、MySQL 回归和浏览器验收；CI 失败时按失败项本机复现。若 PR 分支过期导致完整 job 被跳过，应更新分支并等待完整检查，不得将跳过视为通过。
+
+需要在本机同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
 
 ## 浏览器自动验收
 
