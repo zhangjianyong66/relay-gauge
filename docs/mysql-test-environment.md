@@ -30,23 +30,25 @@
 - 需要 Linux、Python 3.9+、Go 和项目依赖。Node 测试需支持 `node --test`；`race` 还需要 C 编译器和 cgo。数据库测试需要本机 `mysqld`、`mysql` 和可写、可执行、至少剩余 1 GiB 的本地临时目录；备份恢复演练还需要 `mysqldump`。不要求启动系统服务或配置常驻管理员。
 - 每轮在私有临时目录初始化独立 InnoDB 实例，禁用 TCP 和 MySQL X，使用独立 Unix socket 和随机管理口令。启动及结束核对实例身份、数据库和账号清单。私有实例不能安全创建或身份不符时直接失败，不切换到已有实例。
 - `newTestDatabase` 为每个用例创建随机数据库、授权账号并登记清理。建删库、账号变更、权限撤销和破坏性迁移仅限可丢弃的独占实例。共库演练所需的多个进程只共享本轮测试库，见[复验说明](shared-database-rehearsal.md#复验)。
-- 已核查相互独立的测试可并行，默认 `--parallel 4`，可选 1、2、4。多节点竞争、升级回滚及子进程恢复用例仍独立调度。当前工作台按测试进程按需构建一次。只有 `full` 读取显式指定的历史版本、工作台组合、演练备份目录和真实 CLI；`affected` 即使选中全仓回归也不继承这些设置。
+- 已核查相互独立的测试可并行，Go 用例默认 `--parallel 8`，资源受限时可显式指定 1、2 或 4。多节点竞争、升级回滚及子进程恢复用例仍独立调度。当前工作台按测试进程按需构建一次。只有 `full` 读取显式指定的历史版本、工作台组合、演练备份目录和真实 CLI；`affected` 即使选中全仓回归也不继承这些设置。
 - 正常退出、失败或收到中断信号时停止临时实例并回收目录。强制杀进程或机器异常退出时人工复核本轮残留，不按前缀批量清理。内存实例不能验证实际落盘；`disk` 也不等同于断电恢复演练。
 
 ### 耗时和结果对照
 
-同一块磁盘上建议逐轮运行 `full`、`disk` 和 `race`，保留单轮内的 `--parallel 4`。多轮并发适合检查实例隔离，但会争用磁盘，耗时不宜用作单轮性能基线。
+同一块磁盘上建议逐轮运行 `full`、`disk` 和 `race`，固定相同并行度做介质对照（默认 `--parallel 8`）。多轮并发适合检查实例隔离，但会争用磁盘，耗时不宜用作单轮性能基线。
 
 ```bash
 ./scripts/test.sh affected
 ./scripts/test.sh affected --base origin/main --dry-run
 ./scripts/test.sh route --parallel 4 --shuffle --report /tmp/relaygauge-route.json
 ./scripts/test.sh quick
-./scripts/test.sh full --parallel 4 --shuffle --report /tmp/relaygauge-run1.json
-./scripts/test.sh disk --parallel 4 --shuffle
-./scripts/test.sh race --shuffle
+./scripts/test.sh full --parallel 8 --shuffle --report /tmp/relaygauge-run1.json
+./scripts/test.sh disk --parallel 8 --shuffle
+./scripts/test.sh race --parallel 8 --shuffle
 ```
 
 `affected` 默认比较 `HEAD`，同时纳入暂存、未暂存和未跟踪文件；`--base` 可指定分支基线，`--dry-run` 只打印选择结果。无法归类的 `internal/relaygauge` 改动用私有临时 MySQL 跑完整包，避免数据库测试静默跳过。
 
 `--shuffle` 随机排列 Go 测试并输出各包种子。`--report` 指向新文件，记录 UTC 阶段起止、阶段墙钟耗时与状态，并保留 Go 用例名称、状态、跳过原因和耗时，以及建库授权、启动存储、构建、子进程启动、删库和删除账号的计时。阶段包括编排器、编排器自测、Node、临时 MySQL 生命周期、MySQL 启动和清理、Go，以及端到端总时长；报告记录本轮并行度和实际临时存储介质。MySQL 生命周期包含 Go 和清理阶段，CREATE TABLE 累计耗时也与启动存储计时重叠。父子测试和并行测试耗时可能重叠，不要累加这些阶段；比较配置时先核对实际存储介质、并行度、用例名和状态，再对比相同环境下多轮耗时中位数。CI 的 `full` artifact 使用相同报告格式。
+
+并行度调整的实测依据及同并行度对照见[测试框架基线](test-framework.md#2026-12-24-issue-282-并行度优化验收)。
