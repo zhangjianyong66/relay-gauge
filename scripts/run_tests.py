@@ -72,11 +72,36 @@ def join_test_regex(parts):
     return "|".join(unique) if unique else None
 
 
+def go_companion_test_names(path):
+    """Return tests from a same-stem Go test file, or None if no safe target exists."""
+    source = Path(path)
+    if source.name.endswith("_test.go"):
+        test_file = source
+    else:
+        test_file = source.with_name(source.stem + "_test.go")
+    if not test_file.is_file():
+        return None
+    names = sorted(set(re.findall(r"^func (Test[A-Z][A-Za-z0-9_]*)\s*\(",
+                                  test_file.read_text(encoding="utf-8"), re.MULTILINE)))
+    return (str(test_file), names) if names else None
+
+
+def node_companion_test(path):
+    """Return the same-stem Node test file when the source has an unambiguous companion."""
+    source = Path(path)
+    if source.name.endswith(".test.cjs"):
+        candidate = source
+    else:
+        candidate = source.with_name(source.stem + ".test.cjs")
+    return str(candidate) if candidate.is_file() else None
+
+
 def affected_selection(paths):
     whole_package = False
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
-        "go_packages": set(), "go_regex": [], "reasons": [], "full": False,
+        "go_packages": set(), "go_regex": [], "go_test_files": set(),
+        "node_files": set(), "node_all": False, "reasons": [], "full": False,
         "tooling": False, "accept": False,
     }
 
@@ -93,7 +118,13 @@ def affected_selection(paths):
             selection["accept"] = True
         if path.startswith(("web/", "browser-extension/")):
             selection["node"] = True
-            reason("web/browser-extension 改动 → 前端和扩展 Node 测试")
+            target = node_companion_test(path)
+            if target:
+                selection["node_files"].add(target)
+                reason(f"{path} → 同名 Node 测试 {target}")
+            else:
+                selection["node_all"] = True
+                reason(f"{path} 无唯一同名 Node 测试 → 全部前端和扩展 Node 测试")
             continue
         if path in {"go.mod", "go.sum"} or path.startswith(("cmd/", "internal/")) and path.endswith(".go"):
             selection["go"] = True
@@ -128,17 +159,25 @@ def affected_selection(paths):
                 selection["needs_mysql"] = True
                 selection["go_regex"] = []
                 reason(f"{path} 属于 relaygauge_core 公共入口 → relaygauge 全包测试")
-            elif domain and domain.get("regex"):
-                selection["needs_mysql"] = bool(domain.get("mysql"))
-                selection["go_regex"].append(domain["regex"])
-                reason(f"{path} 属于 {domain['name']} 测试域 → {domain['name']} 专项")
             else:
-                # Unknown relaygauge changes can alter database-backed behavior.
-                # A full package run must therefore receive the disposable DB.
-                whole_package = True
-                selection["needs_mysql"] = True
-                selection["go_regex"] = []
-                reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
+                target = go_companion_test_names(path)
+                if target:
+                    test_file, names = target
+                    selection["go_test_files"].add(test_file)
+                    selection["go_regex"].append("^(" + "|".join(re.escape(name) for name in names) + ")$")
+                    # Unknown relaygauge domains may still use database fixtures.
+                    selection["needs_mysql"] = True if domain is None else bool(domain.get("mysql"))
+                    reason(f"{path} → 同名 Go 测试 {test_file}（{len(names)} 个顶层用例）")
+                elif domain and domain.get("regex"):
+                    selection["needs_mysql"] = bool(domain.get("mysql"))
+                    selection["go_regex"].append(domain["regex"])
+                    reason(f"{path} 无同名测试文件 → {domain['name']} 测试域专项")
+                else:
+                    # Unknown changes can affect database-backed behavior; fail safe.
+                    whole_package = True
+                    selection["needs_mysql"] = True
+                    selection["go_regex"] = []
+                    reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
             continue
         domain = classify_go_path(path) if path.endswith(".go") else None
         if domain and domain["kind"] == "go_package":
@@ -154,6 +193,9 @@ def affected_selection(paths):
 
     if selection["full"]:
         selection["node"] = True
+        selection["node_all"] = True
+        selection["node_files"].clear()
+        selection["go_test_files"].clear()
         selection["accept"] = True
         reason("完整回归范围 → 全部 Go 与 Node 测试")
     if selection["accept"]:
@@ -174,6 +216,8 @@ def affected_selection(paths):
     if selection["full"]:
         selection["go_packages"] = {"./..."}
         selection["needs_mysql"] = True
+    if whole_package:
+        selection["go_test_files"].clear()
     return selection
 
 
@@ -545,6 +589,8 @@ def main():
     if args.mode == "affected":
         selection = affected_selection(git_changed_files(args.base))
         selection["go_packages"] = sorted(selection["go_packages"])
+        selection["go_test_files"] = sorted(selection["go_test_files"])
+        selection["node_files"] = sorted(selection["node_files"])
         print("affected 改动文件:")
         for path in selection["paths"]:
             print(f"  - {path}")
@@ -586,7 +632,12 @@ def execute(args, selection, env, report):
     run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
     if run_node:
         with measured_stage(report, "node_tests"):
-            files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
+            if args.mode == "affected" and selection and not selection.get("node_all"):
+                files = sorted(selection.get("node_files", ()))
+            else:
+                files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
+            if not files:
+                raise RuntimeError("affected 选中了 Node 测试但没有可运行的测试文件")
             node = subprocess.run(["node", "--test", *files], env=env, text=True, stdout=subprocess.PIPE)
             report["node"] = "fail" if node.returncode else "pass"
             if node.returncode:

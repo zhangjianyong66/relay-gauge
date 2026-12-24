@@ -49,9 +49,41 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_web_changes_run_node_tests(self):
         selected = self.select("web/codex_routes_ui.js")
         self.assertTrue(selected["node"])
+        self.assertFalse(selected["node_all"])
+        self.assertEqual(selected["node_files"], {"web/codex_routes_ui.test.cjs"})
         self.assertTrue(selected["accept"])
         self.assertTrue(selected["needs_mysql"])
         self.assertEqual(selected["go_regex"], ["^TestLocalWorkspaceMySQL$"])
+
+    def test_web_changes_without_same_stem_node_test_run_all_node_tests(self):
+        selected = self.select("web/index.html")
+        self.assertTrue(selected["node"])
+        self.assertTrue(selected["node_all"])
+        self.assertEqual(selected["node_files"], set())
+
+    def test_go_change_with_same_stem_test_runs_only_companion_test_names(self):
+        selected = self.select("internal/relaygauge/official_price_parser.go")
+        self.assertEqual(selected["go_packages"], {"./internal/relaygauge"})
+        self.assertEqual(selected["go_test_files"], {"internal/relaygauge/official_price_parser_test.go"})
+        self.assertEqual(selected["go_regex"], [
+            "^(TestFetchOfficialPricesLive|TestParseOfficialPrices|TestParseOfficialPricesRejectInvalid|"
+            "TestSeedPricesRetainLegacySnapshots)$"
+        ])
+
+    def test_go_change_with_companion_runs_only_its_tests(self):
+        selected = self.select("internal/relaygauge/group_rankings.go")
+        self.assertEqual(selected["go_test_files"], {"internal/relaygauge/group_rankings_test.go"})
+        self.assertEqual(selected["go_regex"], [
+            "^(TestGroupRankingsHTTPRequiresSessionAndValidPeriod|TestGroupRankingsMySQL|"
+            "TestGroupRankingsUseMatchedBillingTotalsMySQL)$"
+        ])
+        self.assertTrue(selected["needs_mysql"])
+
+    def test_go_change_without_companion_uses_existing_test_domain(self):
+        selected = self.select("internal/relaygauge/official_price_sync.go")
+        self.assertEqual(selected["go_test_files"], set())
+        self.assertEqual(selected["go_regex"], [run_tests.FILTERS["billing"]])
+        self.assertTrue(selected["needs_mysql"])
 
     def test_standalone_go_package_change_runs_that_package(self):
         selected = self.select("internal/responses/proxy.go")
@@ -61,7 +93,11 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_known_relaygauge_area_selects_mysql_specialty(self):
         selected = self.select("internal/relaygauge/group_rankings.go")
         self.assertTrue(selected["needs_mysql"])
-        self.assertEqual(selected["go_regex"], [run_tests.FILTERS["billing"]])
+        self.assertEqual(selected["go_test_files"], {"internal/relaygauge/group_rankings_test.go"})
+        self.assertEqual(selected["go_regex"], [
+            "^(TestGroupRankingsHTTPRequiresSessionAndValidPeriod|TestGroupRankingsMySQL|"
+            "TestGroupRankingsUseMatchedBillingTotalsMySQL)$"
+        ])
 
     def test_unknown_relaygauge_change_fails_safe_to_full_mysql_package(self):
         selected = self.select("internal/relaygauge/unclassified_feature.go")
@@ -93,7 +129,11 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_route_code_does_not_fall_into_general_relay_filter(self):
         selected = self.select("internal/relaygauge/codex_routes_store.go")
         self.assertTrue(selected["accept"])
-        self.assertEqual(selected["go_regex"], [run_tests.FILTERS["route"]+"|^TestLocalWorkspaceMySQL$"])
+        self.assertEqual(selected["go_regex"], [
+            "^(TestCodexOrderedChannelsSkipFrozenPrimary|TestCodexRouteCredentials|"
+            "TestCodexRouteReviewAndAvailabilityMySQL|TestResponsesLegacyGroupAfterRouteRemoval)$"
+            "|^TestLocalWorkspaceMySQL$"
+        ])
 
     def test_browser_coverage_and_full_package_are_not_lost(self):
         for path in ("web/index.html", "browser-extension/worker.js", "scripts/accept-route.py",
