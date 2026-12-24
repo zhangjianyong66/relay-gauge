@@ -9,8 +9,8 @@
 - docs/request-billing.md — 核对官方价格同步、调价确认、历史补算、全站单笔费用记录、账单适配器接口、匹配条件与实施验收场景。
 - docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
 - .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
-- .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及待实现的模型指纹旁证规格。
-- docs/model-fingerprint-design.md — 查看模型指纹旁证的首期设计、采样与评分流程、特征库准入、回退和验收条件（未实现）。
+- .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及模型指纹旁证的实现边界。
+- docs/model-fingerprint-design.md — 查看模型指纹旁证设计、离线特征包构建/校验工具、服务接入计划与验收条件。
 - .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
 - .trellis/spec/guides/batch-generation.md — 查看自动批量生成鹈鹕测试图的触发条件与调度规则。
 - .trellis/spec/guides/go-project-layout.md — 查看已确认的 Go 目录规划、迁移范围和兼容边界。

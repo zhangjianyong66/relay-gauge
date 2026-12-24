@@ -295,17 +295,41 @@ func TestStreamRequestAndProgress(t *testing.T) {
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["model"] != "gpt-5" || payload["stream"] != true || payload["store"] != false || payload["tool_choice"] != "auto" {
+		if payload["model"] != "gpt-5" || payload["stream"] != true || payload["store"] != false ||
+			payload["tool_choice"] != "auto" || payload["parallel_tool_calls"] != true {
 			t.Errorf("payload = %#v", payload)
 		}
 		input, ok := payload["input"].([]any)
-		if !ok || len(input) != 1 || input[0].(map[string]any)["role"] != "user" {
+		if !ok || len(input) != 1 {
 			t.Fatalf("input = %#v", payload["input"])
 		}
-		message := input[0].(map[string]any)
-		content := message["content"].([]any)
-		if content[0].(map[string]any)["text"] != "固定题目" || req.Header.Get("Originator") != "relaygauge_pelican" || req.Header.Get("X-Client-Request-Id") == "" {
-			t.Errorf("request body or CLI-like headers = %#v, %v", payload, req.Header)
+		message, ok := input[0].(map[string]any)
+		if !ok || message["type"] != "message" || message["role"] != "user" {
+			t.Fatalf("input message = %#v", input[0])
+		}
+		content, ok := message["content"].([]any)
+		if !ok || len(content) != 1 {
+			t.Fatalf("input content = %#v", message["content"])
+		}
+		text, ok := content[0].(map[string]any)
+		if !ok || text["type"] != "input_text" || text["text"] != "固定题目" {
+			t.Errorf("input text = %#v", content[0])
+		}
+		tools, ok := payload["tools"].([]any)
+		if !ok || len(tools) != 0 {
+			t.Errorf("tools = %#v, want an empty array", payload["tools"])
+		}
+		reasoning, ok := payload["reasoning"].(map[string]any)
+		if !ok || reasoning["summary"] != "auto" {
+			t.Errorf("reasoning = %#v", payload["reasoning"])
+		}
+		for _, field := range []string{"instructions", "client_metadata", "prompt_cache_key"} {
+			if _, exists := payload[field]; exists {
+				t.Errorf("pelican request unexpectedly contains Codex context field %q", field)
+			}
+		}
+		if req.Header.Get("Originator") != "relaygauge_pelican" || req.Header.Get("X-Client-Request-Id") == "" {
+			t.Errorf("request lost its independent pelican identity: %v", req.Header)
 		}
 		body := "\xef\xbb\xbf: keepalive\n\n" +
 			"data: {\"type\":\"response.created\"}\n\n" + whitespace +
