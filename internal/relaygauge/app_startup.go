@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"relaygauge/internal/dubiaspackage"
+	"relaygauge/internal/fingerprint"
 	"relaygauge/internal/logging"
 	"relaygauge/internal/responses"
 )
@@ -172,6 +174,7 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 		return err
 	}
 	defer store.close()
+	configureFingerprintRunner(store)
 	if store.rankingSummary {
 		store.group.Add(1)
 		go store.scheduleRanking()
@@ -214,6 +217,35 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 		return errors.Join(cause, err)
 	}
 	return cause
+}
+
+func configureFingerprintRunner(store *store) {
+	packageDir := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_PACKAGE_DIR"))
+	packageDigest := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_PACKAGE_DIGEST"))
+	if packageDir == "" && packageDigest == "" {
+		return
+	}
+	if packageDir == "" || packageDigest == "" {
+		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package directory and trusted digest are both required")
+		return
+	}
+	if err := dubiaspackage.Verify(packageDir, packageDigest, true); err != nil {
+		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package verification failed")
+		return
+	}
+	candidates, calibrated, err := fingerprint.PackageCandidates(packageDir)
+	if err != nil || len(candidates) == 0 {
+		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package candidate index unavailable")
+		return
+	}
+	store.fingerprintPackage = fingerprintPackage{
+		Version:    fingerprintSamplingVersion,
+		Candidates: candidates,
+		Calibrated: calibrated,
+		Directory:  packageDir,
+		Digest:     packageDigest,
+	}
+	store.fingerprintRunner = configuredFingerprintRunnerWithPreflight(packageDir, packageDigest, store.validateFingerprintTask)
 }
 
 // Serialize admission with shutdown so no Add can race the final Wait.

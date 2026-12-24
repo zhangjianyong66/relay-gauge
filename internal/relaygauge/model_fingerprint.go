@@ -25,6 +25,8 @@ type fingerprintPackage struct {
 	Version    string
 	Candidates []string
 	Calibrated bool
+	Directory  string
+	Digest     string
 }
 
 var fingerprintVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
@@ -45,6 +47,7 @@ type fingerprintTask struct {
 	Route      egressSnapshot
 	Total      time.Duration
 	Idle       time.Duration
+	progress   func(fingerprintResult)
 }
 
 type fingerprintRunView struct {
@@ -361,6 +364,13 @@ func (s *store) dispatchNextFingerprint() {
 
 func (s *store) executeFingerprint(task fingerprintTask) {
 	ctx, cancel := context.WithTimeout(s.ctx, task.Total)
+	task.progress = func(result fingerprintResult) {
+		data, err := json.Marshal(result)
+		if err != nil {
+			return
+		}
+		_ = s.updateFingerprintProgress(task.ID, data)
+	}
 	result, err := task.runner(ctx, task)
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -380,6 +390,17 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 		}
 	}
 	s.wakeScheduler()
+}
+
+func (s *store) updateFingerprintProgress(id int64, data []byte) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := lockGenerationScheduler(ctx, tx); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=?
+			WHERE id=? AND status='running' AND accepted_instance=?`, data, id, s.instanceID)
+		return err
+	})
 }
 
 func (s *store) finishFingerprintRun(id int64, reason string, data []byte) error {

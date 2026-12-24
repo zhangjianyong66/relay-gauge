@@ -2036,6 +2036,7 @@ function renderState(data, generationStateChanged) {
     refreshCodexRelayView?.(stationsChanged);
   }
   if (rankingQuery && refreshRanking && !groupDirectory.closest("[hidden]")) void loadGroupRankings();
+  detectionView?.refresh();
 }
 
 async function loadState() {

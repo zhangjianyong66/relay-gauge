@@ -3,6 +3,7 @@ module relaygauge
 go 1.25.7
 
 require (
+	github.com/Ikaleio/dubias/sdk/go v0.4.1-0.20261222115550-567fb2bf8c38
 	github.com/go-sql-driver/mysql v1.10.0
 	github.com/xtls/xray-core v1.260206.0
 	golang.org/x/mod v0.36.0

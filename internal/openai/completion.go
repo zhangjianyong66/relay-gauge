@@ -74,9 +74,17 @@ type Metrics struct {
 }
 
 type Completion struct {
-	Text      string
-	Truncated bool
-	Metrics   Metrics
+	Text          string
+	ResponseModel string
+	Truncated     bool
+	Metrics       Metrics
+}
+
+type RequestOptions struct {
+	ReasoningEffort  string
+	MaxOutputTokens  int64
+	MaxResponseBytes int
+	DisableTools     bool
 }
 
 func Complete(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper) (Completion, error) {
@@ -91,10 +99,18 @@ func Stream(ctx context.Context, baseURL, model, apiKey, prompt string, transpor
 
 // StreamWithLimits generates one response with caller supplied total and idle limits.
 func StreamWithLimits(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, progress func(Metrics), totalLimit, idleLimit time.Duration) (Completion, error) {
-	return stream(ctx, baseURL, model, apiKey, prompt, transport, progress, totalLimit, idleLimit)
+	return streamWithOptions(ctx, baseURL, model, apiKey, prompt, transport, progress, totalLimit, idleLimit, RequestOptions{})
+}
+
+func StreamWithOptions(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, options RequestOptions) (Completion, error) {
+	return streamWithOptions(ctx, baseURL, model, apiKey, prompt, transport, nil, apiTimeout, streamIdleLimit, options)
 }
 
 func stream(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, progress func(Metrics), totalLimit, idleLimit time.Duration) (Completion, error) {
+	return streamWithOptions(ctx, baseURL, model, apiKey, prompt, transport, progress, totalLimit, idleLimit, RequestOptions{})
+}
+
+func streamWithOptions(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, progress func(Metrics), totalLimit, idleLimit time.Duration, options RequestOptions) (Completion, error) {
 	started := time.Now()
 	completion := Completion{Metrics: Metrics{StartedAtMS: started.UnixMilli()}}
 	if progress != nil {
@@ -106,25 +122,37 @@ func stream(ctx context.Context, baseURL, model, apiKey, prompt string, transpor
 	defer cancelIdle(nil)
 	idle := newStreamIdleTimer(started, idleLimit, cancelIdle)
 	defer idle.stop()
-	err := completion.request(ctx, baseURL, model, apiKey, prompt, transport, started, idle, progress)
+	err := completion.request(ctx, baseURL, model, apiKey, prompt, transport, started, idle, progress, options)
 	duration := time.Since(started).Milliseconds()
 	completion.Metrics.DurationMS = &duration
 	return completion, err
 }
 
-func (completion *Completion) request(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, started time.Time, idle *streamIdleTimer, progress func(Metrics)) error {
+func (completion *Completion) request(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, started time.Time, idle *streamIdleTimer, progress func(Metrics), options RequestOptions) error {
 	endpoint, err := responsesEndpoint(baseURL)
 	if err != nil {
 		return completion.fail("invalid_url", err)
 	}
 	requestID := randomRequestID()
-	payload, err := json.Marshal(map[string]any{
+	input := map[string]any{
 		"model":  model,
 		"input":  []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": prompt}}}},
 		"stream": true, "store": false,
-		"tools": []any{}, "tool_choice": "auto", "parallel_tool_calls": true,
-		"reasoning": map[string]any{"summary": "auto"},
-	})
+	}
+	if !options.DisableTools {
+		input["tools"] = []any{}
+		input["tool_choice"] = "auto"
+		input["parallel_tool_calls"] = true
+	}
+	if options.ReasoningEffort != "" {
+		input["reasoning"] = map[string]any{"effort": options.ReasoningEffort}
+	} else if !options.DisableTools {
+		input["reasoning"] = map[string]any{"summary": "auto"}
+	}
+	if options.MaxOutputTokens > 0 {
+		input["max_output_tokens"] = options.MaxOutputTokens
+	}
+	payload, err := json.Marshal(input)
 	if err != nil {
 		return completion.fail("connection", errors.New("生成失败，请检查 API 站点和模型配置。"))
 	}
@@ -169,7 +197,7 @@ func (completion *Completion) request(ctx context.Context, baseURL, model, apiKe
 	if contentType != "text/event-stream" {
 		return completion.fail("not_sse", errors.New("API 未返回 Responses 事件流。"))
 	}
-	return completion.readStream(ctx, response.Body, started, idle, progress)
+	return completion.readStream(ctx, response.Body, started, idle, progress, options.MaxResponseBytes)
 }
 
 func randomRequestID() string {
