@@ -156,3 +156,55 @@ jobs:
           path: ${{ runner.temp }}/modelcheck-accept.json
           if-no-files-found: error
           retention-days: 14
+
+  notify_feishu:
+    needs:
+      - security
+      - quick
+      - full
+      - browser_accept
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Send CI result to Feishu
+        if: env.FEISHU_WEBHOOK_URL != ''
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          QUICK_RESULT: ${{ needs.quick.result }}
+          FULL_RESULT: ${{ needs.full.result }}
+          BROWSER_RESULT: ${{ needs.browser_accept.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY' > "$RUNNER_TEMP/feishu-message.json"
+          import json
+          import os
+
+          results = {
+              "安全检查": os.environ["SECURITY_RESULT"],
+              "快速检查": os.environ["QUICK_RESULT"],
+              "全量测试": os.environ["FULL_RESULT"],
+              "浏览器验收": os.environ["BROWSER_RESULT"],
+          }
+          overall = "成功" if all(value == "success" for value in results.values()) else "失败"
+          details = "\n".join(f"{name}：{value}" for name, value in results.items())
+          text = (
+              f"GitHub Actions CI {overall}\n"
+              f"仓库：{os.environ['GITHUB_REPOSITORY']}\n"
+              f"分支：{os.environ['BRANCH']}\n"
+              f"提交：{os.environ['COMMIT'][:7]}\n"
+              f"结果：\n{details}\n"
+              f"详情：{os.environ['RUN_URL']}"
+          )
+          print(json.dumps({"msg_type": "text", "content": {"text": text}}, ensure_ascii=False))
+          PY
+          curl --fail --silent --show-error \
+            --max-time 10 \
+            -H 'Content-Type: application/json; charset=utf-8' \
+            --data-binary "@$RUNNER_TEMP/feishu-message.json" \
+            "$FEISHU_WEBHOOK_URL" \
+            --output /dev/null
