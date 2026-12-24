@@ -408,6 +408,11 @@ def local_upstream(env, mode):
             raise
 
 
+def unexpected_skips(tests):
+    return [name for name, result in tests.items() if result["status"] == "skip"
+            and name.removeprefix("relaygauge/internal/relaygauge/") not in OPTIONAL]
+
+
 def run_go(args, env, selection, report):
     timeout = "0" if args.mode == "serve" else "40m"
     command = ["go", "test", "-json", f"-timeout={timeout}", f"-parallel={args.parallel}"]
@@ -507,8 +512,7 @@ def run_go(args, env, selection, report):
     ddl = round(create_table_seconds(env) - ddl_before, 3) if measure_ddl else None
     if ddl is not None:
         print(f"其中 CREATE TABLE 累计 {ddl} 秒")
-    unexpected = [name for name, result in tests.items() if result["status"] == "skip"
-                  and name.removeprefix("relaygauge/internal/relaygauge/") not in OPTIONAL]
+    unexpected = unexpected_skips(tests)
     report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests)
     if env.get("RELAYGAUGE_TEST_SESSION") == "accept":
         report["accept"] = tests.get("relaygauge/internal/relaygauge/" + WORKSPACE, {}).get("status", "not_run")

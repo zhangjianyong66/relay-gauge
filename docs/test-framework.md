@@ -10,7 +10,7 @@
 
 | 层级 | 覆盖内容 | 入口与环境 | 主要用途 |
 | --- | --- | --- | --- |
-| 编排器回归 | `affected` 选测、MySQL 选择和框架入口行为 | `scripts/test_run_tests.py`，Python 标准库 | 每次测试命令运行前执行 |
+| 编排器回归 | `affected` 选测、MySQL 选择和框架入口行为 | `scripts/test_run_tests.py`，Python 标准库 | 每次非 dry-run 测试命令运行前执行 |
 | 快速自动化 | 前端、扩展 Node 用例和不依赖测试库的 Go 用例 | `./scripts/test.sh quick` | 快速反馈，允许 Go 测试缓存 |
 | 改动范围 | 按文件选择 Node、Go 包或专项；浏览器相关改动追加整套 `accept` | `./scripts/test.sh affected` | 日常开发默认入口 |
 | 数据库集成 | Go 集成用例，每个用例建立随机库和账号 | `full`、`billing`、`relay`、`route` | 验证真实 MySQL 行为和并发 |
@@ -39,7 +39,8 @@
 ## 已完成的框架加固
 
 - 编排器回归覆盖范围选择、归属声明、条件跳过、环境过滤、socket 对端身份和失败时的清理报告。
-- 每次实际运行测试命令时执行编排器回归，`affected --dry-run` 保持只输出选择结果。
+- 每次实际运行测试命令时执行编排器回归，`affected --dry-run` 保持只输出选择结果；CI 的 `quick` 与 `full` 入口同样执行它，不依赖日常调用次数或本地缓存。
+- 以阶段耗时决定是否降频：2026-12-24 实测中编排器自测为 0.071 秒，`affected` 完整入口为 222.229 秒，约占 0.032%；单独连续五次执行分别为 0.06、0.07、0.07、0.06、0.06 秒。成本对日常反馈可忽略，因此保留每次非 dry-run 入口执行，不引入状态缓存或降低 CI 保障。新增回归测试锁定每次入口均执行一次自测。
 - 修改测试编排器或 `test.sh` 时，`affected` 自动升级为全量 Node 与 Go 回归。
 - 未分类的 `internal/relaygauge` 改动选择完整 relaygauge 包和临时 MySQL，避免数据库用例在 quick 环境里被跳过。
 - 对 `scripts/` 下受影响的 Python 和 shell 文件执行解释器编译或 shell 语法检查。
@@ -51,7 +52,7 @@
 
 ### 2026-12-24 阶段耗时基线
 
-本机执行 `./scripts/test.sh full --parallel 4 --report <新 JSON 文件>`：端到端 191.975 秒，编排器自测 22 项、Node 314 项、Go 869 项通过。Go 有 11 项条件跳过：历史版本二进制 3 项、真实 CLI 5 项、性能基准 2 项、在线价格 1 项。MySQL 清理通过。
+本机执行 `./scripts/test.sh full --parallel 4 --report <新 JSON 文件>`：端到端 191.975 秒，编排器自测 22 项、Node 314 项、Go 869 项通过。Go 有 11 项条件跳过：历史版本二进制 3 项、真实 CLI 5 项、性能基准 2 项、在线价格 1 项。MySQL 清理通过。该直接 `full` 基线作为对照记录；下面列出 Issue #281 最终 `affected` 验收数据。
 
 | 阶段 | 耗时（秒） | 说明 |
 | --- | ---: | --- |
@@ -63,6 +64,8 @@
 | MySQL 清理（`mysql_cleanup`） | 1.582 | 资源回收阶段 |
 | 临时 MySQL 生命周期（`mysql_lifecycle`） | 191.171 | 含启动、Go 和清理；与这些子阶段重叠 |
 | 端到端（`end_to_end`） | 191.975 | 命令总时长，包含报告收尾 |
+
+Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <新 JSON 文件>` 因编排器改动自动升级为全量 Node 与 Go 回归，并追加 `accept`。端到端 222.229 秒，编排器自测 24 项、Node 315 项、Go 872 项通过，11 项按既有类别条件跳过；`accept` 通过，MySQL 实例、库和账号清理复核通过。此前直接 `full` 的本机实测为 190.032 秒；两者差异来自 `affected` 自动追加浏览器验收，不能直接作为编排器成本差异。
 
 本机 tmpfs 无法初始化 mysqld，实际回退到私有磁盘实例；并行度为 4。每个阶段都记录 UTC 开始、结束、墙钟秒数和状态。父子阶段有意重叠，比较时不要把阶段秒数相加。JSON 还保留每个 Go 用例状态与耗时、跳过类别、MySQL 清理结果和既有建库/账号/存储计时。CI 的 `full` job 继续上传同一 JSON 格式的 artifact，可直接跨运行比较；artifact 保留 14 天。
 
