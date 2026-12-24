@@ -83,7 +83,7 @@ GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。P
 
 全量回归目前约 3 分钟，已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
 
-**已确认的优化方向（待实施）**：日常本机优先使用 `affected`；`full` 保留为合并前和 CI 的完整回归，不因提速而削减全部 Node、Go 或 MySQL 集成覆盖。浏览器验收继续独立于 `full`，浏览器相关的 `affected` 仍追加 `accept`，CI 保留浏览器验收。先补齐阶段耗时并审计测试矩阵，再根据证据决定编排器自测频率和优化瓶颈；不凭猜测删除测试。对应工单：[阶段耗时基线](https://github.com/zhangjianyong66/relay-gauge/issues/279)、[测试矩阵审计](https://github.com/zhangjianyong66/relay-gauge/issues/280)、[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)、[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)。
+**当前本机开发流程约定**：普通需求默认运行 `affected`；若选测通过且覆盖改动风险，本机无需重复运行 `full`，分支包含最新 main 基线时，PR CI 负责完整 Node、Go 和 MySQL 回归。测试编排或测试基础设施改动、跨领域大改、数据库或并发核心逻辑，以及无法确认选测范围覆盖风险时，本机追加 `full`。CI 失败时按失败项本机复现；PR 分支过期导致完整 job 跳过时，须更新分支并等待完整检查通过。浏览器验收继续独立于 `full`，浏览器相关的 `affected` 仍追加 `accept`，CI 保留浏览器验收。该约定不削减测试覆盖；阶段耗时、测试矩阵和编排器自测优化仍按证据推进，不凭猜测删除测试。对应工单：[阶段耗时基线](https://github.com/zhangjianyong66/relay-gauge/issues/279)、[测试矩阵审计](https://github.com/zhangjianyong66/relay-gauge/issues/280)、[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)、[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)。
 
 ## 验收标准
 
