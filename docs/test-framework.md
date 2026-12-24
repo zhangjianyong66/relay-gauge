@@ -77,7 +77,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 ### 持续集成
 
-GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。先执行 Security checks：验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。通过后并行执行 `quick`、`full` 与 `browser_accept`。`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
+GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。先执行 Security checks：验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。通过后并行执行 `quick`、`full` 与 `browser_accept`。所有 push 与 pull_request 触发的 CI job 结束后，若仓库 Actions secret `FEISHU_WEBHOOK_URL` 已配置，则向飞书自定义机器人发送各 job 结果和运行链接；PR 检查与合并后 main 分支 push 均会通知。来自 fork 的 PR 不会获得仓库 secret，因此跳过飞书通知；通知发送失败不改变 CI 结果。`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
 ### 测试成本与信号
 
