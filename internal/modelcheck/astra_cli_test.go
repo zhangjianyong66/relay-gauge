@@ -66,6 +66,7 @@ func checkAstraTools(t *testing.T, bin, version string) {
 	requestRecords := make(chan responses.RequestRecord, 32)
 	var catalogVersion, catalogAgentVersion atomic.Value
 	var catalogTruncationLimit atomic.Int32
+	var catalogContextWindow, catalogMaximumWindow atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model     string
@@ -140,8 +141,8 @@ func checkAstraTools(t *testing.T, bin, version string) {
 		case 2:
 			readCalls.Add(1)
 			editOutput := outputs["edit"]
-			if !strings.Contains(editOutput, "BEGINMARK") || !strings.Contains(editOutput, "ENDMARK") {
-				t.Errorf("long tool output markers head=%t tail=%t size=%d", strings.Contains(editOutput, "BEGINMARK"), strings.Contains(editOutput, "ENDMARK"), len(editOutput))
+			if !strings.Contains(editOutput, "BEGINMARK") || !strings.Contains(editOutput, "ENDMARK") || strings.Count(editOutput, "evidence") == 0 || strings.Count(editOutput, "evidence") >= 40_000 {
+				t.Errorf("long tool output truncation head=%t tail=%t evidence-words=%d size=%d", strings.Contains(editOutput, "BEGINMARK"), strings.Contains(editOutput, "ENDMARK"), strings.Count(editOutput, "evidence"), len(editOutput))
 			}
 			finish("read", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "read", "input": `text(await tools.exec_command({cmd:"cat result.txt"}))`})
 		case 3:
@@ -212,6 +213,8 @@ func checkAstraTools(t *testing.T, bin, version string) {
 				Models []struct {
 					Slug              string `json:"slug"`
 					MultiAgentVersion string `json:"multi_agent_version"`
+					ContextWindow     int    `json:"context_window"`
+					MaxContextWindow  int    `json:"max_context_window"`
 					TruncationPolicy  struct {
 						Limit int `json:"limit"`
 					} `json:"truncation_policy"`
@@ -224,6 +227,8 @@ func checkAstraTools(t *testing.T, bin, version string) {
 				for _, entry := range catalog.Models {
 					if entry.Slug == model {
 						catalogAgentVersion.Store(entry.MultiAgentVersion)
+						catalogContextWindow.Store(int32(entry.ContextWindow))
+						catalogMaximumWindow.Store(int32(entry.MaxContextWindow))
 						catalogTruncationLimit.Store(int32(entry.TruncationPolicy.Limit))
 					}
 				}
@@ -279,6 +284,9 @@ request_max_retries = 0
 	}
 	if gotAgentVersion != "v2" {
 		t.Fatalf("Codex CLI %s requested multi_agent_v2 but the model catalog declared multi_agent_version=%q; update the CLI capability allowlist or disable this scenario until v2 is advertised", version, gotAgentVersion)
+	}
+	if catalogContextWindow.Load() != 272_000 || catalogMaximumWindow.Load() != 872_000 {
+		t.Fatalf("experimental Astra context windows = %d/%d, want 272000/872000", catalogContextWindow.Load(), catalogMaximumWindow.Load())
 	}
 	if limit := catalogTruncationLimit.Load(); limit != 20_000 {
 		t.Fatalf("experimental Astra tool truncation limit = %d, want 20000 for audited CLI %s", limit, version)
@@ -528,6 +536,7 @@ func checkAstraContextCompaction(t *testing.T, bin string) {
 	var calls atomic.Int32
 	var requestSizes []int
 	var compactionObserved atomic.Bool
+	var compactionRequest atomic.Int32
 	var evidenceMarkersRetained atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -547,6 +556,7 @@ func checkAstraContextCompaction(t *testing.T, bin string) {
 		n := calls.Add(1)
 		requestSizes = append(requestSizes, len(body))
 		if n > 1 && requestSizes[n-1] < requestSizes[n-2] {
+			compactionRequest.CompareAndSwap(0, n)
 			compactionObserved.Store(true)
 			evidenceMarkersRetained.Store(bytes.Contains(body, []byte("COMPACT_HEAD")) && bytes.Contains(body, []byte("TAILMARK")))
 		}
@@ -555,12 +565,12 @@ func checkAstraContextCompaction(t *testing.T, bin string) {
 			encoded, _ := json.Marshal(item)
 			// Report a monotonically growing synthetic context so Codex reaches
 			// its advertised auto-compaction threshold without a huge prompt.
-			inputTokens := n * 20_000
+			inputTokens := n * 8_000
 			fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":%d,\"output_tokens\":5,\"total_tokens\":%d}}}\n\n", encoded, id, inputTokens, inputTokens+5)
 		}
-		if n <= 13 {
+		if n <= 31 {
 			marker := "COMPACT_HEAD"
-			if n == 13 {
+			if n == 31 {
 				marker = "TAILMARK"
 			}
 			command := fmt.Sprintf(`text(%q + " " + "evidence ".repeat(8000) + " TAILMARK")`, marker)
@@ -601,7 +611,7 @@ enabled = false
 	cmd.Dir = home
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
 	out, err := cmd.CombinedOutput()
-	if err != nil || calls.Load() != 14 || !bytes.Contains(out, []byte("compact-ok")) {
+	if err != nil || calls.Load() != 32 || !bytes.Contains(out, []byte("compact-ok")) {
 		t.Fatalf("compaction scenario failed: err=%v requests=%d", err, calls.Load())
 	}
 	maxSize, minSize := 0, int(^uint(0)>>1)
@@ -619,7 +629,10 @@ enabled = false
 	if !compactionObserved.Load() {
 		t.Fatal("no context compaction was observed in the synthetic request sequence")
 	}
-	t.Logf("context compaction observed near the advertised 244800-token default, request bytes reduced from %d to %d, head/tail evidence markers retained=%t", maxSize, minSize, evidenceMarkersRetained.Load())
+	if at := compactionRequest.Load(); at != 32 {
+		t.Fatalf("context compaction request = %d, want 32 after reported usage crosses 244800 tokens from 240000 to 248000", at)
+	}
+	t.Logf("context compaction crossed the advertised 244800-token default between 240000 and 248000 reported input tokens; request bytes reduced from %d to %d, head/tail evidence markers retained=%t", maxSize, minSize, evidenceMarkersRetained.Load())
 }
 
 // Verify the configured retry limits against failures observed at the fixture boundary.
@@ -795,7 +808,7 @@ for line in sys.stdin:
         call_count += 1
         with open(call_count_path, "w", encoding="utf-8") as count_file:
             count_file.write(str(call_count))
-        result = {"content": [{"type": "text", "text": "mcp-fixture-result-call-" + str(call_count)}]}
+        result = {"content": [{"type": "text", "text": "mcp-fixture-result-call-" + str(call_count) + " BEGINMCP " + "evidence " * 30000 + " ENDMCP"}]}
     elif method == "ping":
         result = {}
     else:
@@ -810,10 +823,11 @@ for line in sys.stdin:
 	var calls atomic.Int32
 	var sawTool, sawResult atomic.Bool
 	var mcpResults atomic.Int32
+	var truncatedMCPResultWords atomic.Int32
 	var observedTools, observedOutputs atomic.Value
 	observedTools.Store("")
 	observedOutputs.Store("")
-	var firstEventLatency, maxIdleGap time.Duration
+	var firstEventLatency, firstTextLatency, maxIdleGap time.Duration
 	var started time.Time
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -872,6 +886,9 @@ for line in sys.stdin:
 			if firstEventLatency == 0 {
 				firstEventLatency = lastWrite.Sub(started)
 			}
+			if id == "mcp-done" {
+				firstTextLatency = lastWrite.Sub(started)
+			}
 			if id == "mcp-probe" {
 				time.Sleep(25 * time.Millisecond)
 			}
@@ -904,7 +921,9 @@ for line in sys.stdin:
 			if item.CallID == "mcp-probe" && item.Output != nil && strings.Contains(string(item.Output), "mcp-fixture-result") {
 				mcpResults.Add(1)
 				if strings.Contains(string(item.Output), "mcp-fixture-result-call-1") && !strings.Contains(string(item.Output), "mcp-fixture-result-call-2") {
-					sawResult.Store(true)
+					words := strings.Count(string(item.Output), "evidence")
+					truncatedMCPResultWords.Store(int32(words))
+					sawResult.Store(strings.Contains(string(item.Output), "BEGINMCP") && strings.Contains(string(item.Output), "ENDMCP") && words > 0 && words < 30_000)
 				}
 			}
 		}
@@ -957,8 +976,8 @@ enabled = false
 	if err != nil {
 		t.Fatalf("parse synthetic MCP execution count: %v", err)
 	}
-	if calls.Load() != 2 || !sawTool.Load() || !sawResult.Load() || mcpResults.Load() != 1 || mcpExecutions != 1 || !bytes.Contains(out, []byte("mcp-closed")) {
-		t.Fatalf("MCP round trip incomplete: responses=%d tool-advertised=%t result-returned-once=%t mcp-executions=%d final=%t tools=%v outputs=%v", calls.Load(), sawTool.Load(), sawResult.Load(), mcpExecutions, bytes.Contains(out, []byte("mcp-closed")), observedTools.Load(), observedOutputs.Load())
+	if calls.Load() != 2 || !sawTool.Load() || !sawResult.Load() || mcpResults.Load() != 1 || mcpExecutions != 1 || truncatedMCPResultWords.Load() >= 30_000 || truncatedMCPResultWords.Load() == 0 || !bytes.Contains(out, []byte("mcp-closed")) {
+		t.Fatalf("MCP round trip incomplete: responses=%d tool-advertised=%t result-returned-once=%t mcp-executions=%d truncated-result-words=%d final=%t tools=%v outputs=%v", calls.Load(), sawTool.Load(), sawResult.Load(), mcpExecutions, truncatedMCPResultWords.Load(), bytes.Contains(out, []byte("mcp-closed")), observedTools.Load(), observedOutputs.Load())
 	}
-	t.Logf("synthetic MCP metrics: upstream-first-event-flushed=%s full-cli-duration=%s max-between-event-idle=%s responses=%d mcp-results-returned=%d mcp-executions=%d", firstEventLatency, fullDuration, maxIdleGap, calls.Load(), mcpResults.Load(), mcpExecutions)
+	t.Logf("synthetic MCP metrics: upstream-first-event-flushed=%s upstream-first-text-event-flushed=%s full-cli-duration=%s max-between-event-idle=%s responses=%d mcp-results-returned=%d mcp-executions=%d truncated-result-words=%d", firstEventLatency, firstTextLatency, fullDuration, maxIdleGap, calls.Load(), mcpResults.Load(), mcpExecutions, truncatedMCPResultWords.Load())
 }
