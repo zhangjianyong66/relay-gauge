@@ -13,15 +13,15 @@
 | 日常开发 | `./scripts/test.sh affected` | 命中页面、扩展或其他浏览器验收相关改动时，除选中的回归外自动运行整套 `accept` |
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果，不启动服务或浏览器 |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
-| 全仓回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 和 CI 均不含浏览器验收 |
+| 全仓回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
 | 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理 |
 | 手动检查或调试 | `./scripts/test.sh serve` | 保持临时工作台运行，手动打开页面，不算自动验收通过 |
 
-需要同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
+需要同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
 
 ## 浏览器自动验收
 
-准备 Python Playwright 和配套 Chromium。`accept` 使用隔离的浏览器配置、合成数据和模拟接口。Chromium 禁用外部域名解析，模拟官网页面和 API 由 Playwright 本地响应；若扩展新标签页在拦截器就绪前发起导航，只对核验过的预期地址重放模拟页面。工作台进程通过本轮[模拟上游](test-upstream.md)读取模型目录。
+准备 `requirements.txt` 中固定版本的 Python Playwright 和配套 Chromium（CI 使用 `python3 -m playwright install --with-deps chromium`）。`accept` 使用隔离的浏览器配置、合成数据和模拟接口。Chromium 禁用外部域名解析，模拟官网页面和 API 由 Playwright 本地响应；若扩展新标签页在拦截器就绪前发起导航，只对核验过的预期地址重放模拟页面。工作台进程通过本轮[模拟上游](test-upstream.md)读取模型目录。
 
 验收检查工作台 API、页面和正式扩展 ZIP，覆盖分组读取、重复读取与限流、首页在途请求状态、站点共享出口及刷新后的持久化。扩展故障注入和分项标准见[导入验收方案](browser-extension-import-acceptance.md)。缺少依赖或场景未执行时，不得用 Node 通过代替浏览器结果。
 

@@ -17,7 +17,7 @@
 | 全仓回归 | 全部 Node 与 Go 包，不含浏览器 | `./scripts/test.sh full` | 合并前或重要变更验收 |
 | 磁盘语义 | 全仓回归及持久化行为 | `./scripts/test.sh disk`，强制私有磁盘临时实例 | 检查真实落盘语义 |
 | 竞态 | modelcheck 包 Go Race Detector | `./scripts/test.sh race` | 并发逻辑回归 |
-| 浏览器验收 | 临时工作台、正式扩展包、模拟接口与页面流程 | `./scripts/test.sh accept` | 独立运行完整浏览器套件 |
+| 浏览器验收 | 临时工作台、正式扩展包、模拟接口与页面流程 | `./scripts/test.sh accept`；CI 的 `browser_accept` job | 独立运行完整浏览器套件 |
 | 手动调试 | 输出临时地址、workspace 目录和密码文件路径 | `./scripts/test.sh serve` | 保持服务至 `Ctrl+C` 后清理 |
 | 条件回归 | 真实本机 CLI、旧版迁移等 | 为 `full` 显式提供所需可执行文件 | 按条件执行，跳过单列 |
 
@@ -77,11 +77,13 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 ### 持续集成
 
-GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。先执行 Security checks：验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。通过后并行执行 `quick` 与 `full`。全量任务在 runner 上创建私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。测试报告作为短期 artifact 保存。CI 不含浏览器验收，不访问真实站点、在线价格或真实模型。需要浏览器结果时在本机执行 `accept`。
+GitHub Actions 仅在向 main 推送或向 main 发起、更新 PR 时运行。先执行 Security checks：验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。通过后并行执行 `quick`、`full` 与 `browser_accept`。`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
 ### 测试成本与信号
 
 全量回归目前约 3 分钟，已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
+
+**已确认的优化方向（待实施）**：日常本机优先使用 `affected`；`full` 保留为合并前和 CI 的完整回归，不因提速而削减全部 Node、Go 或 MySQL 集成覆盖。浏览器验收继续独立于 `full`，浏览器相关的 `affected` 仍追加 `accept`，CI 保留浏览器验收。先补齐阶段耗时并审计测试矩阵，再根据证据决定编排器自测频率和优化瓶颈；不凭猜测删除测试。对应工单：[阶段耗时基线](https://github.com/zhangjianyong66/relay-gauge/issues/279)、[测试矩阵审计](https://github.com/zhangjianyong66/relay-gauge/issues/280)、[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)、[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)。
 
 ## 验收标准
 
