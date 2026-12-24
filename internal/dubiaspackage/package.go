@@ -23,6 +23,7 @@ const (
 	SDKVersion            = "v0.4.1-0.20261222115550-567fb2bf8c38"
 	ExpectedCandidates    = 89
 	ManifestName          = "manifest.json"
+	LicenseName           = "LICENSE-DUBIAS"
 	BankName              = "unified_bank.json"
 	DetectorName          = "shared_detector.bin"
 	QuestionsName         = "questions.json"
@@ -31,7 +32,7 @@ const (
 	SourceReferenceSHA256 = "d3d749df723de233549c136d1d7457de48daa812f30bc11455bb82a231a8dba5"
 )
 
-var packageFiles = []string{BankName, DetectorName, QuestionsName, ManifestName}
+var packageFiles = []string{BankName, DetectorName, QuestionsName, ManifestName, LicenseName}
 
 type candidate struct {
 	ID            string `json:"id"`
@@ -141,12 +142,12 @@ type rawReference struct {
 	} `json:"samples"`
 }
 
-//go:embed package.go questions.go
+//go:embed package.go questions.go upstream-LICENSE
 var builderSources embed.FS
 
 func builderDigest() string {
 	contents := make([]byte, 0)
-	for _, name := range []string{"package.go", "questions.go"} {
+	for _, name := range []string{"package.go", "questions.go", "upstream-LICENSE"} {
 		data, err := builderSources.ReadFile(name)
 		if err != nil {
 			panic(err)
@@ -335,9 +336,16 @@ func Build(sourceDir, outputDir, reviewer string) (string, error) {
 	if err := os.WriteFile(filepath.Join(outputDir, QuestionsName), questionsJSON, 0o444); err != nil {
 		return "", errors.New("cannot write fixed question set")
 	}
+	licenseBytes, err := builderSources.ReadFile("upstream-LICENSE")
+	if err != nil {
+		return "", errors.New("cannot read pinned upstream license")
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, LicenseName), licenseBytes, 0o444); err != nil {
+		return "", errors.New("cannot write upstream license")
+	}
 	metadata := manifest{
 		Schema: "relaygauge-dubias-package-v1", SourceRepository: "Ikaleio/dubias",
-		Attribution:      "Dubias source copyright 2026 xqy2006, MIT licensed; Dubias acknowledges xqy2006/ModelTrace for algorithm ideas and part of the original data",
+		Attribution:      "Dubias repository and reference data are distributed under the MIT License; copyright 2026 xqy2006; retain the upstream license and attribution; Dubias acknowledges xqy2006/ModelTrace for algorithm ideas and part of the original data",
 		SourceCommit:     SourceCommit,
 		SourceBankSHA256: SourceBankSHA256, SourceDetectorSHA256: SourceDetectorSHA256, SourceReferenceSHA256: SourceReferenceSHA256,
 		SDKModule: "github.com/Ikaleio/dubias/sdk/go", SDKVersion: SDKVersion,
@@ -351,9 +359,9 @@ func Build(sourceDir, outputDir, reviewer string) (string, error) {
 		IndexSHA256:    digest(compact), DetectorSHA256: digest(detectorBytes), QuestionsSHA256: digest(questionsJSON),
 		BuilderSHA256:        builderDigest(),
 		Calibration:          "embedded in pinned detector; SDK self-test required",
-		Trust:                "validation-only; no production or data redistribution approval",
+		Trust:                "MIT-licensed for use and redistribution with the upstream license and attribution retained; production enablement is not approved",
 		Reviewer:             reviewer,
-		ReviewConclusion:     "source code is MIT-licensed; reference data redistribution terms are not stated in the snapshot, so the package is for isolated offline validation only and must not be publicly redistributed",
+		ReviewConclusion:     "the pinned Dubias repository declares the MIT License and includes the reference data without a separate data license or redistribution restriction; use and redistribution are permitted under MIT with the upstream copyright and license retained; production enablement remains separately unapproved",
 		CandidateProvenance:  provenance,
 		KnownProvenanceLimit: "the reference bank retains successful enrolled answers only; missing timestamps, failed attempts, and archive receipts cannot be reconstructed from this snapshot",
 	}
@@ -509,6 +517,10 @@ func Verify(dir, trustedDigest string, runSelfTest bool) error {
 	if err != nil {
 		return errors.New("cannot read fixed question set")
 	}
+	licenseBytes, err := os.ReadFile(filepath.Join(dir, LicenseName))
+	if err != nil || !bytes.Equal(licenseBytes, mustReadUpstreamLicense()) {
+		return errors.New("package does not contain the pinned upstream license")
+	}
 	if digest(bankBytes) != metadata.IndexSHA256 || digest(detectorBytes) != metadata.DetectorSHA256 || digest(questionsBytes) != metadata.QuestionsSHA256 {
 		return errors.New("package file digest does not match its manifest")
 	}
@@ -546,6 +558,14 @@ func Verify(dir, trustedDigest string, runSelfTest bool) error {
 		}
 	}
 	return nil
+}
+
+func mustReadUpstreamLicense() []byte {
+	data, err := builderSources.ReadFile("upstream-LICENSE")
+	if err != nil {
+		panic(err)
+	}
+	return data
 }
 
 func allReadOnly(dir string) bool {

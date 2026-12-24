@@ -86,7 +86,7 @@ func TestVerifyRejectsChangedPackageAgainstIndependentDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalFiles := map[string][]byte{
-		BankName: bank, DetectorName: detector, QuestionsName: questions, ManifestName: manifestBytes,
+		BankName: bank, DetectorName: detector, QuestionsName: questions, ManifestName: manifestBytes, LicenseName: mustReadUpstreamLicense(),
 	}
 	for name, data := range originalFiles {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o444); err != nil {
@@ -147,6 +147,7 @@ func TestVerifyRejectsChangedPackageAgainstIndependentDigest(t *testing.T) {
 		"question-set": {QuestionsName, func(data []byte) []byte { return append(data, ' ') }},
 		"detector":     {DetectorName, func(data []byte) []byte { return append(data, ' ') }},
 		"manifest":     {ManifestName, func(data []byte) []byte { return append(data, ' ') }},
+		"license":      {LicenseName, func(data []byte) []byte { return append(data, ' ') }},
 	}
 	for name, mutation := range mutations {
 		copyDir := filepath.Join(t.TempDir(), "package")
