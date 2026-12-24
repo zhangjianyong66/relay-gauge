@@ -866,5 +866,8 @@ const proxyUI = (() => {
       }
     };
   }
+  byId("proxy-add").addEventListener("click", () => edit());
+  byId("proxy-management-refresh").addEventListener("click", () => void open());
+
   return { open, leave, confirmRisk, protocol, metric, compare };
 })();
