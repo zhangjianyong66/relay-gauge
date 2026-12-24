@@ -13,6 +13,14 @@ go run ./cmd/dubias-package verify --package-dir <new-private-directory> --trust
 
 构建目录必须是新的私有目录；记录 `build` 输出的摘要到包目录之外，并通过独立发布信任渠道传给 `verify`。不可使用目录中的清单摘要代替外部信任根。
 
+评分子进程由同一 `cmd/relaygauge` 可执行文件的 `fingerprint-score` 模式提供。父进程只通过白名单环境传入只读包目录和独立记录的 SHA-256 摘要，标准输入使用以下 JSON 协议；回答正文只存在于进程内存，不进入命令参数、日志或临时文件：
+
+```json
+{"protocol_version":1,"package_id":"<package-sha256>","outputs":[{"text":"<answer>","expected_count":296},{"text":"<answer>","expected_count":311},{"text":"<answer>","expected_count":327}]}
+```
+
+运行模式最多接受 1 MiB 输入、每题 128 KiB，评分最长 5 秒，输出最长 256 KiB。子进程在服务、数据库和凭据初始化前分流；父进程和子进程都会校验协议、独立摘要、候选全集、重复候选、有限分数及适用概率。只有三答均有效才返回排名；无校准包必须在清单中明确标记为 `uncalibrated ranking explicitly approved` 才允许只返回排名。
+
 ## 1. 回答什么问题
 
 用户看完一份鹈鹕作品后，可以另发三道数字题，查看**该分组这次的回答更像参考库中的哪些模型**。这三次请求发生在作品生成之后，可能由不同上游实例处理，不能据此倒推原作品由谁生成，更不能判定换模或降智。
