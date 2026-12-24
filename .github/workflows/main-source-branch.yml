@@ -1,0 +1,34 @@
+name: Main source branch policy
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+
+permissions:
+  contents: read
+
+jobs:
+  require-reg-source:
+    name: PR source branch is reg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require same-repository reg source
+        env:
+          BASE_REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REPOSITORY" != "$BASE_REPOSITORY" || "$HEAD_BRANCH" != "reg" ]]; then
+            echo "Rejected: main can only receive pull requests from ${BASE_REPOSITORY}:reg."
+            echo "Received source: ${HEAD_REPOSITORY}:${HEAD_BRANCH}"
+            exit 1
+          fi
+          echo "Accepted source: ${HEAD_REPOSITORY}:${HEAD_BRANCH}"
