@@ -525,19 +525,24 @@ def run_go(args, env, selection, report):
         raise RuntimeError(f"MySQL 未执行或有非预期跳过项 {unexpected}")
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="./scripts/test.sh")
     parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve"])
-    parser.add_argument("--parallel", type=int, choices=[1, 2, 4], default=4)
+    parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存 Go 用例状态和计时到新 JSON 文件")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     parser.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.report and (args.report.exists() or not args.report.parent.is_dir()):
         parser.error("报告路径应为已有目录下的新文件")
     if args.mode != "affected" and (args.base or args.dry_run):
         parser.error("--base 和 --dry-run 只适用于 affected 模式")
+    return args
+
+
+def main():
+    args = parse_args()
     started = time.monotonic()
     run_started_at = timestamp()
     env = test_environment(os.environ, args.mode)

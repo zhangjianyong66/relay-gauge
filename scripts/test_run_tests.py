@@ -12,6 +12,20 @@ import run_tests
 import test_manifest
 
 
+class ArgumentTests(unittest.TestCase):
+    def test_default_and_explicit_parallelism(self):
+        self.assertEqual(run_tests.parse_args(["full"]).parallel, 8)
+        for count in (1, 2, 4, 8):
+            with self.subTest(count=count):
+                args = run_tests.parse_args(["full", "--parallel", str(count)])
+                self.assertEqual(args.parallel, count)
+
+    def test_unsupported_parallelism_is_rejected(self):
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            run_tests.parse_args(["full", "--parallel", "16"])
+        self.assertEqual(error.exception.code, 2)
+
+
 class StageTimingTests(unittest.TestCase):
     def test_stage_records_utc_boundaries_duration_and_status(self):
         report = {}
