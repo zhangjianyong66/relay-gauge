@@ -1,4 +1,4 @@
-# 父子工单验收清单检查
+# 父子工单验收清单与交付检查
 
 关单前用它列出待核对项，关单后用它查漏勾。工具只通过 `gh api` 发起 GET 请求，不改正文、状态、标签或评论，不会自动勾选或关单。
 
@@ -38,4 +38,44 @@ python3 -I scripts/test_issue_check.py
 
 测试使用临时 `gh` 和合成数据，不读取真实账号或访问网络。包括模拟 #261 已关闭但六项未勾选的历史场景，并非当前工单状态。
 
-同目录的联合检查脚本可调用 `issue_check.check_issues(parent_number)`，返回父单在首位的 `list[Issue]`，无法核实时抛出 `VerificationError`，不返回局部结果。按 `repository`、`number` 关联证据；用 `state`、`state_reason` 核对关闭情况，用 `checked`、`missing`、`has_checklist`、`complete`、`closed_with_gaps` 分别判断清单情况。`print_report(issues)` 可直接输出清单部分，无需重新查询或解析命令行文本。
+联合检查复用 `issue_check.check_issues(parent_number)` 和 `print_report(issues)`。前者返回父单在首位的 `list[Issue]`，无法核实时抛出 `VerificationError`。按 `repository`、`number` 关联证据；`state`、`state_reason` 是关闭依据，`checked`、`missing`、`has_checklist`、`complete`、`closed_with_gaps` 是清单依据。`body_html`、`comment_count` 用于核对人工验收和评论分页，不输出完整正文。
+
+## PR、CI 与交付联合检查
+
+另需 PR、分支、提交、Actions 和工单评论的读取权限。两个位置参数依次是父工单和 PR 编号。默认以当前仓库的 `reg` 为目标；`--branch` 可指定预期目标，但不切换检查策略。以下示例依次检查子单、父单和最终交付，编号仅示意，不代表已合并：
+
+```bash
+python3 -I scripts/delivery_check.py 320 335 --phase before --closing 322
+python3 -I scripts/delivery_check.py 320 335 --phase before
+python3 -I scripts/delivery_check.py 320 335 --phase after
+```
+
+### 范围和阶段
+
+- PR 渲染正文用单独一行 `Refs #编号` 明确声明父单和本次承办的子单，也识别 `Closes`、`Fixes`、`Resolves` 及 `·` 或逗号分隔的声明。背景提及、引用块、代码示例不算。超范围、跨仓库或无法识别的声明需人工确认。核对列出的未声明子单确实属于历史交付，不能用本次 PR 为其背书。
+- `before --closing 子单编号` 允许该子单开放，仅核对其交付记录；开放的父单和兄弟单可留待后续，已关闭工单仍查漏。默认 `before` 允许父单开放，但所有原生直接子单都必须以 `completed` 关闭。当前待关工单也必须有清单且全部勾选。
+- `after` 要求父子单全部 `closed/completed` 且清单完整。父单预检和最终复核都检查本次声明范围内每单的交付评论。正式承办范围由人核对，工具不按负责人或仅靠正文提及推断。
+
+### 合并与证据
+
+未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`，按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。运行和四项均须完成且成功。缺少、重复、等待、取消、跳过、失败及未知结果均不放行。任务名随[持续集成](test-framework.md#持续集成)维护；不是 `reg` 到 `main` 的合并门禁检查。
+
+分支前进时，用当前分支顶端 SHA 与合并 SHA 比较，要求共同祖先是合并提交，单列顶端候选运行和关系。仅比较当前顶端，不推断取消原因；即使后续提交包含合并提交且 CI 成功，也不能证明原提交通过。原提交缺结果时须复核原轮次或重新完成整套检查。
+
+每单取分页中最后一条 `OWNER`、`MEMBER` 或 `COLLABORATOR` 评论，避免拼接不同轮次的证据。请将改动摘要、永久链接、验证方法和实测结果放在同一条评论中，分段书写。例如：
+
+```text
+改动：新增父子工单清单核对。
+合并提交：https://github.com/OWNER/REPO/commit/完整40位SHA
+验证：隔离回归测试通过，覆盖已关闭工单漏勾。
+```
+
+链接须实际指向同仓库的合并提交或 PR 提交列表中的完整 SHA。代码块、短 SHA、可变分支和外部链接不能作证。中文验证说明按文本信号保守筛查，不能证明结果真实；缺少说明、否定、待办或歧义需回读评论。工单或交付记录提到人工/手动验收时单列，须由人据实记录“人工验收已通过”“人工验收已完成”或“人工验收：不适用”及依据。协作者身份不等同于验收授权，仍要人工复核作者、范围、原始验证结果与未决事项。
+
+联合检查退出码：`0` 仅表示所选阶段的机械条件满足；`1` 表示有阻塞或待人工确认项；`2` 表示参数、权限、分页、数据来源等无法核实。均只读，不批准、不勾选、不合并、不关闭。报告只供本地回读，对外仅记录脱敏结论。
+
+联合检查的隔离回归：
+
+```bash
+python3 -I scripts/test_delivery_check.py
+```
