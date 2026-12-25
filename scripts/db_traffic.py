@@ -47,10 +47,14 @@ def gaps(before, after, measured):
     return missing
 
 
+def compile_test(path, env, source='.', **options):
+    subprocess.run(['go', 'test', '-c', '-o', path, TRAFFIC_PACKAGE], cwd=source, env=env, check=True, **options)
+
+
 def build(root, env, baseline):
     def compile_arm(source, arm):
         path = root / arm
-        subprocess.run(['go', 'test', '-c', '-o', path, TRAFFIC_PACKAGE], cwd=source, env=env, check=True)
+        compile_test(path, env, source)
         return path
 
     current = compile_arm('.', 'B')

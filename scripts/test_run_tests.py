@@ -22,6 +22,7 @@ import run_tests
 import test_manifest
 import db_traffic
 import test_mysql_lifecycle as faults
+from test_mysql_repeat import RepeatScenarios
 
 
 class TrafficTests(unittest.TestCase):
@@ -614,7 +615,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertNotEqual(result.returncode, 0)
 
 
-class DeliverySelectionTests(unittest.TestCase):
+class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py"}
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py"}
@@ -636,7 +637,7 @@ class DeliverySelectionTests(unittest.TestCase):
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
                      "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
-                     "runner_preflight.py", "runner_evidence.py"):
+                     "runner_preflight.py", "runner_evidence.py", "mysql_repeat.py", "test_mysql_repeat.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
@@ -1629,9 +1630,10 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(selected["go_packages"], {"./..."})
 
     def test_framework_test_change_forces_full_regression(self):
-        selected = self.select("scripts/test_run_tests.py")
-        self.assertTrue(selected["full"])
-        self.assertTrue(selected["needs_mysql"])
+        for path in ("scripts/test_run_tests.py", "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py"):
+            selected = self.select(path)
+            self.assertTrue(selected["full"])
+            self.assertTrue(selected["needs_mysql"])
 
 
 class CoverageResult(unittest.TextTestResult):

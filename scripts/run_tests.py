@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import db_traffic
+import mysql_repeat
 import runner_evidence as evidence
 import runner_preflight
 from check_mysql_faults import verify_receipt, verify_self_tests
@@ -258,6 +259,7 @@ def mysql(env, sql, bootstrap=False):
         ["mysql", "--no-defaults", "--protocol=socket", "-BN",
          "--connect-timeout=3", "-S", env["PELICAN_TEST_MYSQL_SOCKET"], "-u", user],
         input=sql, text=True, stdout=subprocess.PIPE, check=True, timeout=10,
+        stderr=subprocess.DEVNULL if env.get("RELAYGAUGE_TEST_DIAGNOSTIC") else None,
         # MySQL 8.0 still reads .mylogin.cnf with --no-defaults and lacks
         # --no-login-paths. Use a path that cannot contain a login file.
         env={**env, "MYSQL_TEST_LOGIN_FILE": "/dev/null/.mylogin.cnf", "MYSQL_PWD": password},
@@ -523,7 +525,7 @@ def run_mysql_fault(phase, storage):
 
 
 @contextmanager
-def database(mode, env, report, fault_tests=False):
+def database(mode, env, report, fault_tests=False, *, deadline=None):
     if mode == "quick":
         report["cleanup"] = "not_required"
         for key in list(env):
@@ -539,11 +541,19 @@ def database(mode, env, report, fault_tests=False):
     with measured_stage(report, "mysql_lifecycle"):
         with measured_stage(report, "mysql_startup"):
             instance = temporary_mysql(env, mode == "disk")
-            data, pid = instance.__enter__()
+            with mysql_repeat.limit(deadline):
+                data, pid = instance.__enter__()
             report["mysql_storage"] = env.get("RELAYGAUGE_TEST_MYSQL_STORAGE", "unknown")
         try:
-            before = snapshot(env, data, pid)
+            with mysql_repeat.limit(deadline):
+                before = snapshot(env, data, pid)
             report["mysql_identity"] = "pass"
+
+            def inventory():
+                current = snapshot(env, data, pid)
+                return dict(identity=current[0] == before[0], databases=current[1] == before[1],
+                            accounts=current[2] == before[2])
+
             try:
                 if fault_tests:
                     with measured_stage(report, "mysql_fault_tests"):
@@ -557,7 +567,7 @@ def database(mode, env, report, fault_tests=False):
                                 raise RuntimeError("故障注入影响了并行实例")
                             report["mysql_fault_evidence"].append(receipt)
                             report["mysql_faults"].append(receipt["phase"])
-                yield
+                yield inventory
             except (Exception, KeyboardInterrupt) as error:
                 # Finish verification and instance teardown even on a test failure.
                 failure = error
@@ -671,6 +681,7 @@ def run_go(args, env, selection, report):
 
 def execute_go(command, args, env, selection, report, *, compiled_test=None):
     tests, phases, logs = {}, Counter(), defaultdict(list)
+    diagnostic = args.mode == "mysql-repeat"
     report.update(shuffle_seeds={}, go_packages={}, go_started=[])
     parallel = [int(arg.split("=")[1]) for arg in command if str(arg).startswith(("-parallel=", "-test.parallel="))]
     if len(parallel) == 1:
@@ -681,10 +692,13 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
     measure_ddl = args.mode not in ("quick", "disk") and not (args.mode == "affected" and selection and not selection["needs_mysql"])
     ddl_before = create_table_seconds(env) if measure_ddl else 0
     proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                            stderr=subprocess.DEVNULL if diagnostic else None,
                             cwd=TRAFFIC_PACKAGE if compiled_test else None)
     try:
         for line in proc.stdout:
             event = json.loads(line)
+            if diagnostic:
+                mysql_repeat.observe(report, event)
             package = event.get("Package", "")
             test = event.get("Test", "")
             name = package + "/" + test
@@ -694,7 +708,7 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
                 report["go_started"].append(name)
             if not test and action in ("pass", "fail", "skip"):
                 report["go_packages"][package] = action
-            if action == "build-output":
+            if action == "build-output" and not diagnostic:
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
@@ -705,13 +719,16 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
                                                                   playwright_version=browser[3]))
                 if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") and not output.startswith(("===", "---", "    ")):
                     print(output, end="", flush=True)
-                logs[name].append(output)
+                if not diagnostic:
+                    logs[name].append(output)
                 seed = re.fullmatch(r"-test.shuffle (-?\d+)", output.strip())
-                if seed:
+                if seed and not diagnostic:
                     report["shuffle_seeds"][package] = int(seed[1])
                     print(package, output.strip())
                 phase = re.search(r"test_phase (\w+) (\d+)", output)
-                if phase:
+                if phase and (not diagnostic or phase[1] in mysql_repeat.DATABASE_PHASES):
+                    if diagnostic:
+                        report["phase_counts"][phase[1]] += 1
                     phases[phase[1]] += int(phase[2])
                     timings[name][phase[1]] += int(phase[2])
             if action in ("fail", "build-fail") and not compiled_test:
@@ -722,7 +739,7 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
             if test and action in ("pass", "fail", "skip"):
                 if name in tests:
                     raise RuntimeError("Go 用例重复结束，无法核实结果")
-                if test == compiled_test:
+                if test == compiled_test and not diagnostic:
                     payload = "".join(logs[name])
                 tests[name] = dict(status=action, seconds=event.get("Elapsed", 0))
                 if name in timings:
@@ -735,11 +752,15 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
                     tests[name]["reason"] = reason
                     if category:
                         tests[name]["skip_category"] = category
-                    if args.mode != "quick":
+                    if args.mode != "quick" and not diagnostic:
                         print(f"跳过 {test}  {reason}")
                 logs.pop(name, None)
         status = proc.wait()
     finally:
+        if diagnostic and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
         if proc.poll() is None:
             if args.mode == "serve" and (Path(env["TMPDIR"]) / "workspace").is_dir():
                 (Path(env["TMPDIR"]) / "workspace" / "stop").touch()
@@ -758,6 +779,8 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
     seconds = {k: round(v / 1e6, 3) for k, v in phases.items()}
     ddl = round(create_table_seconds(env) - ddl_before, 3) if measure_ddl else None
     report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests, go_exit=status)
+    if diagnostic:
+        return
     if compiled_test:
         if status or payload is None or not phases['create_database'] or any(
                 result['status'] != 'pass' for result in tests.values()):
@@ -788,8 +811,11 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
 
 
 def parse_args(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["mysql-repeat"]:
+        return mysql_repeat.parse(argv[1:])
     parser = argparse.ArgumentParser(prog="./scripts/test.sh", allow_abbrev=False,
-                                     epilog="只读核验：./scripts/test.sh verify-report --help")
+                                     epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help")
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
@@ -861,6 +887,9 @@ def main():
                   selection=None, status="fail", cleanup="not_started",
                   preflight_only=args.preflight,
                   host_os=platform.system(), python_version=platform.python_version())
+    if args.mode == "mysql-repeat":
+        report["diagnostic"] = mysql_repeat.plan(args)
+        env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
     if args.dry_run:
         select_tests(args, report)
         return
@@ -884,6 +913,13 @@ def main():
             finally:
                 evidence.checkpoint(report, "after_cleanup", stop=False)
         report["status"] = "pass"
+    except mysql_repeat.Deadline:
+        report["diagnostic"]["stop_reason"] = "batch_timeout"
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError):
+        if args.mode == "mysql-repeat":
+            raise RuntimeError("隔离诊断环境或子进程异常，请核对阶段与清理状态") from None
+        raise
     except KeyboardInterrupt:
         report["status"] = "interrupted"
         raise
@@ -892,6 +928,8 @@ def main():
         report["finished_at"] = timestamp()
         report["seconds"] = round(time.monotonic() - started, 3)
         report["end_to_end_seconds"] = report["seconds"]
+        if args.mode == "mysql-repeat":
+            mysql_repeat.summarize(report)
         evidence.finalize(report, selected_files)
         print("阶段耗时基线:")
         for stage in report.get("stages", []):
@@ -909,6 +947,15 @@ def main():
 
 
 def execute(args, selection, env, report):
+    if args.mode == "mysql-repeat":
+        deadline = time.monotonic() + args.batch_timeout
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory).resolve() / "diagnostic.test"
+            with measured_stage(report, "go_build"):
+                mysql_repeat.build(binary, env, report["diagnostic"], deadline)
+            with database(args.mode, env, report, deadline=deadline) as inventory, measured_stage(report, "go_tests"):
+                mysql_repeat.sample(args, env, report, binary, inventory, execute_go, timestamp, deadline)
+        return
     with measured_stage(report, "orchestrator_tests"):
         report["orchestrator_passed"] = run_framework_tests()
     if args.mode in ("affected", "delivery"):

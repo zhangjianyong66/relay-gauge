@@ -81,6 +81,7 @@ OPTIONAL_TESTS = {
 }
 
 FULL_RUNNER_PATHS = frozenset({
+    "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_evidence.py",
     "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",

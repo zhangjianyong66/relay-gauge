@@ -131,7 +131,7 @@ def stages(mode, selection, preflight_only=False):
     names = ["orchestrator", "preflight"]
     if preflight_only:
         return names
-    names.append("orchestrator_tests")
+    names.append("go_build" if mode == "mysql-repeat" else "orchestrator_tests")
     if selection:
         if selection.get("tooling"):
             names.append("script_checks")

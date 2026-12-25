@@ -18,10 +18,27 @@
 | `disk` | 与 `full` 相同，用于磁盘持久化和耗时对照 | 强制使用私有磁盘临时实例 |
 | `race` | `internal/relaygauge` 整包运行 Go Race Detector | 私有临时实例 |
 | `db-traffic` | [双节点流量计量与配对回放](db-traffic.md)，不复用常驻服务 | 独占私有临时实例，窗口内禁止其他客户端操作 |
+| `mysql-repeat` | 精确复现 `internal/relaygauge` 的单个顶层 Go 测试 | 一批一个私有临时实例，逐轮复核身份、库和账号 |
 | `accept` | 自动运行整套本机浏览器验收 | 临时工作台和私有临时实例 |
 | `serve` | 手动调试，按 `Ctrl+C` 清理，详见[操作步骤](test-environment.md#手动调试) | 临时工作台和私有临时实例 |
 
 除 `quick` 外，Go 回归使用 `-count=1`。选中数据库回归时，必须确认建库用例实际执行。非预期跳过、无测试、用例失败或清理异常均应返回非零。单独运行 `go test ./...` 成功不代表数据库用例已运行。历史版本、性能基准、真实 CLI 等条件跳过须单列，不能计入通过。在线价格只按[独立授权流程](test-environment.md#外部访问边界)执行。
+
+### 单用例隔离诊断
+
+在仓库根目录运行。`OUT` 指向仓库外已有的私有目录，报告必须是新文件。默认只运行一次；`--preflight` 只检查依赖，不编译、不查测试名是否存在，也不启动实例。
+
+```sh
+./scripts/test.sh mysql-repeat TestDBTrafficMySQL
+./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 100 --report "$OUT/traffic-100.json"
+./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 10 --statistics --timeout 300 --batch-timeout 3600 --report "$OUT/samples.json"
+```
+
+- 只接受单个精确测试名，不接受包路径、正则、子用例、额外 Go 参数、工作台、真实 CLI、外部服务、历史程序和基准。使用本地 Go 依赖编译一次，再通过测试二进制列名确认唯一匹配。不参与重型任务互斥，不接受 `--formal`。
+- `--count` 为 1–1000。`--timeout` 单轮默认 300 秒，上限 3600；`--batch-timeout` 整批默认 3600 秒，上限 21600，均为正整数。批时限从预检后开始，含编译和启动；到期停止，不为赶时限省略回收。中断退出 130。未确认停机时按下文人工复核，不操作其他实例。
+- 各轮串行启动独立进程，使用 `newTestDatabase` 创建随机库和账号，可一轮多库。每轮都对照启动清单核实实例、库和账号，结束再核实整批并回收实例。默认失败即停。`--statistics` 只在正常测试失败且建删证据、隔离及清理可靠时继续；异常退出、跳过、空跑、超时或无法确认均停止。任一次失败整批非零，不重试，不以最后一轮覆盖前面的记录。
+- JSON 顶层记录版本、环境、实际介质、阶段、`cleanup` 和最终 `status`。`diagnostic.rounds` 按轮保留编号、UTC 起止、秒数、状态、失败类别、固定脱敏摘要、建库及清理的次数和计时、清单核对结果，不保存输出原文。`instance_removed` 仅指实例回收，不能抵消清单不符。先看 `stop_reason` 和首个异常轮次，再检查 `mysql_identity`、`mysql_inventory` 和 `cleanup`；缺少建库证据时确认用例使用了测试建库夹具。
+- `planned` 是计划数，`attempted` 是尝试数，`executed` 仅计收到指定顶层启动事件的轮次，`completed` 计其中收到结束事件的轮次。子用例不另计，跳过单列。`not_run = planned - executed`；`failure_rate = failed / executed`，未执行时为 `null`。另列通过数、首次失败、最长连续失败、已执行轮次的中位及最大耗时。比较时人工核实提交、文件树、工作树状态、用例、依赖、介质、批量和时限等条件；工具不切换版本、不合并样本。连续通过仅表示本批未观察到失败。
 
 ### 静态预检
 

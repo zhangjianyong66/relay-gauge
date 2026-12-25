@@ -6,6 +6,19 @@ import sys
 
 
 REQUIRED_SELF_TESTS = frozenset({
+    "test_mysql_repeat_preflight_limits_scope_and_arguments",
+    "test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",
+    "test_mysql_repeat_rejects_missing_test_before_database",
+    "test_mysql_repeat_statistics_stops_on_missing_or_unsafe_evidence",
+    "test_mysql_repeat_early_stop_excludes_unattempted_rounds",
+    "test_mysql_repeat_statistics_never_overwrites_failure",
+    "test_mysql_repeat_deadlines_stop_and_reap",
+    "test_mysql_repeat_interrupt_keeps_completed_samples",
+    "test_mysql_repeat_startup_counts_against_batch_budget",
+    "test_mysql_repeat_build_timeout_reaps_compiler_before_startup",
+    "test_mysql_repeat_stops_on_lost_identity_without_raw_output",
+    "test_mysql_repeat_late_cleanup_failure_invalidates_last_pass",
+    "test_mysql_repeat_redacts_traffic_checks",
     "test_git_checks_stop_formal_execution_between_suites",
     "test_formal_replays_selection_and_requires_completed_stages",
     "test_formal_requires_actual_go_and_node_results",
