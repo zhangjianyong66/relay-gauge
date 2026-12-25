@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strings"
@@ -19,6 +20,71 @@ import (
 	"relaygauge/internal/relaytransport"
 	"relaygauge/internal/responses"
 )
+
+func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
+	check := func(t *testing.T, event, phase string, request func() int, status int) {
+		t.Helper()
+		previous := slog.Default()
+		var output bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+		defer slog.SetDefault(previous)
+		if code := request(); code != status {
+			t.Fatalf("unexpected business status %d", code)
+		}
+		var warning, completed string
+		for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte{'\n'}) {
+			var fields map[string]any
+			if err := json.Unmarshal(line, &fields); err != nil {
+				t.Fatal(err)
+			}
+			switch fields["event"] {
+			case "codex.request_record_write_failed":
+				t.Error("secondary failure reported as a snapshot failure")
+			case "codex.request_completed":
+				completed, _ = fields["request_id"].(string)
+			case event:
+				warning, _ = fields["request_id"].(string)
+				if fields["storage_phase"] != phase || fields["error_type"] == nil || fields["error"] != nil {
+					t.Error("missing diagnostic metadata or exposed raw error")
+				}
+				if phase == "notify_quality_paused" && (fields["mysql_code"] == nil || fields["sqlstate"] == nil) {
+					t.Error("missing MySQL metadata")
+				}
+			}
+		}
+		if warning == "" || warning != completed {
+			t.Fatalf("missing correlated %s", event)
+		}
+	}
+	t.Run("selection", func(t *testing.T) {
+		entry, database := openRelayTestStore(t)
+		if _, err := database.Exec(`DELETE FROM pelican_trigger_settings`); err != nil {
+			t.Fatal(err)
+		}
+		check(t, "codex.pelican_submit_failed", "pelican_channel_selected", func() int {
+			return pelicanBusinessRequest(entry, detectionTarget{1, 1, qualityModel}, true, func() int { return 400 })
+		}, 400)
+	})
+	t.Run("pause", func(t *testing.T) {
+		database := newTestDatabase(t)
+		enrollTestDatabase(t, database, bytes.Repeat([]byte{73}, 32))
+		if _, err := database.Exec(`CREATE TABLE codex_quality_pauses (model VARCHAR(255) PRIMARY KEY, source_id BIGINT CHECK (source_id<0))`); err != nil {
+			t.Fatal(err)
+		}
+		entry := secondRelayTestStore(t, database)
+		group := saveCodexFixtureGroup(t, entry, "primary", qualityModel)
+		saveCodexRoutePassingWork(t, entry, database, group, qualityModel)
+		if err := entry.saveCodexModelRoute(qualityModel, group); err != nil {
+			t.Fatal(err)
+		}
+		work := saveCodexRouteTestWork(t, database, group, qualityModel, "2026-12-08T01:00:00Z")
+		if err := entry.saveDetectionJudgment(work, "fail"); err != nil {
+			t.Fatal(err)
+		}
+		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
+		check(t, "codex.quality_notification_failed", "notify_quality_paused", func() int { return post().Code }, 503)
+	})
+}
 
 func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 	db := newTestDatabase(t)

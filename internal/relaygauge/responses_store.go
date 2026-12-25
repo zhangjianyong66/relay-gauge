@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -683,7 +682,8 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 				return err
 			}
 		}
-		candidates, err := s.routeCandidates(ctx, tx, model, groupIDs, judgments)
+		access := make(map[int64]routeAccess, len(groupIDs))
+		candidates, err := s.loadRouteCandidates(ctx, tx, model, groupIDs, judgments, access)
 		if err != nil {
 			return err
 		}
@@ -732,19 +732,16 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		var connectionID int64
 		var connectionIdentity []byte
 		var multiplier sql.NullString
-		var sealed, cached []byte
-		err = tx.QueryRowContext(ctx, `SELECT s.id, s.name, s.base_url, g.name, k.ciphertext, m.models_json,
+		err = tx.QueryRowContext(ctx, `SELECT s.id, s.name, s.base_url, g.name,
 			COALESCE(c.id, 0), COALESCE(c.provider, ''), COALESCE(c.panel_url, ''), COALESCE(c.base_url, ''),
 			c.identity_hash, b.remote_id, b.remote_key_id, q.multiplier, COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
 			CAST(UTC_TIMESTAMP(6) AS CHAR) `+
 			`FROM station_groups g JOIN stations s ON s.id = g.station_id
 			JOIN relay_group_bindings b ON b.group_id = g.id
-			JOIN station_group_secrets k ON k.group_id = g.id
-			JOIN station_group_models m ON m.group_id = g.id AND BINARY m.base_url = BINARY s.base_url
 			LEFT JOIN relay_connections c ON c.id = b.connection_id AND c.station_id = s.id
 			LEFT JOIN relay_group_quotes q ON q.group_id = g.id LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
 			WHERE g.active = 1 AND b.unavailable = 0 AND b.remote_key_id <> '' AND g.id = ?`, groupID).
-			Scan(&upstream.StationID, &upstream.StationName, &upstream.BaseURL, &upstream.GroupName, &sealed, &cached,
+			Scan(&upstream.StationID, &upstream.StationName, &upstream.BaseURL, &upstream.GroupName,
 				&connectionID, &provider, &panelURL, &baseURL, &connectionIdentity, &remoteID, &remoteKeyID, &multiplier, &quoteUpdatedAt, &quoteCapturedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			outcome = responses.ErrUnavailable
@@ -793,19 +790,12 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			return err
 		}
 		upstream.RequestIDHeader = billingRequestIDHeader(provider)
-		upstream.Models, err = codexGroupModels(cached)
-		if err != nil {
-			return err
-		}
-		if !slices.Contains(upstream.Models, model) {
+		selected, ok := access[groupID]
+		if !ok {
 			outcome = responses.ErrUnavailable
 			return nil
 		}
-		upstream.APIKey, err = s.decryptGroupKey(groupID, sealed)
-		if err != nil {
-			outcome = responses.ErrUnavailable
-			return nil
-		}
+		upstream.Models, upstream.APIKey = selected.models, selected.apiKey
 		snap, err := s.siteEgressNode(ctx, tx, upstream.StationID)
 		upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snap.mode(), snap.id, snap.name
 		if err != nil {
@@ -829,11 +819,9 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		return upstream, err
 	}
 	if pausedRunID != 0 {
-		if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			return notifyQualityPaused(ctx, tx, pausedRunID)
-		}); err != nil {
-			slog.Warn("codex.quality_notification_failed", "error_type", fmt.Sprintf("%T", err))
-		}
+		})
 	}
 	return upstream, outcome
 }

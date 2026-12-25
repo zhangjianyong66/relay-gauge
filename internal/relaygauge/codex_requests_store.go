@@ -146,7 +146,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		return err
 	})
 	if err == nil && record.CodexCLI && record.Status == "running" && record.StationID > 0 && record.GroupID > 0 && isGPTModel(record.Model) {
-		return s.pelicanChannelSelected(target)
+		if submitErr := s.pelicanChannelSelected(target); submitErr != nil {
+			record.WarnStorageFailure("codex.pelican_submit_failed", "pelican_channel_selected", submitErr)
+		}
 	}
 	if err == nil && !record.FinishedAt.IsZero() {
 		s.wakeCodexBilling()

@@ -59,6 +59,7 @@ type Upstream struct {
 	RequestIDHeader string
 	CostSnapshot    CostSnapshot
 	Transport       http.RoundTripper `json:"-"`
+	NotificationErr error             `json:"-"`
 }
 
 // HealthResult is emitted after a request has finished using one selected
@@ -351,6 +352,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry.Model = input.Model
 	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
 	upstream, err := p.lookup(key, input.Model)
+	if upstream.NotificationErr != nil {
+		entry.WarnStorageFailure("codex.quality_notification_failed", "notify_quality_paused", upstream.NotificationErr)
+	}
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
 	entry.RoutePosition, entry.RouteSwitched, entry.RouteReason = upstream.RoutePosition, upstream.RouteSwitched, upstream.RouteReason
@@ -775,6 +779,14 @@ func (p *Proxy) publishLive(record RequestRecord) {
 	if p.liveObserver != nil {
 		p.liveObserver(record)
 	}
+}
+
+func (record RequestRecord) WarnStorageFailure(event, phase string, err error) {
+	attrs := []any{"event", event, "request_id", record.ID, "storage_phase", phase}
+	if record.HTTPRequestID != "" {
+		attrs = append(attrs, "http_request_id", record.HTTPRequestID)
+	}
+	slog.Warn(event, append(attrs, logging.ErrorMetadata(err)...)...)
 }
 
 func logRequestRecordWriteFailure(record RequestRecord, phase string, err error) {
