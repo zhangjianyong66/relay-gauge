@@ -290,6 +290,38 @@ func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 		t.Fatalf("incremental page: %+v, %v", newer, err)
 	}
 	requireConclusion(newID, retryID, "fail", true)
+	reviewPage := func(view string) []notification {
+		t.Helper()
+		response := getNotifications("?view=" + view)
+		requireStatus(response, http.StatusOK)
+		var result notificationPage
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Items
+	}
+	if history := reviewPage("all"); len(history) != 5 {
+		t.Fatalf("history lost reviewed works or read failures: %d", len(history))
+	}
+	if alerts := reviewPage("exceptions"); len(alerts) != 1 || alerts[0].Run.ID != timeoutID || !alerts[0].Read {
+		t.Fatal("read timeout missing from exceptions")
+	}
+	requireStatus(callWeb(a, newWebJSON("/api/notifications/read-all", fmt.Sprintf(`{"through_id":%d}`, newest)), sessionA), http.StatusOK)
+	if pending := reviewPage("pending"); len(pending) != 2 || pending[0].Run.ID != retryID || !pending[0].Read {
+		t.Fatal("read is not a judgment")
+	}
+	latestID := start(a, sessionA, left)
+	waitForUpstream().result <- http.StatusOK
+	waitStatus(latestID, "success")
+	if pending := reviewPage("pending"); len(pending) != 2 || pending[0].Run.ID != latestID {
+		t.Fatal("new success did not replace pending work")
+	}
+	requireStatus(callWeb(a, judgeRequest(latestID, "pass"), sessionA), http.StatusOK)
+	if pending := reviewPage("pending"); len(pending) != 1 || pending[0].Run.ID != rightID {
+		t.Fatal("review resurrected an older work on the second device")
+	}
+	requireStatus(callWeb(a, judgeRequest(retryID, "fail"), sessionA), http.StatusOK)
+	requireStatus(getNotifications("?view=unknown"), http.StatusBadRequest)
 }
 
 func TestDetectionConclusionUsesGeneratedTime(t *testing.T) {

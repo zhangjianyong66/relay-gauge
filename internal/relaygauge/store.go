@@ -698,6 +698,15 @@ func (s *store) initialize(ctx context.Context) error {
 			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO auto_pelican_request_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS notification_subscriptions (
+			channel VARCHAR(16) CHARACTER SET ascii NOT NULL PRIMARY KEY,
+			enabled BOOLEAN NOT NULL,
+			events_json TEXT NOT NULL
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS notification_triggers (
+			run_id BIGINT NOT NULL PRIMARY KEY,
+			reason VARCHAR(16) CHARACTER SET ascii NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS workspace_notifications (
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			kind VARCHAR(40) CHARACTER SET ascii NOT NULL,
