@@ -263,12 +263,38 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		runs, err := fingerprints.fingerprintRunsForWork(workID)
 		writeStoreResult(w, http.StatusOK, runs, err)
 	case "/api/model-fingerprint/status":
-		fingerprints, ok := h.store.(interface{ fingerprintAvailable() bool })
+		fingerprints, ok := h.store.(interface {
+			fingerprintAvailable() bool
+			previewFingerprintRoute(int64) (*fingerprintRouteSnapshot, error)
+		})
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"enabled": fingerprints.fingerprintAvailable()})
+		status := map[string]any{"enabled": fingerprints.fingerprintAvailable()}
+		if r.URL.Query().Has("work_id") {
+			workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
+			if err != nil || workID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			route, err := fingerprints.previewFingerprintRoute(workID)
+			if err != nil {
+				writeStoreResult(w, http.StatusOK, nil, err)
+				return
+			}
+			status["current_route"] = route
+		}
+		writeJSON(w, http.StatusOK, status)
+	case "/api/model-fingerprint/package":
+		packages, ok := h.store.(interface {
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, packages.fingerprintPackageStatus())
 	case "/api/relays/browser/sites":
 		if h.relay == nil {
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
@@ -741,6 +767,46 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeStoreResult(w, http.StatusOK, map[string]bool{"cancelled": true}, fingerprints.cancelFingerprintRun(input.WorkID, input.RunID))
+	case "/api/model-fingerprint/package":
+		var input struct {
+			Action  string `json:"action"`
+			Dir     string `json:"directory"`
+			Digest  string `json:"digest"`
+			Version string `json:"version"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || input.Action == "" {
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作无效。")
+			return
+		}
+		packages, ok := h.store.(interface {
+			switchFingerprintPackage(fingerprintPackage) error
+			rollbackFingerprintPackage() error
+			disableFingerprintPackage() error
+			revokeFingerprintPackage(string) error
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		var err error
+		switch input.Action {
+		case "activate":
+			err = packages.switchFingerprintPackage(fingerprintPackage{Directory: input.Dir, Digest: input.Digest, Version: input.Version})
+		case "rollback":
+			err = packages.rollbackFingerprintPackage()
+		case "revoke":
+			err = packages.revokeFingerprintPackage(input.Version)
+		case "disable":
+			err = packages.disableFingerprintPackage()
+		default:
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作不受支持。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, packages.fingerprintPackageStatus(), err)
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget

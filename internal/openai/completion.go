@@ -76,11 +76,13 @@ type Metrics struct {
 type Completion struct {
 	Text          string
 	ResponseModel string
+	Refused       bool
 	Truncated     bool
 	Metrics       Metrics
 }
 
 type RequestOptions struct {
+	IdleTimeout      time.Duration
 	ReasoningEffort  string
 	MaxOutputTokens  int64
 	MaxResponseBytes int
@@ -103,7 +105,11 @@ func StreamWithLimits(ctx context.Context, baseURL, model, apiKey, prompt string
 }
 
 func StreamWithOptions(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, options RequestOptions) (Completion, error) {
-	return streamWithOptions(ctx, baseURL, model, apiKey, prompt, transport, nil, apiTimeout, streamIdleLimit, options)
+	idleLimit := options.IdleTimeout
+	if idleLimit <= 0 {
+		idleLimit = streamIdleLimit
+	}
+	return streamWithOptions(ctx, baseURL, model, apiKey, prompt, transport, nil, apiTimeout, idleLimit, options)
 }
 
 func stream(ctx context.Context, baseURL, model, apiKey, prompt string, transport http.RoundTripper, progress func(Metrics), totalLimit, idleLimit time.Duration) (Completion, error) {

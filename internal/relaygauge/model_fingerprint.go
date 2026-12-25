@@ -24,9 +24,17 @@ type fingerprintRunner func(context.Context, fingerprintTask) (fingerprintResult
 type fingerprintPackage struct {
 	Version    string
 	Candidates []string
+	Metadata   []fingerprintCandidateMetadata
 	Calibrated bool
 	Directory  string
 	Digest     string
+}
+
+type fingerprintCandidateMetadata struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+	Family      string `json:"family"`
+	FamilyName  string `json:"family_name"`
 }
 
 var fingerprintVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
@@ -48,6 +56,7 @@ type fingerprintTask struct {
 	Total      time.Duration
 	Idle       time.Duration
 	progress   func(fingerprintResult)
+	authorize  func(context.Context, int) error
 	ctx        context.Context
 	cancel     context.CancelFunc
 }
@@ -75,6 +84,15 @@ type fingerprintRunView struct {
 	CancelRequested bool            `json:"cancel_requested"`
 }
 
+type fingerprintPackageView struct {
+	Enabled  bool   `json:"enabled"`
+	Version  string `json:"version,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+	Pending  string `json:"pending_version,omitempty"`
+	Ready    int    `json:"ready_nodes"`
+	Required int    `json:"required_nodes"`
+}
+
 type fingerprintRouteSnapshot struct {
 	Mode     string `json:"mode"`
 	NodeID   string `json:"node_id,omitempty"`
@@ -90,12 +108,36 @@ type fingerprintParameters struct {
 	Store             bool   `json:"store"`
 	Stream            bool   `json:"stream"`
 	QuestionSetSHA256 string `json:"question_set_sha256"`
+	PackageDigest     string `json:"package_digest,omitempty"`
+	Calibrated        bool   `json:"calibrated"`
 }
 
 var errFingerprintDisabled = validationError("模型指纹旁证尚未启用。")
 
 func (s *store) fingerprintAvailable() bool {
-	return s.fingerprintRunner != nil && fingerprintVersion.MatchString(s.fingerprintPackage.Version) && len(s.fingerprintPackage.Candidates) != 0
+	return s.fingerprintPackageStatus().Enabled
+}
+
+func (s *store) fingerprintRoute(route egressSnapshot) fingerprintRouteSnapshot {
+	return fingerprintRouteSnapshot{Mode: route.mode(), NodeName: s.nodeID, NodeID: route.id, Name: route.name, Version: route.version}
+}
+
+func (s *store) previewFingerprintRoute(workID int64) (*fingerprintRouteSnapshot, error) {
+	var route egressSnapshot
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var stationID int64
+		if err := tx.QueryRowContext(ctx, `SELECT station_id FROM runs WHERE id=? AND status='success' AND html IS NOT NULL`, workID).Scan(&stationID); err != nil {
+			return err
+		}
+		var err error
+		route, err = s.siteEgressNode(ctx, tx, stationID)
+		return err
+	})
+	if err != nil {
+		return nil, validationError("当前采样路线不可用。")
+	}
+	snapshot := s.fingerprintRoute(route)
+	return &snapshot, nil
 }
 
 func validFingerprintSubmissionID(value string) bool {
@@ -108,6 +150,65 @@ func validFingerprintSubmissionID(value string) bool {
 	}
 	_, err := hex.DecodeString(compact)
 	return err == nil
+}
+
+func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID int64, task *fingerprintTask, source *fingerprintRouteSnapshot) error {
+	var sealed []byte
+	var unavailable, relay bool
+	err := tx.QueryRowContext(ctx, `SELECT r.station_id,sg.id,r.model,
+		COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
+		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
+		IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
+		COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
+		COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,'')
+		FROM runs r JOIN run_groups rg ON rg.run_id=r.id
+		JOIN stations s ON s.id=r.station_id
+		JOIN station_groups sg ON sg.id=rg.group_id AND sg.station_id=r.station_id
+		JOIN station_group_secrets sgs ON sgs.group_id=sg.id
+		LEFT JOIN relay_group_bindings b ON b.group_id=sg.id
+		LEFT JOIN relay_group_quotes q ON q.group_id=sg.id
+		LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
+		LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
+		LEFT JOIN run_request_details rd ON rd.run_id=r.id
+		WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL AND sg.active=1 FOR UPDATE`, workID).
+		Scan(&task.StationID, &task.GroupID, &task.Model, &task.BaseURL, &sealed,
+			&unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt, &source.Mode, &source.Name, &source.NodeName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return validationError("作品不存在、尚不可评审或原分组已不可用。")
+	}
+	if err != nil {
+		return err
+	}
+	if unavailable {
+		return errRelayGroupUnavailable
+	}
+	if err := validateGPTModel(task.Model); err != nil {
+		return err
+	}
+	task.APIKey, err = s.decryptGroupKey(task.GroupID, sealed)
+	if err != nil {
+		return err
+	}
+	task.WorkID = workID
+	task.Relay = relay
+	task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *store) recheckFingerprintTarget(ctx context.Context, tx *sql.Tx, task fingerprintTask) error {
+	var current fingerprintTask
+	if err := s.loadFingerprintTarget(ctx, tx, task.WorkID, &current, &fingerprintRouteSnapshot{}); err != nil {
+		return err
+	}
+	if current.StationID != task.StationID || current.GroupID != task.GroupID || current.Model != task.Model ||
+		current.BaseURL != task.BaseURL || current.Relay != task.Relay || current.APIKey != task.APIKey ||
+		current.Route.auto != task.Route.auto || current.Route.id != task.Route.id || current.Route.version != task.Route.version {
+		return validationError("模型指纹采样目标已失效。")
+	}
+	return nil
 }
 
 func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, error) {
@@ -139,47 +240,19 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if s.fingerprintRunner == nil {
-			return errFingerprintDisabled
-		}
-		task.Package = s.fingerprintPackage
-		task.Package.Candidates = slices.Clone(task.Package.Candidates)
-		task.runner = s.fingerprintRunner
-		if !fingerprintVersion.MatchString(task.Package.Version) || len(task.Package.Candidates) == 0 {
-			return validationError("模型指纹发布包暂不可用。")
-		}
-
-		var sealed []byte
-		var unavailable, relay bool
-		var sourceMode, sourceProxy, sourceNode string
-		err = tx.QueryRowContext(ctx, `SELECT r.station_id,sg.id,r.model,
-			COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
-			COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
-			IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
-			COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
-			COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,'')
-			FROM runs r JOIN run_groups rg ON rg.run_id=r.id
-			JOIN stations s ON s.id=r.station_id
-			JOIN station_groups sg ON sg.id=rg.group_id AND sg.station_id=r.station_id
-			JOIN station_group_secrets sgs ON sgs.group_id=sg.id
-			LEFT JOIN relay_group_bindings b ON b.group_id=sg.id
-			LEFT JOIN relay_group_quotes q ON q.group_id=sg.id
-			LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
-			LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
-			LEFT JOIN run_request_details rd ON rd.run_id=r.id
-			WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL AND sg.active=1 FOR UPDATE`, workID).
-			Scan(&task.StationID, &task.GroupID, &task.Model, &task.BaseURL, &sealed,
-				&unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt, &sourceMode, &sourceProxy, &sourceNode)
-		if errors.Is(err, sql.ErrNoRows) {
-			return validationError("作品不存在、尚不可评审或原分组已不可用。")
-		}
+		active, err := s.readFingerprintRelease(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if unavailable {
-			return errRelayGroupUnavailable
+		task.Package, task.runner = s.localFingerprintRelease(active)
+		if task.runner == nil {
+			return errFingerprintDisabled
 		}
-		if err := validateGPTModel(task.Model); err != nil {
+		task.Package.Candidates = slices.Clone(task.Package.Candidates)
+		task.Package.Metadata = slices.Clone(task.Package.Metadata)
+
+		var sourceRoute fingerprintRouteSnapshot
+		if err := s.loadFingerprintTarget(ctx, tx, workID, &task, &sourceRoute); err != nil {
 			return err
 		}
 		var occupied bool
@@ -193,20 +266,9 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		if occupied {
 			return errGroupRunActive
 		}
-		task.APIKey, err = s.decryptGroupKey(task.GroupID, sealed)
-		if err != nil {
-			return err
-		}
-		task.WorkID = workID
-		task.Relay = relay
 		task.Total = fingerprintTotalTimeout
 		task.Idle = fingerprintIdleTimeout
-		task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
-		if err != nil {
-			return err
-		}
-		samplingRoute := fingerprintRouteSnapshot{Mode: task.Route.mode(), NodeName: s.nodeID, NodeID: task.Route.id, Name: task.Route.name, Version: task.Route.version}
-		sourceRoute := fingerprintRouteSnapshot{Mode: sourceMode, Name: sourceProxy, NodeName: sourceNode}
+		samplingRoute := s.fingerprintRoute(task.Route)
 		sourceJSON, err := json.Marshal(sourceRoute)
 		if err != nil {
 			return err
@@ -218,6 +280,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		task.Parameters = fingerprintParameters{
 			Protocol: "responses", ReasoningEffort: "low", MaxOutputTokens: 4096,
 			Store: false, Stream: true, QuestionSetSHA256: fingerprintQuestionSetSHA256,
+			PackageDigest: task.Package.Digest, Calibrated: task.Package.Calibrated,
 		}
 		parametersJSON, err := json.Marshal(task.Parameters)
 		if err != nil {
@@ -270,7 +333,7 @@ func (s *store) fingerprintRunsForWork(workID int64) ([]fingerprintRunView, erro
 	}
 	runs := []fingerprintRunView{}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id,source_work_id,station_id,group_id,model,status,error,created_at,started_at,finished_at,
+		rows, err := tx.QueryContext(ctx, `SELECT id,source_work_id,station_id,group_id,model,status,COALESCE((SELECT reason FROM model_fingerprint_stops WHERE run_id=model_fingerprint_runs.id),error),created_at,started_at,finished_at,
 			package_version,source_egress_json,sampling_egress_json,parameters_json,price_json,COALESCE(result_json,'null'),
 			queue_timeout_ms,total_timeout_ms,idle_timeout_ms,
 			EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests c WHERE c.run_id=model_fingerprint_runs.id)
@@ -307,15 +370,11 @@ func (s *store) cancelFingerprintRun(workID, runID int64) error {
 		return errStoreUnavailable
 	}
 	var status string
-	var currentError sql.NullString
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT status,error FROM model_fingerprint_runs WHERE id=? AND source_work_id=? FOR UPDATE`, runID, workID).Scan(&status, &currentError); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return validationError("模型指纹运行不存在。")
-			}
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM model_fingerprint_runs WHERE id=? AND source_work_id=? FOR UPDATE`, runID, workID).Scan(&status); err != nil {
 			return err
 		}
 		switch status {
@@ -325,13 +384,8 @@ func (s *store) cancelFingerprintRun(workID, runID int64) error {
 		case "running":
 			_, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests (run_id) VALUES (?)`, runID)
 			return err
-		case "error":
-			if currentError.Valid && currentError.String == "模型指纹运行已取消。" {
-				return nil
-			}
-			return validationError("模型指纹运行已结束，无法取消。")
-		case "success":
-			return validationError("模型指纹运行已结束，无法取消。")
+		case "error", "success":
+			return nil
 		default:
 			return validationError("模型指纹运行状态无效。")
 		}
@@ -359,6 +413,7 @@ func (s *store) dispatchNextFingerprint() {
 	var cancelling []int64
 	var queuedOwned []int64
 	var task fingerprintTask
+	var deadline time.Time
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -444,14 +499,17 @@ func (s *store) dispatchNextFingerprint() {
 		if !mine || owner != s.instanceID {
 			return nil
 		}
+		started := time.Now()
 		update, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='running',started_at=CURRENT_TIMESTAMP(3)
-			WHERE id=? AND status='queued' AND accepted_instance=?`, id, s.instanceID)
+			WHERE id=? AND status='queued' AND accepted_instance=?
+			AND TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) < queue_timeout_ms*1000`, id, s.instanceID)
 		if err != nil {
 			return err
 		}
 		count, err := update.RowsAffected()
 		if count == 1 {
 			task = pending
+			deadline = started.Add(task.Total)
 		}
 		return err
 	})
@@ -479,13 +537,91 @@ func (s *store) dispatchNextFingerprint() {
 		return
 	}
 	delete(s.fingerprintPending, task.ID)
-	task.ctx, task.cancel = context.WithCancel(s.ctx)
+	task.ctx, task.cancel = context.WithDeadline(s.ctx, deadline)
 	s.fingerprintCancels[task.ID] = task.cancel
 	s.group.Go(func() { s.executeFingerprint(task) })
 }
 
+func (s *store) authorizeFingerprintSend(runContext context.Context, task fingerprintTask, number int) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := lockGenerationScheduler(ctx, tx); err != nil {
+			return err
+		}
+		var previous []byte
+		var cancelled, expired bool
+		if err := tx.QueryRowContext(ctx, `SELECT r.result_json,c.run_id IS NOT NULL,
+			TIMESTAMPDIFF(MICROSECOND,r.started_at,CURRENT_TIMESTAMP(3))>=r.total_timeout_ms*1000
+			FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
+			WHERE r.id=? AND r.accepted_instance=? AND r.status='running' FOR UPDATE`, task.ID, s.instanceID).
+			Scan(&previous, &cancelled, &expired); err != nil {
+			return err
+		}
+		if cancelled {
+			return context.Canceled
+		}
+		if expired {
+			return context.DeadlineExceeded
+		}
+		if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
+			return err
+		}
+		var result fingerprintResult
+		if len(previous) != 0 {
+			if err := json.Unmarshal(previous, &result); err != nil {
+				return err
+			}
+		}
+		if number != len(result.Questions)+1 || number > len(fingerprintChallenges) || number > 1 && !result.Questions[number-2].Completed {
+			return validationError("采样题次已失效。")
+		}
+		result.Questions = append(result.Questions, fingerprintQuestion{Number: number, Status: "in_flight"})
+		result.EstimateUSD = nil
+		payload, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		if err := runContext.Err(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=? WHERE id=?`, payload, task.ID)
+		return err
+	})
+}
+
+func interruptFingerprintRuns(ctx context.Context, tx *sql.Tx, instance string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='受理实例已停止，采样请求尚未发出。',
+		finished_at=CURRENT_TIMESTAMP(3) WHERE accepted_instance=? AND status='queued'`, instance); err != nil {
+		return err
+	}
+	var id int64
+	var data []byte
+	err := tx.QueryRowContext(ctx, `SELECT id,result_json FROM model_fingerprint_runs WHERE accepted_instance=? AND status='running' FOR UPDATE`, instance).Scan(&id, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var result fingerprintResult
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &result); err != nil {
+			return err
+		}
+	}
+	result.interrupt()
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error=?,result_json=?,finished_at=CURRENT_TIMESTAMP(3) WHERE id=? AND status='running'`, fingerprintInterrupted, payload, id)
+	return err
+}
+
 func (s *store) executeFingerprint(task fingerprintTask) {
-	ctx, cancel := context.WithTimeout(task.ctx, task.Total)
+	ctx := task.ctx
+	task.authorize = func(runContext context.Context, number int) error {
+		return s.authorizeFingerprintSend(runContext, task, number)
+	}
 	task.progress = func(result fingerprintResult) {
 		data, err := json.Marshal(result)
 		if err == nil {
@@ -496,10 +632,7 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	cancel()
-	if task.cancel != nil {
-		task.cancel()
-	}
+	task.cancel()
 	s.queueMu.Lock()
 	delete(s.fingerprintCancels, task.ID)
 	s.queueMu.Unlock()
@@ -510,7 +643,7 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 		data = nil
 	}
 	if s.ctx.Err() != nil {
-		return
+		reason = fingerprintInterrupted
 	}
 	for s.finishFingerprintRun(task.ID, reason, data) != nil {
 		select {
@@ -523,44 +656,117 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 }
 
 func (s *store) updateFingerprintProgress(id int64, data []byte) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=?
-			WHERE id=? AND status='running' AND accepted_instance=?`, data, id, s.instanceID)
-		return err
-	})
+	return s.saveFingerprintReport(id, nil, data)
 }
 
 func (s *store) finishFingerprintRun(id int64, reason string, data []byte) error {
-	status := "success"
-	if reason != "" {
-		status = "error"
+	return s.saveFingerprintReport(id, &reason, data)
+}
+
+func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOnly bool) []fingerprintQuestion {
+	for index, question := range incoming {
+		number := question.Number
+		if number == 0 {
+			number = index + 1
+		}
+		if number < 1 || number > len(fingerprintChallenges) || number > len(previous)+1 {
+			continue
+		}
+		if number > len(previous) {
+			if !usageOnly {
+				previous = append(previous, question)
+			}
+			continue
+		}
+		stored := &previous[number-1]
+		if !usageOnly && stored.Status == "in_flight" {
+			*stored = question
+			continue
+		}
+		if !usageOnly && !stored.Completed && question.Sent {
+			stored.Status, stored.Completed, stored.Sent = question.Status, question.Completed, true
+			stored.Parsed, stored.Scoring, stored.DurationMS = question.Parsed, question.Scoring, question.DurationMS
+			stored.ReturnedModel, stored.ResponseModelMissing, stored.ResponseModelDiffers = question.ReturnedModel, question.ResponseModelMissing, question.ResponseModelDiffers
+			stored.Error, stored.FailureKind = question.Error, question.FailureKind
+		}
+		if !stored.Sent {
+			continue
+		}
+		stored.mergeUsage(question)
+	}
+	return previous
+}
+
+func (s *store) saveFingerprintReport(id int64, finishReason *string, data []byte) error {
+	var report fingerprintResult
+	if len(data) != 0 {
+		if err := json.Unmarshal(data, &report); err != nil {
+			return err
+		}
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
 		var current string
-		if err := tx.QueryRowContext(ctx, `SELECT status FROM model_fingerprint_runs WHERE id=? AND accepted_instance=? FOR UPDATE`, id, s.instanceID).Scan(&current); err != nil {
+		var previousJSON, priceJSON []byte
+		var cancelled, expired bool
+		if err := tx.QueryRowContext(ctx, `SELECT r.status, r.result_json, r.price_json, c.run_id IS NOT NULL,
+			TIMESTAMPDIFF(MICROSECOND,r.started_at,COALESCE(c.created_at,CURRENT_TIMESTAMP(3))) >= r.total_timeout_ms*1000
+			FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
+			WHERE r.id=? AND r.accepted_instance=? AND r.started_at IS NOT NULL FOR UPDATE`, id, s.instanceID).
+			Scan(&current, &previousJSON, &priceJSON, &cancelled, &expired); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
 			return err
 		}
-		if current != "running" {
+		if current == "success" || len(report.Questions) == 0 && (current != "running" || finishReason == nil) {
 			return nil
 		}
-		var cancellationRequested bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests WHERE run_id=?)`, id).Scan(&cancellationRequested); err != nil {
+		var previous fingerprintResult
+		if len(previousJSON) > 0 {
+			if err := json.Unmarshal(previousJSON, &previous); err != nil {
+				return err
+			}
+		}
+		var price fingerprintPrice
+		if err := json.Unmarshal(priceJSON, &price); err != nil {
 			return err
 		}
-		if cancellationRequested {
-			status, reason = "error", "模型指纹运行已取消。"
+		status, reason := "success", ""
+		if finishReason != nil {
+			reason = *finishReason
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,finished_at=CURRENT_TIMESTAMP(3)
-			WHERE id=? AND status=? AND accepted_instance=?`, status, reason, data, id, current, s.instanceID)
+		if expired {
+			reason = "模型指纹运行超时。"
+		} else if cancelled {
+			reason = "模型指纹运行已取消。"
+		}
+		if reason != "" {
+			status = "error"
+		}
+		questions := mergeFingerprintQuestions(previous.Questions, report.Questions, current != "running")
+		if current != "running" {
+			report = previous
+		} else if finishReason == nil || reason != "" {
+			report.Ranking, report.Calibration, report.RequestedRank, report.RequestedMatch = nil, "", 0, ""
+		}
+		report.Questions = questions
+		if reason == fingerprintInterrupted {
+			report.interrupt()
+		}
+		report.estimate(price)
+		payload, err := json.Marshal(report)
+		if err != nil {
+			return err
+		}
+		if current != "running" || finishReason == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=? WHERE id=? AND status=? AND accepted_instance=?`, payload, id, current, s.instanceID)
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,finished_at=CURRENT_TIMESTAMP(3)
+			WHERE id=? AND status=? AND accepted_instance=?`, status, reason, payload, id, current, s.instanceID)
 		if err != nil {
 			return err
 		}

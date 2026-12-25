@@ -20,12 +20,12 @@ func testFingerprintPackage() fingerprintPackage {
 }
 
 func testFingerprintResult() fingerprintResult {
-	input, output := int64(100), int64(30)
+	input, output, cached := int64(100), int64(30), int64(0)
 	return fingerprintResult{
 		Questions: []fingerprintQuestion{
-			{Sent: true, Completed: true, Parsed: 296, ReturnedModel: "gpt-5-mini", InputTokens: &input, OutputTokens: &output},
-			{Sent: true, Completed: true, Parsed: 310, InputTokens: &input, OutputTokens: &output},
-			{Sent: true, Completed: true, Parsed: 327, InputTokens: &input, OutputTokens: &output},
+			{Sent: true, Completed: true, Parsed: 296, ReturnedModel: "gpt-5-mini", InputTokens: &input, OutputTokens: &output, CachedTokens: &cached},
+			{Sent: true, Completed: true, Parsed: 310, InputTokens: &input, OutputTokens: &output, CachedTokens: &cached},
+			{Sent: true, Completed: true, Parsed: 327, InputTokens: &input, OutputTokens: &output, CachedTokens: &cached},
 		},
 		Ranking: []fingerprintCandidate{{ID: "two", Score: 4}, {ID: "one", Score: 2}},
 	}

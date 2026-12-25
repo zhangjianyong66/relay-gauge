@@ -112,6 +112,14 @@ func currentWorkbench(t *testing.T) string {
 }
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "fingerprint-score" {
+		runTestFingerprintScore()
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "fingerprint-verify" {
+		runTestFingerprintVerify()
+		return
+	}
 	code := m.Run()
 	if workbenchBuildDir != "" {
 		if err := os.RemoveAll(workbenchBuildDir); err != nil {
@@ -293,6 +301,7 @@ func spawnPreflightTestWorkbench(t *testing.T, binary, dir string) (string, func
 
 type testWorkbench struct {
 	baseURL string
+	logPath string
 	process *os.Process
 	done    <-chan struct{}
 	stop    func()
@@ -346,7 +355,7 @@ func launchTestWorkbench(t *testing.T, binary, dir string, env []string) testWor
 			t.Fatal(err)
 		}
 		if address := workbenchListeningAddress(output); address != "" {
-			return testWorkbench{baseURL: "http://" + address, process: cmd.Process, done: done, stop: stop}
+			return testWorkbench{baseURL: "http://" + address, logPath: logFile.Name(), process: cmd.Process, done: done, stop: stop}
 		}
 		select {
 		case <-done:

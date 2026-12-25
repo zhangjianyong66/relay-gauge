@@ -39,7 +39,8 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	statusResponse := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/model-fingerprint/status", nil), cookie)
 	var fingerprintStatus struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool                     `json:"enabled"`
+		Route   fingerprintRouteSnapshot `json:"current_route"`
 	}
 	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || fingerprintStatus.Enabled {
 		t.Fatalf("fingerprint did not default to disabled: %d %s", statusResponse.Code, statusResponse.Body.String())
@@ -87,9 +88,16 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	post(input, http.StatusBadRequest)
 	owner.fingerprintPackage = testFingerprintPackage()
 	owner.fingerprintPackage.Calibrated = true
-	statusResponse = callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/model-fingerprint/status", nil), cookie)
+	preview := fmt.Sprintf("/api/model-fingerprint/status?work_id=%d", work)
+	statusResponse = callWeb(handler, httptest.NewRequest(http.MethodGet, preview, nil), cookie)
 	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || !fingerprintStatus.Enabled {
 		t.Fatalf("enabled fingerprint status missing: %d %s", statusResponse.Code, statusResponse.Body.String())
+	}
+	if fingerprintStatus.Route.Mode != "direct" || fingerprintStatus.Route.NodeName != owner.nodeID || strings.Contains(statusResponse.Body.String(), "fixture-key") || strings.Contains(statusResponse.Body.String(), "history.example.test") {
+		t.Fatal("missing or unsafe current route preview")
+	}
+	if history, err := owner.fingerprintRunsForWork(work); err != nil || len(history) != 0 {
+		t.Fatal("preview submitted a run")
 	}
 	for _, extra := range []string{`"group_id":1`, `"base_url":"https://invalid.example"`, `"model":"gpt-5"`} {
 		post(strings.TrimSuffix(input, "}")+","+extra+"}", http.StatusBadRequest)
@@ -287,7 +295,20 @@ func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testin
 	if err := db.QueryRowContext(t.Context(), "SELECT error FROM model_fingerprint_runs WHERE id=?", id).Scan(&message); err != nil {
 		t.Fatal(err)
 	}
-	if message != "受理实例已停止，请求是否发出未知。" || calls.Load() != 1 {
+	if message != "受理实例已停止，请求是否已发出未知；不会重放。" || calls.Load() != 1 {
 		t.Fatalf("stopped run was replayed or misclassified: %q, runner calls %d", message, calls.Load())
+	}
+}
+
+func TestFingerprintResultFinalizesRequestedModelExplanation(t *testing.T) {
+	result := testFingerprintResult()
+	result.finalize(fingerprintTask{Model: "two", Package: fingerprintPackage{Version: "fixture-v1", Candidates: []string{"one", "two"}}}, nil)
+	if result.RequestedRank != 1 || result.RequestedMatch != "exact" {
+		t.Fatalf("missing exact requested-model explanation: %+v", result)
+	}
+	result = testFingerprintResult()
+	result.finalize(fingerprintTask{Model: "absent", Package: fingerprintPackage{Version: "fixture-v1", Candidates: []string{"one", "two"}}}, nil)
+	if result.RequestedRank != -1 || result.RequestedMatch != "not_in_reference" {
+		t.Fatalf("missing absent requested-model explanation: %+v", result)
 	}
 }
