@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -323,7 +324,7 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		t.Fatal("work histories not isolated")
 	}
 	checkFingerprintBoundaries(t, upstream, first, second, work)
-	checkFingerprintQueue(t, upstream, first, second, work, sameGroup, other)
+	checkFingerprintQueue(t, db, upstream, first, second, work, sameGroup, other)
 	beforeInterrupt := upstream.calls.Load()
 	for _, question := range []int{2, 1} {
 		started := make(chan struct{})
@@ -439,7 +440,7 @@ func waitFingerprintRequest(t *testing.T, started <-chan struct{}) {
 	}
 }
 
-func checkFingerprintQueue(t *testing.T, upstream *fingerprintUpstream, first, second fingerprintEntry, work, sameGroup, other int64) {
+func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstream, first, second fingerprintEntry, work, sameGroup, other int64) {
 	t.Helper()
 	before := upstream.calls.Load()
 	started := make(chan struct{})
@@ -460,6 +461,15 @@ func checkFingerprintQueue(t *testing.T, upstream *fingerprintUpstream, first, s
 	_, cancelled := first.wait(t, other, queued, "cancelled")
 	if len(cancelled.Questions) != 0 || len(cancelled.Ranking) != 0 || upstream.calls.Load()-before != 2 {
 		t.Fatal("queued cancellation initiated sampling")
+	}
+	expiring := second.submitRun(t, other, 34, 202)
+	first.wait(t, other, expiring, "queued")
+	if _, err := db.ExecContext(t.Context(), `UPDATE model_fingerprint_runs SET created_at=CURRENT_TIMESTAMP(3)-INTERVAL 5 MINUTE WHERE id=? AND status='queued'`, expiring); err != nil {
+		t.Fatal(err)
+	}
+	expired, result := first.wait(t, other, expiring, "error")
+	if expired.QueueMS != 300000 || !strings.Contains(valueOrEmpty(expired.Error), "排队超时") || len(result.Questions) != 0 || upstream.calls.Load()-before != 2 {
+		t.Fatal("queued run did not expire without sending")
 	}
 	frozen := second.submitRun(t, other, 33, 202)
 	first.wait(t, other, frozen, "queued")

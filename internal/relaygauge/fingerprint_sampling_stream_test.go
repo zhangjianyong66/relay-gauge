@@ -81,6 +81,27 @@ func fingerprintStreamTarget(write func(context.Context, int, io.Writer)) finger
 	}
 }
 
+func TestFingerprintSamplerHeartbeatCannotExtendTotalLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := fingerprintStreamTarget(func(ctx context.Context, sequence int, writer io.Writer) {
+			for range 7 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Second):
+					fmt.Fprint(writer, ": heartbeat\n\n")
+				}
+			}
+		})
+		recorder := &fingerprintTestRecorder{}
+		start := time.Now()
+		result := sampleFingerprint(t.Context(), target, recorder)
+		if result.Status != "timeout" || time.Since(start) != 5*time.Minute || len(recorder.questions) != 1 || !recorder.questions[0].Sent {
+			t.Fatalf("status=%s, duration=%s, records=%d", result.Status, time.Since(start), len(recorder.questions))
+		}
+	})
+}
+
 func TestFingerprintSamplerTimesOutOnlyAfterSixtySecondsWithoutStreamBytes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		target := fingerprintStreamTarget(func(ctx context.Context, sequence int, writer io.Writer) {
