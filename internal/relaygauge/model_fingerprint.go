@@ -56,6 +56,7 @@ type fingerprintTask struct {
 	Total      time.Duration
 	Idle       time.Duration
 	progress   func(fingerprintResult)
+	authorize  func(context.Context, int) error
 	ctx        context.Context
 	cancel     context.CancelFunc
 }
@@ -500,8 +501,54 @@ func (s *store) dispatchNextFingerprint() {
 	s.group.Go(func() { s.executeFingerprint(task) })
 }
 
+func (s *store) authorizeFingerprintSend(runContext context.Context, task fingerprintTask, number int) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := lockGenerationScheduler(ctx, tx); err != nil {
+			return err
+		}
+		var previous []byte
+		var cancelled, expired bool
+		if err := tx.QueryRowContext(ctx, `SELECT r.result_json,c.run_id IS NOT NULL,
+			TIMESTAMPDIFF(MICROSECOND,r.started_at,CURRENT_TIMESTAMP(3))>=r.total_timeout_ms*1000
+			FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
+			WHERE r.id=? AND r.accepted_instance=? AND r.status='running' FOR UPDATE`, task.ID, s.instanceID).
+			Scan(&previous, &cancelled, &expired); err != nil {
+			return err
+		}
+		if cancelled {
+			return context.Canceled
+		}
+		if expired {
+			return context.DeadlineExceeded
+		}
+		var result fingerprintResult
+		if len(previous) != 0 {
+			if err := json.Unmarshal(previous, &result); err != nil {
+				return err
+			}
+		}
+		if number != len(result.Questions)+1 || number > len(fingerprintChallenges) || number > 1 && !result.Questions[number-2].Completed {
+			return validationError("采样题次已失效。")
+		}
+		result.Questions = append(result.Questions, fingerprintQuestion{Number: number, Status: "in_flight"})
+		result.EstimateUSD = nil
+		payload, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		if err := runContext.Err(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=? WHERE id=?`, payload, task.ID)
+		return err
+	})
+}
+
 func (s *store) executeFingerprint(task fingerprintTask) {
 	ctx := task.ctx
+	task.authorize = func(runContext context.Context, number int) error {
+		return s.authorizeFingerprintSend(runContext, task, number)
+	}
 	task.progress = func(result fingerprintResult) {
 		data, err := json.Marshal(result)
 		if err == nil {
@@ -559,6 +606,10 @@ func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOn
 			continue
 		}
 		stored := &previous[number-1]
+		if !usageOnly && stored.Status == "in_flight" {
+			*stored = question
+			continue
+		}
 		if !usageOnly && !stored.Completed && question.Sent {
 			stored.Status, stored.Completed, stored.Sent = question.Status, question.Completed, true
 			stored.Parsed, stored.Scoring, stored.DurationMS = question.Parsed, question.Scoring, question.DurationMS

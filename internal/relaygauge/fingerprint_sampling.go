@@ -38,8 +38,9 @@ type fingerprintSampleTarget struct {
 	Cost            codexRequestCostSnapshot
 	PriceCapturedAt time.Time
 	Validate        func() error
+	Authorize       func(context.Context, int) error
 	TotalTimeout    time.Duration
-	QuestionTimeout time.Duration
+	IdleTimeout     time.Duration
 }
 
 type fingerprintRequest func(context.Context, fingerprintSampleTarget, fingerprintChallenge) (openai.Completion, error)
@@ -93,7 +94,7 @@ func sampleFingerprint(ctx context.Context, target fingerprintSampleTarget, reco
 }
 
 func requestFingerprintChallenge(ctx context.Context, target fingerprintSampleTarget, challenge fingerprintChallenge) (openai.Completion, error) {
-	idle := target.QuestionTimeout
+	idle := target.IdleTimeout
 	if idle <= 0 {
 		idle = fingerprintIdleTimeout
 	}
@@ -146,6 +147,17 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 			appendFingerprintRecord(&result, recorder, record)
 			result.Status = record.Status
 			break
+		}
+		if target.Authorize != nil {
+			if err := target.Authorize(runContext, record.Sequence); err != nil {
+				record.Status, record.Error = "target_invalid", "未取得采样授权。"
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					record.Status, record.Error = fingerprintContextStatus(err)
+				}
+				appendFingerprintRecord(&result, recorder, record)
+				result.Status = record.Status
+				break
+			}
 		}
 		record.Sent = true
 		completion, err := request(runContext, target, challenge)

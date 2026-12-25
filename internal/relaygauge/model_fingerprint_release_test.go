@@ -178,6 +178,45 @@ func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
 	}
 }
 
+func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	pkg := releaseFixture(t, "cancel")
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writer.WriteHeader(http.StatusBadRequest)
+	}))
+	defer upstream.Close()
+	saved, err := owner.saveStation(StationInput{Name: "fixture", BaseURL: upstream.URL, Groups: []GroupInput{{Name: "one", Model: "gpt-5-mini", APIKey: "fixture-key"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "direct")
+	owner.fingerprintPackage = testFingerprintPackage()
+	owner.fingerprintRunner = func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		checks := 0
+		runner := configuredFingerprintRunnerWithPreflight(pkg.Directory, pkg.Digest, func(task fingerprintTask) error {
+			if err := owner.validateFingerprintTask(task); err != nil {
+				return err
+			}
+			checks++
+			if checks == 2 {
+				return peer.cancelFingerprintRun(work, task.ID)
+			}
+			return nil
+		})
+		return runner(context.WithoutCancel(ctx), task)
+	}
+	if _, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710003"); err != nil {
+		t.Fatal(err)
+	}
+	_, result := fingerprintHistoryAt(t, peer, work, "cancelled")
+	if calls.Load() != 0 || len(result.Questions) != 1 || result.Questions[0].Sent || result.Questions[0].Status != "cancelled" {
+		t.Fatal("peer cancellation committed before send but sampling proceeded")
+	}
+}
+
 func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 	for _, event := range []string{"tamper", "revoke", "disable", "switch"} {
 		t.Run(event, func(t *testing.T) {

@@ -31,13 +31,14 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 		}
 		var completions []openai.Completion
 		target := fingerprintSampleTarget{
-			BaseURL:         task.BaseURL,
-			Model:           task.Model,
-			APIKey:          task.APIKey,
-			Transport:       transport,
-			Cost:            fingerprintCostSnapshot(task.Price),
-			TotalTimeout:    task.Total,
-			QuestionTimeout: task.Idle,
+			BaseURL:      task.BaseURL,
+			Model:        task.Model,
+			APIKey:       task.APIKey,
+			Transport:    transport,
+			Cost:         fingerprintCostSnapshot(task.Price),
+			TotalTimeout: task.Total,
+			IdleTimeout:  task.Idle,
+			Authorize:    task.authorize,
 		}
 		target.Validate = func() error {
 			if err := dubiaspackage.Verify(packageDir, packageDigest, false); err != nil {
