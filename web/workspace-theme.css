@@ -2027,7 +2027,10 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 .preview-model-title { color:var(--dark-green); font-size:clamp(1.35rem, 3vw, 1.8rem); font-weight:800; overflow-wrap:anywhere; }
 .preview-fingerprint { border-top:1px solid var(--line); padding:12px 0; }
 .preview-fingerprint summary { cursor:pointer; font-weight:700; color:var(--dark-green); }
-.preview-fingerprint-body { display:grid; gap:10px; padding-top:12px; }
+.preview-fingerprint-body { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding-top:12px; overflow-wrap:anywhere; }
+.preview-fingerprint-history button { white-space:normal; max-width:100%; height:auto; text-align:left; }
+.preview-fingerprint-question { border-top:1px solid var(--line); padding-top:10px; font-size:.88rem; }
+.preview-fingerprint-result details { margin:10px 0; }
 .preview-fingerprint-warning { margin:0; padding:10px 12px; border-radius:8px; background:#fff7e6; color:#754b13; line-height:1.5; }
 .preview-fingerprint-snapshot { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 16px; margin:0; }
 .preview-fingerprint-snapshot div { min-width:0; }
@@ -2040,7 +2043,12 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 .preview-fingerprint-result p { margin:0 0 8px; }
 .preview-fingerprint-ranking { display:grid; gap:5px; margin:0; padding-left:22px; }
 .preview-fingerprint-ranking li { display:flex; justify-content:space-between; gap:12px; }
-@media(max-width:560px) { .preview-fingerprint-snapshot { grid-template-columns:1fr; } .preview-fingerprint-ranking li { display:block; } }
+@media(max-width:560px) {
+  .preview-modal .modal-header { flex-direction:column; align-items:stretch; }
+  .preview-navigation { justify-content:flex-start; }
+  .preview-fingerprint-snapshot { grid-template-columns:1fr; }
+  .preview-fingerprint-ranking li { flex-direction:column; gap:2px; }
+}
 
 /* 站点共享出口：详情与对应模型行相邻，未配置模型的站点单列。 */
 .eg-controls, .eg-footer, .eg-other { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

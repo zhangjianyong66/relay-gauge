@@ -80,33 +80,8 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 		if scoreErr != nil {
 			return result, scoreErr
 		}
-		if scored.Status != "scored" {
-			return result, errors.New("模型指纹回答不可评分。")
-		}
-		result.Ranking = make([]fingerprintCandidate, len(scored.Candidates))
-		metadata := make(map[string]fingerprintCandidateMetadata, len(task.Package.Metadata))
-		for _, candidate := range task.Package.Metadata {
-			metadata[candidate.ID] = candidate
-		}
-		for index, candidate := range scored.Candidates {
-			item := metadata[candidate.Model]
-			result.Ranking[index] = fingerprintCandidate{ID: candidate.Model, DisplayName: item.DisplayName, Family: item.Family, FamilyName: item.FamilyName, Rank: index + 1, Score: candidate.Score, Probability: candidate.Probability}
-		}
-		result.RequestedRank = -1
-		for index, candidate := range result.Ranking {
-			if candidate.ID == task.Model {
-				result.RequestedRank = index + 1
-				result.RequestedMatch = "exact"
-				break
-			}
-		}
-		if result.RequestedRank < 0 {
-			result.RequestedMatch = "not_in_reference"
-		}
-		if scored.ProbabilityStatus == "reference_calibrated" {
-			result.Calibration = "calibrated"
-		}
-		return result, nil
+		err = result.applyScore(task.Package, scored)
+		return result, err
 	}
 }
 

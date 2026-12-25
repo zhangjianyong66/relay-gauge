@@ -49,6 +49,153 @@ def intercept(route):
     return route.fulfill(json={"code": 0, "data": data[path]})
 
 
+def check_fingerprint(context, width):
+    page = context.new_page()
+    page.set_default_timeout(5000)
+    page.set_viewport_size({"width": width, "height": 800})
+    group = dict(id=9, name="旁证组", model="gpt-5-mini", multiplier=1)
+    works = [dict(id=number, station_id=7, station_name="验收站", group_id=9, group_name=group["name"],
+                  status="success", model=model, created_at=f"2026-01-01T00:00:0{number}Z")
+             for number, model in [(8, group["model"]), (7, "gpt-5-nano")]]
+    history = []
+    submitted = []
+    judgments = []
+    held = []
+    delay = False
+
+    def complete(record, leader):
+        ranking = [dict(id=name, score=5-index, rank=index+1, probability=probability)
+                   for index, (name, probability) in enumerate([(leader, .4), ("beta", .3), ("gamma", .2), (group["model"], .1)])]
+        questions = [dict(number=index+1, completed=True, sent=True, status="completed", parsed=count,
+                          minimum_count=minimum, expected_count=expected, input_tokens=100, cached_tokens=0,
+                          output_tokens=30, total_tokens=130, estimate_usd="0.001", duration_ms=400)
+                     for index, (count, minimum, expected) in enumerate([(296, 163, 296), (310, 172, 311), (327, 180, 327)])]
+        record.update(status="success", result=dict(questions=questions, estimate_usd="0.003", ranking=ranking,
+                      requested_rank=4, requested_match="exact", candidate_count=4, calibration="calibrated"))
+
+    def fixture(route):
+        request = route.request
+        path = request.url[len(BASE):]
+        if path == "api/state":
+            return route.fulfill(json=dict(stations=[dict(id=7, name="验收站", groups=[group])], runs=works,
+                                           detection_conclusions=[], prompt="合成题"))
+        if path.startswith("api/group-rankings?"):
+            return route.fulfill(json=dict(groups=[], models=[]))
+        if path.endswith("/preview"):
+            return route.fulfill(content_type="text/html", body="<p>作品</p>")
+        if path.endswith("/judgment"):
+            work = next(item for item in works if item["id"] == int(path.split("/")[2]))
+            work.update(judgment=request.post_data_json["judgment"])
+            judgments.append((work["id"], work["judgment"]))
+            return route.fulfill(json=work)
+        if path == "api/model-fingerprint/status":
+            return route.fulfill(json=dict(enabled=True))
+        if path == "api/model-fingerprint/runs":
+            data = request.post_data_json
+            assert data["work_id"] == 8
+            submitted.append(data["submission_id"])
+            number = 41 + len(history)
+            history.append(dict(id=number, work_id=8, model=group["model"], status="running",
+                                package_version=f"fixture-{number}", source_route=dict(mode="direct"),
+                                sampling_route=dict(mode="proxy", name="sample"), parameters=dict(protocol="responses",
+                                reasoning_effort="low", store=False, stream=True, max_output_tokens=4096, question_set_sha256="a"*64)))
+            return route.fulfill(status=202, json=dict(id=number))
+        if path == "api/model-fingerprint/runs/41/cancel":
+            assert request.post_data_json["work_id"] == 8
+            history[-1].update(status="error", error="模型指纹运行已取消。")
+            return route.fulfill(status=202, json=dict(id=41))
+        if path.startswith("api/model-fingerprint/runs?work_id="):
+            if delay and path.endswith("=8"):
+                held.append(route)
+                return
+            return route.fulfill(json=history if path.endswith("=8") else [])
+        return route.fallback()
+
+    page.route(BASE + "api/**", fixture)
+    find = page.locator
+    details = find("#preview-fingerprint-details")
+    summary = details.locator("summary").first
+    result = find("#preview-fingerprint-result")
+    start = find("#preview-fingerprint-start")
+    choices = find("#preview-fingerprint-history button")
+
+    def opened(model):
+        find("#preview-title").filter(has_text=model).wait_for()
+        assert not details.evaluate("node => node.open")
+
+    page.goto(BASE)
+    if width <= 760:
+        find("#menu").click()
+    find('[data-page="groups"]').click()
+    find(".history-latest-open").first.click()
+    opened(group["model"])
+    summary.click()
+    assert "最多 3 次额外请求" in details.inner_text() and "费用" in details.inner_text()
+    find("#preview-next").click()
+    opened("gpt-5-nano")
+    find("#preview-previous").click()
+    opened(group["model"])
+    summary.click()
+    if width == 1366:
+        find("#preview-pass").click()
+        opened("gpt-5-nano")
+        find("#preview-fail").click()
+        find('#preview-fail[aria-pressed="true"]').wait_for()
+        assert judgments == [(8, "pass"), (7, "fail")] and not submitted
+        works[0].pop("judgment")
+        works[1].pop("judgment")
+        judgments.clear()
+        page.reload()
+        find('[data-page="groups"]').click()
+        find(".history-latest-open").first.click()
+        opened(group["model"])
+        summary.click()
+    assert not submitted
+    start.click()
+    find("#preview-fingerprint-cancel").click()
+    result.get_by_text("模型指纹运行已取消。").wait_for()
+    assert start.inner_text() == "再次发起旁证"
+    start.click()
+    choices.nth(1).wait_for()
+    delay = True
+    with page.expect_request(BASE + "api/model-fingerprint/runs?work_id=8"):
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    find("#preview-pass").click()
+    opened("gpt-5-nano")
+    assert held
+    delay = False
+    complete(history[-1], "alpha")
+    find("#preview-fail").focus()
+    for pending in held:
+        pending.fulfill(json=history)
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    opened("gpt-5-nano")
+    assert judgments == [(8, "pass")] and find("#preview-fail").evaluate("node => node === document.activeElement")
+    assert "待判断" in find("#preview-judgment").inner_text()
+    find("#preview-previous").click()
+    opened(group["model"])
+    summary.click()
+    result.get_by_text("第 1 名 · alpha", exact=True).wait_for()
+    start.click()
+    choices.nth(2).wait_for()
+    complete(history[-1], "delta")
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    result.get_by_text("第 1 名 · delta", exact=True).wait_for()
+    assert "alpha" in choices.nth(1).inner_text() and "delta" in choices.nth(2).inner_text()
+    choices.nth(1).click()
+    assert "alpha" in result.inner_text() and "fixture-42" in result.inner_text()
+    assert "第 4 名" in result.inner_text() and "%" not in result.inner_text()
+    warning = find(".preview-fingerprint-warning")
+    assert "原作品来源" in warning.inner_text()
+    assert warning.bounding_box()["y"] < result.locator("strong").first.bounding_box()["y"]
+    result.locator("summary").click()
+    assert "40.00%" in result.inner_text() and "0.003 USD" in result.inner_text()
+    assert find("#preview-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
+    assert len(set(submitted)) == len(submitted) == 3 and judgments == [(8, "pass")]
+    page.close()
+    print(f"模型指纹旁证模拟 API 评审通过：{width}px")
+
+
 def check_request_stalls(context):
     page = context.new_page()
     page.clock.set_fixed_time("2026-12-21T12:00:00Z")
@@ -167,5 +314,7 @@ with TemporaryDirectory() as tmp, sync_playwright() as pw:
     assert sum(calls.values()) == 8, calls
     assert send("close", session=session)["ok"]
     check_request_stalls(context)
+    for viewport in (1366, 390, 320):
+        check_fingerprint(context, viewport)
     context.close()
     print("工作台、正式 ZIP、模拟分组读取、任务内去重、503 重试和 429 冷却通过")

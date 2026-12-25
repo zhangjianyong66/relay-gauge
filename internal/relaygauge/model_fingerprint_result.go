@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"math/big"
+
+	"relaygauge/internal/fingerprint"
 )
 
 type fingerprintPrice struct {
@@ -57,6 +59,37 @@ type fingerprintResult struct {
 	RequestedRank  int                    `json:"requested_rank,omitempty"`
 	RequestedMatch string                 `json:"requested_match,omitempty"`
 	PackageVersion string                 `json:"package_version"`
+}
+
+var (
+	errFingerprintShape        = errors.New("数字序列形态与参考样本不符。")
+	errFingerprintInsufficient = errors.New("有效回答不足，无法评分。")
+	errFingerprintScore        = errors.New("模型指纹评分失败。")
+)
+
+func (result *fingerprintResult) applyScore(pack fingerprintPackage, scored fingerprint.Response) error {
+	switch scored.Status {
+	case "not_model":
+		return errFingerprintShape
+	case "insufficient", "unscorable":
+		return errFingerprintInsufficient
+	case "scored":
+	default:
+		return errFingerprintScore
+	}
+	metadata := make(map[string]fingerprintCandidateMetadata, len(pack.Metadata))
+	for _, candidate := range pack.Metadata {
+		metadata[candidate.ID] = candidate
+	}
+	result.Ranking = make([]fingerprintCandidate, len(scored.Candidates))
+	for index, candidate := range scored.Candidates {
+		item := metadata[candidate.Model]
+		result.Ranking[index] = fingerprintCandidate{
+			ID: candidate.Model, DisplayName: item.DisplayName, Family: item.Family, FamilyName: item.FamilyName,
+			Rank: index + 1, Score: candidate.Score, Probability: candidate.Probability,
+		}
+	}
+	return nil
 }
 
 func (result *fingerprintResult) estimate(price fingerprintPrice) {
@@ -131,6 +164,18 @@ func (result *fingerprintResult) finalize(task fingerprintTask, runErr error) st
 		result.PackageVersion = task.Package.Version
 	}
 	result.estimate(task.Price)
+	for index := range result.Questions {
+		if index < len(fingerprintChallenges) {
+			question := &result.Questions[index]
+			question.ExpectedCount = fingerprintChallenges[index].ExpectedCount
+			question.MinimumCount = minimumFingerprintNumbers(question.ExpectedCount)
+		}
+	}
+	if reason := result.failure(task.Package, runErr); reason != "" {
+		result.Ranking = nil
+		result.RequestedRank, result.RequestedMatch, result.Calibration = 0, "", ""
+		return reason
+	}
 	result.RequestedRank = -1
 	result.RequestedMatch = "not_in_reference"
 	for index, candidate := range result.Ranking {
@@ -140,16 +185,12 @@ func (result *fingerprintResult) finalize(task fingerprintTask, runErr error) st
 			break
 		}
 	}
-	result.Calibration = ""
-	reason := result.failure(task.Package, runErr)
-	if reason != "" {
-		result.Ranking = nil
-	} else if task.Package.Calibrated {
+	if task.Package.Calibrated {
 		result.Calibration = "calibrated"
 	} else {
 		result.Calibration = "unavailable"
 	}
-	return reason
+	return ""
 }
 
 func (result fingerprintResult) failure(pack fingerprintPackage, runErr error) string {
@@ -158,26 +199,42 @@ func (result fingerprintResult) failure(pack fingerprintPackage, runErr error) s
 		return "模型指纹运行超时。"
 	case errors.Is(runErr, context.Canceled):
 		return "模型指纹运行中断。"
-	case runErr != nil:
-		return "模型指纹执行器失败。"
-	}
-	if len(result.Questions) != len(fingerprintChallenges) {
-		return "模型指纹题目未完成。"
+	case runErr == errFingerprintShape, runErr == errFingerprintInsufficient, runErr == errFingerprintScore:
+		return runErr.Error()
 	}
 	var model string
-	for index, question := range result.Questions {
-		minimum := question.MinimumCount
-		if minimum <= 0 {
-			minimum = minimumFingerprintNumbers(fingerprintChallenges[index].ExpectedCount)
-		}
-		if !question.Sent || !question.Completed || question.Parsed < minimum {
-			return "模型指纹回答未达到评分要求。"
-		}
+	for _, question := range result.Questions {
 		if question.ReturnedModel != "" {
 			if model != "" && question.ReturnedModel != model {
 				return "响应模型不一致。"
 			}
 			model = question.ReturnedModel
+		}
+		switch question.Status {
+		case "response_model_mismatch":
+			return "响应模型不一致。"
+		case "empty_answer":
+			return "缺答或没有有效整数。"
+		case "insufficient_numbers":
+			return "有效数字不足。"
+		case "target_invalid":
+			return "冻结采样目标失效。"
+		case "timeout", "cancelled", "response_incomplete", "invalid_response", "unsupported_protocol", "response_too_large", "request_failed":
+			if question.FailureKind == "idle_timeout" || question.FailureKind == "timeout" {
+				return "Responses 请求超时。"
+			}
+			return safeFingerprintError(question.Status, question.FailureKind)
+		}
+	}
+	if runErr != nil {
+		return "模型指纹执行器失败。"
+	}
+	if len(result.Questions) != len(fingerprintChallenges) {
+		return "模型指纹题目未完成。"
+	}
+	for _, question := range result.Questions {
+		if !question.Sent || !question.Completed || question.Parsed < question.MinimumCount {
+			return "模型指纹回答未达到评分要求。"
 		}
 	}
 	if !result.validRanking(pack) {

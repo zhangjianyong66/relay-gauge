@@ -1779,6 +1779,107 @@ test("分组缩略图仅加载可见作品，并为连续刷新保留连接", as
   assert.equal(frames[3].src, undefined);
 });
 
+function savedFingerprint(id = 41) {
+  return {
+    id, work_id: 8, status: "success", model: primary.model, package_version: "fixture-" + id,
+    source_route: { mode: "direct", node_name: "original" }, sampling_route: { mode: "proxy", name: "sample" },
+    parameters: { protocol: "responses", reasoning_effort: "low", stream: true, store: false, max_output_tokens: 4096 },
+    result: {
+      calibration: "calibrated", candidate_count: 4, requested_match: "exact", requested_rank: 4,
+      ranking: ["alpha", "beta", "gamma", primary.model].map((name, index) => ({
+        id: name, rank: index + 1, score: [4.0000002, 4.0000001, 2, 1][index], probability: [0.4, 0.3, 0.2, 0.1][index],
+      })),
+      questions: [296, 310, 327].map((parsed, index) => ({
+        sent: true, completed: true, status: "completed", parsed, minimum_count: [163, 172, 180][index],
+        returned_model: index ? "other" : "", input_tokens: 100, output_tokens: 32, cached_tokens: 0, duration_ms: 500,
+      })),
+    },
+  };
+}
+
+async function fingerprintPreview(history) {
+  const page = await generationPage([run(8, primary), run(7, primary)]);
+  const original = page.context.fetch;
+  page.context.fetch = async (path, options) => path === "/api/model-fingerprint/runs?work_id=8"
+    ? Response.json(history) : original(path, options);
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(8).preview.click();
+  await settle();
+  return page;
+}
+
+test("旁证保留未舍入排名与前三外原名位置，明细只用全库校准概率", async () => {
+  const record = savedFingerprint();
+  const page = await fingerprintPreview([record]);
+  const result = page.node("preview-fingerprint-result");
+  assert.match(result.textContent, /分数不是百分比.*alpha.*4\.0000002.*beta.*4\.0000001.*gamma.*第 4 名.*gpt-5-nano/);
+  assert.match(result.querySelector("details").textContent, /全库.*40\.00%.*10\.00%/);
+  const uncalibrated = savedFingerprint();
+  uncalibrated.result.calibration = "unavailable";
+  uncalibrated.result.requested_match = "not_in_reference";
+  uncalibrated.result.requested_rank = -1;
+  uncalibrated.result.ranking[3].id += "-alias";
+  uncalibrated.result.ranking.forEach(item => delete item.probability);
+  const other = await fingerprintPreview([uncalibrated]);
+  const text = other.node("preview-fingerprint-result").textContent;
+  assert.match(text, /请求模型未收录.*无适用校准/);
+  assert.doesNotMatch(text, /%|alias/);
+});
+
+test("旁证失败仍显示两次路线、请求设置、逐题事实及未知费用，不给部分排名", async () => {
+  const record = savedFingerprint();
+  record.status = "error";
+  record.error = "有效数字不足。";
+  record.result.questions.pop();
+  record.result.questions[0].estimate_usd = "0.001";
+  Object.assign(record.result.questions[1], { completed: false, status: "insufficient_numbers", parsed: 171, output_tokens: null });
+  const page = await fingerprintPreview([record]);
+  const text = page.node("preview-fingerprint-result").textContent;
+  for (const label of ["有效数字不足", "请求 2 次", "成功 1 次", "估算费用合计：未知", "作品路线：直连", "采样路线：代理 sample", "store=false", "响应模型：未返回", "0.001 USD", "解析 171", "最低 172", "输出 未知", "不能据此判定换模"]) assert.ok(text.includes(label), label);
+  assert.doesNotMatch(text, /alpha|%|第 1 名/);
+});
+
+test("旁证历史分别显示不同首位，回看旧包不替换最新运行操作", async () => {
+  const first = savedFingerprint();
+  const second = savedFingerprint(53);
+  second.result.ranking[0].id = "delta";
+  const history = [first, second, { id: 55, work_id: 8, status: "running" }];
+  const page = await fingerprintPreview(history);
+  const choices = page.node("preview-fingerprint-history");
+  assert.match(choices.textContent, /第 1 次.*alpha.*第 2 次.*delta/);
+  choices.children[0].click();
+  assert.equal(page.node("preview-fingerprint-start").disabled, true);
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, false);
+  history[2].status = "error";
+  await page.refresh([run(8, primary), run(7, primary)]);
+  assert.equal(page.node("preview-fingerprint-package").textContent, "fixture-41");
+  assert.equal(page.node("preview-fingerprint-start").textContent, "再次发起旁证");
+  assert.equal(page.fingerprintSubmissions.length, 0);
+});
+
+test("旁证迟到提交不覆盖另一作品或触发另一作品重读", async () => {
+  const page = await fingerprintPreview([]);
+  const original = page.context.fetch;
+  const late = deferred();
+  let reads = 0;
+  page.context.fetch = (path, options) => {
+    if (path === "/api/model-fingerprint/runs") return late.promise;
+    if (path.endsWith("?work_id=7")) reads++;
+    return original(path, options);
+  };
+  page.node("preview-fingerprint-start").click();
+  page.node("preview-next").click();
+  await settle();
+  late.resolve(Response.json({ id: 77 }, { status: 202 }));
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(page.node("preview-fingerprint-message").hidden, true);
+  assert.equal(page.node("preview-fingerprint-details").open, false);
+  assert.equal(page.node("single-preview").src, "/api/runs/7/preview");
+});
+
 test("作品预览旁证默认只读历史，明确点击后才提交", async () => {
   const current = run(8, primary);
   const page = await generationPage([current], [primary]);

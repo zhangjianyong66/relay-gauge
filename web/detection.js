@@ -19,10 +19,8 @@
   const fingerprintHistory = byId("preview-fingerprint-history");
   const fingerprintResult = byId("preview-fingerprint-result");
   const savingReviews = new Set();
-  const fingerprintRuns = new Map();
   let fingerprintReadNumber = 0;
   let fingerprintTimer;
-  let fingerprintSubmission;
   let currentReview;
 
   function setMessage(label = "", error = false) {
@@ -58,14 +56,9 @@
     return `${Math.max(0, ((finished - started) / 1000)).toFixed(1)} 秒`;
   }
 
-  function fingerprintRouteLabel(run) {
-    if (!run?.sampling_route) return "提交时冻结";
-    const route = typeof run.sampling_route === "string" ? (() => {
-      try { return JSON.parse(run.sampling_route); } catch { return {}; }
-    })() : run.sampling_route;
-    if (route.mode === "direct") return "直连（本轮冻结）";
-    if (route.name) return `${route.name}（本轮冻结）`;
-    return "代理路线（本轮冻结）";
+  function fingerprintRouteLabel(route) {
+    const mode = route?.mode === "direct" ? "直连" : route?.mode === "proxy" ? "代理 " + (route.name || "未采集") : "未采集";
+    return route?.node_name ? mode + " · 节点 " + route.node_name : mode;
   }
 
   function fingerprintResultData(run) {
@@ -80,60 +73,83 @@
     if (!run) return;
     const result = fingerprintResultData(run);
     const questions = Array.isArray(result?.questions) ? result.questions : [];
+    const success = questions.filter(question => question.completed).length;
+    const sent = questions.filter(question => question.sent).length;
+    const unknown = run.error?.includes("是否发出未知");
     if (run.status === "queued") {
       fingerprintResult.append(element("p", "", "正在等待旁证执行槽…"));
-      return;
+    } else if (run.status === "running") {
+      const progress = questions.length < 3 ? "正在采样第 " + (questions.length + 1) + "/3 题" : "正在处理采样结果";
+      fingerprintResult.append(element("p", "", progress));
+    } else if (run.status === "success") {
+      renderRanking(result);
+    } else {
+      fingerprintResult.append(element("strong", "", run.error || "本轮未得到排名。"));
     }
-    if (run.status === "running") {
-      const currentQuestion = Math.min(questions.length + 1, 3);
-      fingerprintResult.append(element("p", "", `正在采样第 ${currentQuestion}/3 题 · 已完成 ${questions.length}/3 · 用时 ${fingerprintElapsed(run)}`));
-      if (questions.length) {
-        fingerprintResult.append(element("p", "field-note", fingerprintQuestionFacts(questions)));
-      }
-      return;
+    const settings = run.parameters;
+    const cost = unknown || result?.estimate_usd == null ? "未知" : result.estimate_usd + " USD";
+    fingerprintResult.append(
+      element("p", "", (unknown ? "请求次数未知，已记录 " : "请求 ") + sent + " 次 · 成功 " + success + " 次 · 用时 " + fingerprintElapsed(run)),
+      element("p", "", "估算费用合计：" + cost + "（非账单，失败或取消仍可能计费）"),
+      element("p", "field-note", "作品路线：" + fingerprintRouteLabel(run.source_route) + "；本轮采样路线：" + fingerprintRouteLabel(run.sampling_route)),
+      element("p", "field-note", "本轮请求模型：" + (run.model || "未采集") + " · 发布包：" + (run.package_version || "未采集") + " · 价格版本：" + (run.price?.version || "未知") + " · 分组倍率：" + (run.price?.multiplier ?? "未知")),
+    );
+    if (settings) {
+      fingerprintResult.append(element("p", "field-note", [settings.protocol, "reasoning.effort=" + settings.reasoning_effort,
+        "max_output_tokens=" + settings.max_output_tokens, "stream=" + settings.stream, "store=" + settings.store].join(" · ")));
+      if (settings.question_set_sha256) fingerprintResult.append(element("p", "field-note", "题集 SHA-256：" + settings.question_set_sha256));
     }
-    if (run.status !== "success") {
-      fingerprintResult.append(element("p", "", run.error || "本轮未得到排名。"));
-      if (questions.length) {
-        fingerprintResult.append(element("p", "field-note", `已记录 ${questions.filter((question) => question.completed).length}/3 题 · 用时 ${fingerprintElapsed(run)}`));
-        fingerprintResult.append(element("p", "field-note", fingerprintQuestionFacts(questions)));
-      }
-      return;
-    }
-    if (!result?.ranking?.length) {
-      fingerprintResult.append(element("p", "", "本轮未得到排名。"));
-      return;
-    }
-    const candidateCount = Number(result.candidate_count);
-    const candidateLabel = Number.isFinite(candidateCount) && candidateCount > 0 ? ` · 参考库 ${candidateCount} 个候选` : "";
-    const headline = element("p", "", `有效回答 ${questions.filter((question) => question.completed).length || 0}/3 · 用时 ${fingerprintElapsed(run)}${candidateLabel}`);
-    const match = result.requested_match === "exact"
-      ? `请求模型在本轮排名第 ${result.requested_rank}`
-      : "请求模型未收录于参考库，无法映射名次";
-    const explanation = element("p", "field-note", `${match}。排名只比较库内候选，不能证明模型身份；分数不是百分比。`);
-    const ranking = element("ol", "preview-fingerprint-ranking");
-    for (const candidate of result.ranking.slice(0, 3)) {
-      const item = element("li");
-      const label = candidate.display_name && candidate.display_name !== candidate.id
-        ? `${candidate.display_name}（${candidate.id}）`
-        : candidate.id;
-      item.append(element("span", "", `第 ${candidate.rank || ranking.children.length + 1} 名 · ${label}`), element("strong", "", Number(candidate.score).toPrecision(6)));
-      ranking.append(item);
-    }
-    fingerprintResult.append(headline, explanation, ranking);
-    const facts = element("p", "field-note", fingerprintQuestionFacts(questions));
-    if (questions.length) fingerprintResult.append(facts);
-    if (result.calibration === "calibrated") {
-      fingerprintResult.append(element("p", "field-note", "参考库内概率仅在已校准版本中展示；分数不是概率。"));
+    if (run.total_timeout_ms) fingerprintResult.append(element("p", "field-note", "排队 / 执行 / 无流时限（ms）：" + [run.queue_timeout_ms, run.total_timeout_ms, run.idle_timeout_ms].join(" / ")));
+    for (const [index, question] of questions.entries()) {
+      fingerprintResult.append(fingerprintQuestionFacts(question, index, run.model));
     }
   }
 
-  function fingerprintQuestionFacts(questions) {
-    return questions.map((question, index) => {
-      const responseModel = question.returned_model || "未返回响应模型";
-      const cost = question.estimate_usd ? ` · ${question.estimate_usd} USD` : "";
-      return `第 ${index + 1} 题：${question.parsed ?? 0} 个有效整数 · ${question.duration_ms ?? 0} ms · ${responseModel}${cost}`;
-    }).join("；");
+  function renderRanking(result) {
+    const ranking = result?.ranking;
+    if (!ranking?.length || ranking.length !== result.candidate_count) {
+      fingerprintResult.append(element("p", "", "本轮未得到完整排名。"));
+      return;
+    }
+    const requested = result.requested_match === "exact" ? result.requested_rank : -1;
+    const match = requested > 0 ? "请求模型在本轮排名第 " + requested + " 名" : "请求模型未收录于参考库";
+    fingerprintResult.append(element("p", "", match + "。参考库 " + ranking.length + " 个候选，原始分数越高排名越靠前，分数不是百分比，也不是概率。"));
+    const list = element("ol", "preview-fingerprint-ranking");
+    const probabilities = element("details");
+    probabilities.append(element("summary", "", "参考库内概率（按全库分配，不对前三重算）"));
+    const calibrated = result.calibration === "calibrated" && ranking.every(({ probability }) =>
+      Number.isFinite(probability) && probability >= 0 && probability <= 1) &&
+      Math.abs(ranking.reduce((sum, candidate) => sum + candidate.probability, 0) - 1) <= 1e-9;
+    ranking.forEach((candidate, index) => {
+      const rank = index + 1;
+      if (rank > 3 && rank !== requested) return;
+      const item = element("li");
+      const label = candidate.display_name && candidate.display_name !== candidate.id
+        ? candidate.display_name + "（" + candidate.id + "）" : candidate.id;
+      const name = "第 " + rank + " 名 · " + label + (rank === requested ? " · 请求模型" : "");
+      item.append(element("span", "", name), element("strong", "", String(candidate.score)));
+      list.append(item);
+      if (calibrated) probabilities.append(element("p", "", name + "：" + (candidate.probability * 100).toFixed(2) + "%"));
+    });
+    fingerprintResult.append(list, calibrated ? probabilities : element("p", "field-note", result.calibration === "unavailable"
+      ? "无适用校准：本版本仅提供候选排序。" : "无适用校准：缺少有效的全库校准记录。"));
+  }
+
+  function fingerprintQuestionFacts(question, index, model) {
+    const facts = element("div", "preview-fingerprint-question");
+    const status = { completed: "成功", empty_answer: "缺答或无有效整数", insufficient_numbers: "数字不足",
+      response_model_mismatch: "响应模型不一致", cancelled: "已取消", timeout: "超时", request_failed: "请求失败" };
+    const differs = question.returned_model && question.returned_model !== model;
+    const cost = question.estimate_usd == null ? "未知" : question.estimate_usd + " USD";
+    const parsed = question.completed || ["insufficient_numbers", "empty_answer"].includes(question.status) || question.parsed > 0;
+    facts.append(
+      element("strong", "", "第 " + (question.number || index + 1) + " 题 · " + (question.sent === false ? "未发送 · " : "") + (status[question.status] || question.error || (question.completed ? "成功" : "未完成"))),
+      element("p", "", "响应模型：" + (question.returned_model || "未返回") + (differs ? "（与请求名不同，不能据此判定换模）" : "")),
+      element("p", "", "解析 " + (parsed ? question.parsed ?? "未知" : "未解析") + " · 最低 " + (question.minimum_count || "未知") + " · 期望 " + (question.expected_count || "未知") + " · 耗时 " + (question.sent === false ? "—" : (question.duration_ms ?? "未知") + " ms")),
+      element("p", "", "Token：输入 " + (question.input_tokens ?? "未知") + " · 缓存 " + (question.cached_tokens ?? "未知") + " · 输出 " + (question.output_tokens ?? "未知") + " · 总计 " + (question.total_tokens ?? "未知")),
+      element("p", "", "估算费用：" + (question.sent === false ? "未发送" : cost)),
+    );
+    return facts;
   }
 
   function renderFingerprint(run) {
@@ -142,74 +158,88 @@
     if (fingerprintPanel.hidden) return;
     fingerprintGroup.textContent = runGroupName(current);
     fingerprintModel.textContent = current.model || "未采集";
-    fingerprintRoute.textContent = fingerprintRouteLabel(run);
+    fingerprintRoute.textContent = run ? fingerprintRouteLabel(run.sampling_route) : "提交时冻结";
     fingerprintPackage.textContent = run?.package_version || "提交时冻结";
-    fingerprintStatus.textContent = fingerprintStatusLabel(run);
-    fingerprintStart.textContent = run?.status === "error" ? "再次发起旁证" : "发起旁证";
-    fingerprintStart.disabled = run?.status === "queued" || run?.status === "running";
-    const active = run?.status === "queued" || run?.status === "running";
+    const history = currentReview.history || [];
+    const latest = history.at(-1);
+    const active = latest?.status === "queued" || latest?.status === "running";
+    fingerprintStatus.textContent = fingerprintStatusLabel(latest);
+    fingerprintStart.textContent = latest ? "再次发起旁证" : "发起旁证";
+    fingerprintStart.disabled = active || currentReview.busy || !currentReview.history || !currentReview.enabled;
     fingerprintCancel.hidden = !active;
-    fingerprintCancel.disabled = Boolean(run?.cancel_requested);
-    fingerprintHistory.replaceChildren();
-    for (const item of fingerprintRuns.get(current.id) || []) {
-      const button = element("button", "button button-quiet button-small", `第 ${item.id} 次 · ${fingerprintStatusLabel(item)}`);
-      button.type = "button";
+    fingerprintCancel.disabled = Boolean(latest?.cancel_requested || currentReview.busy);
+    fingerprintCancel.textContent = "取消第 " + history.length + " 次旁证";
+    for (const [index, item] of history.entries()) {
+      let button = fingerprintHistory.children[index];
+      if (!button) {
+        button = element("button", "button button-quiet button-small");
+        button.type = "button";
+        button.addEventListener("click", () => {
+          const selected = currentReview.history[index];
+          currentReview.selected = selected.id;
+          renderFingerprint(selected);
+        });
+        fingerprintHistory.append(button);
+      }
+      const saved = fingerprintResultData(item);
+      const leader = item.status === "success" && saved?.ranking?.length === saved?.candidate_count ? saved?.ranking?.[0]?.id : null;
+      button.textContent = ["第 " + (index + 1) + " 次", item.package_version, fingerprintStatusLabel(item), leader && "首位 " + leader].filter(Boolean).join(" · ");
       button.setAttribute("aria-current", String(item === run));
-      button.addEventListener("click", () => renderFingerprint(item));
-      fingerprintHistory.append(button);
     }
-    renderFingerprintResult(run);
+    while (fingerprintHistory.children.length > history.length) fingerprintHistory.children[history.length].remove();
+    const content = JSON.stringify(run);
+    if (currentReview.content !== content || run?.status === "running" || !run) {
+      currentReview.content = content;
+      renderFingerprintResult(run);
+    }
   }
 
   async function loadFingerprintRuns() {
-    const workID = currentReview?.run?.id;
-    if (!workID) return;
+    const review = currentReview;
+    if (!review) return;
+    const workID = review.run.id;
     const readNumber = ++fingerprintReadNumber;
+    window.clearTimeout(fingerprintTimer);
     try {
-      const history = await request(`/api/model-fingerprint/runs?work_id=${encodeURIComponent(workID)}`, undefined, { method: "GET" });
-      if (readNumber !== fingerprintReadNumber || currentReview?.run?.id !== workID) return;
-      const runsForWork = Array.isArray(history) ? history : [];
-      fingerprintRuns.set(workID, runsForWork);
-      if (runsForWork.at(-1)?.status === "success" || runsForWork.at(-1)?.status === "error") fingerprintSubmission = undefined;
-      renderFingerprint(runsForWork[runsForWork.length - 1]);
-      const active = runsForWork.at(-1)?.status === "queued" || runsForWork.at(-1)?.status === "running";
-      if (active && document.visibilityState !== "hidden") {
-        window.clearTimeout(fingerprintTimer);
+      const history = await request("/api/model-fingerprint/runs?work_id=" + encodeURIComponent(workID), undefined, { method: "GET" });
+      if (readNumber !== fingerprintReadNumber || currentReview !== review) return;
+      review.history = (history || []).filter(item => item.work_id === workID);
+      const latest = review.history.at(-1);
+      const selected = review.history.find(item => item.id === review.selected) || latest;
+      if (!review.busy && !review.submission) setFingerprintMessage(review.enabled ? "" : "旁证未启用，仍可查看历史。");
+      renderFingerprint(selected);
+      if ((latest?.status === "queued" || latest?.status === "running") && document.visibilityState !== "hidden") {
         fingerprintTimer = window.setTimeout(loadFingerprintRuns, 2000);
       }
     } catch (error) {
-      if (currentReview?.run?.id === workID) setFingerprintMessage(error.message, true);
+      if (currentReview === review && readNumber === fingerprintReadNumber) setFingerprintMessage(error.message, true);
     }
   }
 
-  async function startFingerprint() {
-    const workID = currentReview?.run?.id;
-    if (!workID || fingerprintStart.disabled) return;
-    if (!fingerprintSubmission) fingerprintSubmission = submissionID();
-    fingerprintStart.disabled = true;
-    setFingerprintMessage("正在提交旁证…");
+  async function submitFingerprint(cancel) {
+    const review = currentReview;
+    if (!review || review.busy || (cancel ? fingerprintCancel.disabled || fingerprintCancel.hidden : fingerprintStart.disabled)) return;
+    const workID = review.run.id;
+    const latest = review.history.at(-1);
+    const path = "/api/model-fingerprint/runs" + (cancel ? "/" + latest.id + "/cancel" : "");
+    const data = { work_id: workID };
+    if (!cancel) data.submission_id = review.submission ??= submissionID();
+    review.busy = true;
+    fingerprintStart.disabled = fingerprintCancel.disabled = true;
+    setFingerprintMessage(cancel ? "正在请求取消…" : "正在提交旁证…");
     try {
-      await request("/api/model-fingerprint/runs", { work_id: workID, submission_id: fingerprintSubmission });
-      setFingerprintMessage("已受理，正在排队…");
+      await request(path, data);
+      if (currentReview !== review) return;
+      review.busy = false;
+      review.submission = undefined;
+      review.selected = undefined;
+      setFingerprintMessage();
       await loadFingerprintRuns();
     } catch (error) {
-      fingerprintStart.disabled = false;
+      if (currentReview !== review) return;
+      review.busy = false;
+      renderFingerprint(review.history.find(item => item.id === review.selected) || review.history.at(-1));
       setFingerprintMessage(error.message, true);
-    }
-  }
-
-  async function cancelFingerprint() {
-    const workID = currentReview?.run?.id;
-    const latest = fingerprintRuns.get(workID)?.at(-1);
-    if (!workID || !latest || (latest.status !== "queued" && latest.status !== "running") || fingerprintCancel.disabled) return;
-    fingerprintCancel.disabled = true;
-    setFingerprintMessage("正在请求取消…");
-    try {
-      await request(`/api/model-fingerprint/runs/${latest.id}/cancel`, { work_id: workID });
-      await loadFingerprintRuns();
-    } catch (error) {
-      setFingerprintMessage(error.message, true);
-      fingerprintCancel.disabled = false;
     }
   }
 
@@ -243,8 +273,8 @@
   function showReview(run) {
     reviewPanel.hidden = run.status !== "success" || run.group_id == null;
     currentReview = reviewPanel.hidden ? null : { run };
-    fingerprintRuns.clear();
-    fingerprintSubmission = undefined;
+    fingerprintHistory.replaceChildren();
+    fingerprintPanel.hidden = !currentReview;
     window.clearTimeout(fingerprintTimer);
     fingerprintDetails.open = false;
     setFingerprintMessage();
@@ -252,7 +282,12 @@
     if (currentReview) {
       renderReview();
       renderFingerprint();
-      void loadFingerprintRuns();
+      const review = currentReview;
+      request("/api/model-fingerprint/status", undefined, { method: "GET" }).then(status => {
+        if (currentReview !== review) return;
+        review.enabled = status.enabled;
+        void loadFingerprintRuns();
+      }).catch(() => { if (currentReview === review) void loadFingerprintRuns(); });
     }
     else {
       navigationButtons.previous.hidden = true;
@@ -306,8 +341,8 @@
   }
   navigationButtons.previous.addEventListener("click", () => navigateReview(-1));
   navigationButtons.next.addEventListener("click", () => navigateReview(1));
-  fingerprintStart.addEventListener("click", () => void startFingerprint());
-  fingerprintCancel.addEventListener("click", () => void cancelFingerprint());
+  fingerprintStart.addEventListener("click", () => void submitFingerprint(false));
+  fingerprintCancel.addEventListener("click", () => void submitFingerprint(true));
   byId("detection-prompt").addEventListener("click", () => byId("prompt-dialog").showModal());
   detectionView = {
     render: renderReview,
