@@ -25,7 +25,10 @@ func finishPelicanRun(ctx context.Context, tx *sql.Tx, runID int64, outcome stri
 		AND BINARY demand.model=BINARY r.model
 		LEFT JOIN pelican_demand_details detail ON detail.target_id=demand.id AND detail.run_id IS NULL
 		WHERE r.id=? AND (demand.run_id=r.id OR (demand.run_id IS NULL AND ?='success'))`, runID, outcome)
-	return err
+	if err != nil {
+		return err
+	}
+	return updatePelicanBackoff(ctx, tx, runID, outcome)
 }
 
 func finishInterruptedPelicanRuns(ctx context.Context, tx *sql.Tx, instance string) error {

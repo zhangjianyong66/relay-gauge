@@ -208,7 +208,7 @@ func TestAutoPelicanSettingsSharedAndRescheduledMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if initial.Enabled || initial.IntervalMinutes != 5 || initial.NextCheckMS != 0 || initial.Mode != "time" || initial.RequestThreshold != 200 || initial.RetryCount != 0 {
+	if initial.Enabled || initial.IntervalMinutes != 5 || initial.NextCheckMS != 0 || initial.Mode != "time" || initial.RequestThreshold != 200 || initial.RetryCount != 3 {
 		t.Fatalf("defaults: enabled=%t interval=%d due=%d mode=%s threshold=%d retries=%d", initial.Enabled, initial.IntervalMinutes, initial.NextCheckMS, initial.Mode, initial.RequestThreshold, initial.RetryCount)
 	}
 	before := time.Now()
@@ -222,17 +222,17 @@ func TestAutoPelicanSettingsSharedAndRescheduledMySQL(t *testing.T) {
 	if threshold["auto_pelican_request_threshold"] != 7.0 || threshold["auto_pelican_next_check_ms"] != float64(due) {
 		t.Fatal("inactive request threshold was not saved or changed the time-mode deadline")
 	}
-	updated := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10,"auto_pelican_retry_count":3`)
-	if updated["auto_pelican_retry_count"] != 3.0 || updated["auto_pelican_next_check_ms"] != float64(due) {
+	updated := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10,"auto_pelican_retry_count":0`)
+	if updated["auto_pelican_retry_count"] != 0.0 || updated["auto_pelican_next_check_ms"] != float64(due) {
 		t.Fatal("retry-only change reset the check interval or failed to persist")
 	}
 	unchanged := autoSettingsAPI(t, first, "")
-	if unchanged["auto_pelican_enabled"] != true || unchanged["auto_pelican_interval_minutes"] != 10.0 || unchanged["auto_pelican_next_check_ms"] != float64(due) || unchanged["auto_pelican_retry_count"] != 3.0 {
+	if unchanged["auto_pelican_enabled"] != true || unchanged["auto_pelican_interval_minutes"] != 10.0 || unchanged["auto_pelican_next_check_ms"] != float64(due) || unchanged["auto_pelican_retry_count"] != 0.0 {
 		t.Fatal("legacy save changed automatic settings")
 	}
 	before = time.Now()
 	changed := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
-	if changed["auto_pelican_retry_count"] != 3.0 {
+	if changed["auto_pelican_retry_count"] != 0.0 {
 		t.Fatal("legacy interval change reset retry count")
 	}
 	due = int64(changed["auto_pelican_next_check_ms"].(float64))

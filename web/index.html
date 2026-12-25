@@ -558,7 +558,7 @@
         </div>
         <small class="field-note" id="auto-pelican-legacy-note">固定时间可自定义 5–1440 分钟，开启、调整间隔或重启后等待一个完整间隔。请求次数按成功的 Codex CLI 请求累计，切换模式或修改阈值后重新累计。</small>
         <small class="field-note" id="auto-pelican-validity-note" hidden>有效期为 5–1440 分钟，从最近一次成功生成起算。首次使用或过期后，Codex CLI 选定渠道即并行检测，不等待评审。即使业务失败也可能产生检测费用。</small>
-        <small class="field-note">失败或超时后最多重试 0–10 次，0 表示不重试。关闭后取消排队任务，当前尝试可完成，但不再重试。</small>
+        <small class="field-note">自动任务失败或超时后可重试 0–10 次，不含首次。新安装默认且推荐 3 次，升级保留原值，0 表示不重试。关闭后取消排队任务，当前尝试可完成，但不再重试。</small>
       </section>
       <p class="action-message" id="detection-timeout-message" role="status" hidden></p>
       <div class="modal-actions">

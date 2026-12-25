@@ -35,6 +35,11 @@ func mergePelicanDemand(ctx context.Context, tx *sql.Tx, target detectionTarget,
 	if target.StationID <= 0 || target.GroupID <= 0 || !isGPTModel(target.Model) || reason == "" {
 		return validationError("无效的鹈鹕待测需求。")
 	}
+	if reason != "recovery" {
+		if blocked, err := pelicanInBackoff(ctx, tx, target); err != nil || blocked {
+			return err
+		}
+	}
 	var id int64
 	var runID sql.NullInt64
 	var data []byte
@@ -78,7 +83,8 @@ const pelicanSlotAvailableSQL = `NOT EXISTS(SELECT 1 FROM generation_jobs WHERE 
 
 func eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
 	var eligible bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets WHERE id=? AND run_id IS NULL)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets a WHERE a.id=? AND a.run_id IS NULL
+		AND `+pelicanBackoffElapsedSQL+`)
 		AND `+pelicanSlotAvailableSQL, id, workerCount).Scan(&eligible)
 	return eligible, err
 }
@@ -90,7 +96,7 @@ func pendingPelicanDemands(ctx context.Context, tx *sql.Tx, readyOnly bool) ([]p
 	if readyOnly {
 		query += ` AND NOT EXISTS(SELECT 1 FROM generation_jobs j WHERE j.group_id=a.group_id AND j.phase='running')
 			AND NOT EXISTS(SELECT 1 FROM model_fingerprint_runs f WHERE f.group_id=a.group_id AND f.status IN ('queued','running'))
-			AND ` + pelicanSlotAvailableSQL
+			AND ` + pelicanBackoffElapsedSQL + ` AND ` + pelicanSlotAvailableSQL
 		args = append(args, workerCount)
 	}
 	rows, err := tx.QueryContext(ctx, query+" ORDER BY a.id", args...)

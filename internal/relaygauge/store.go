@@ -699,7 +699,7 @@ func (s *store) initialize(ctx context.Context) error {
 			id TINYINT NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',
 			request_threshold INT UNSIGNED NOT NULL DEFAULT 200,
-			retry_count INT UNSIGNED NOT NULL DEFAULT 0,
+			retry_count INT UNSIGNED NOT NULL DEFAULT 3,
 			request_count BIGINT UNSIGNED NOT NULL DEFAULT 0
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_counted_requests (
@@ -753,6 +753,14 @@ func (s *store) initialize(ctx context.Context) error {
 			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 			last_used_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 			run_id BIGINT NULL UNIQUE
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS pelican_backoffs (
+			station_id BIGINT NOT NULL,
+			group_id BIGINT NOT NULL,
+			model_digest BINARY(32) NOT NULL,
+			failures BIGINT UNSIGNED NOT NULL,
+			retry_at DATETIME(3) NOT NULL,
+			PRIMARY KEY (station_id, group_id, model_digest)
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS run_owners (
 			run_id BIGINT NOT NULL PRIMARY KEY,
