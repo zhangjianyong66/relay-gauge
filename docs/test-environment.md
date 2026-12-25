@@ -61,7 +61,7 @@
 各模式选定范围后、编排器自测前自动预检，不提供跳过参数。不确定环境是否齐备时，可给同一命令加 `--preflight`，例如 `./scripts/test.sh full --preflight` 或 `./scripts/test.sh affected --base HEAD --preflight`。这与 `affected --dry-run` 互斥：后者只做选测，不要求业务依赖就绪。预检不执行自测、业务用例或数据库初始化，不启动工作台，不安装、下载或替换工具，不访问外部服务。预检成功不是验收，下一次执行仍重新探测。
 
 - 先核对入口使用的 `python3`（Python 3.9+、标准库）和编排器自测用的 Git。纯文档改动无需业务工具。安全专项才检查固定版本的 Gitleaks；`quick` 只额外需要 Node 与 Go。
-- Node 需要支持 `--test` 和 `node:test`；Go 必须能在本地满足 `go.mod`，预检关闭工具链下载。`race` 另查 `go env CGO_ENABLED` 和 `go env CC` 指定的 C 编译器能否编译。跨版本 `db-traffic` 核对本地 `--baseline` 提交、流量夹具及安全解包支持。
+- Node 需要支持 `--test --test-reporter=tap` 和 `node:test`；Go 必须能在本地满足 `go.mod`，预检关闭工具链下载。`race` 另查 `go env CGO_ENABLED` 和 `go env CC` 指定的 C 编译器能否编译。跨版本 `db-traffic` 核对本地 `--baseline` 提交、指定包的窗口和三个校准测试声明及安全解包支持。
 - 需要数据库时按 [MySQL 静态预检](mysql-test-environment.md#静态预检) 排查。仅 `full` 读取指定的 CLI 和历史程序配置；指定 `RELAYGAUGE_TEST_CODEX` 时须能执行 `--version`，版本不低于 0.179.0。未指定仍按原有条件跳过。
 - 仅 `accept` 和选中浏览器的 `affected` 要求 Playwright；`full` 和 `serve` 不需要。模块可导入不代表通道可用：核对当前 Python 环境的固定版本、配套 Chromium 及系统库。预检以独立临时配置、无头 `channel="chromium"` 打开空白页，禁用外部解析，关闭后检查进程和目录清理，不探测默认 headless shell。
 

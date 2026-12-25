@@ -1,6 +1,5 @@
 """RelayGauge 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
 
-import argparse
 from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
@@ -815,7 +814,7 @@ def parse_args(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["mysql-repeat"]:
         return mysql_repeat.parse(argv[1:])
-    parser = argparse.ArgumentParser(prog="./scripts/test.sh", allow_abbrev=False,
+    parser = evidence.SafeParser(prog="./scripts/test.sh", allow_abbrev=False,
                                      epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help")
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")

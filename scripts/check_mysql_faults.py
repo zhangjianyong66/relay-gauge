@@ -6,6 +6,8 @@ import sys
 
 
 REQUIRED_SELF_TESTS = frozenset({
+    "test_invalid_arguments_do_not_echo_values",
+    "test_preflight_requires_tap_and_all_baseline_calibrations",
     "test_mysql_repeat_preflight_limits_scope_and_arguments",
     "test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",
     "test_mysql_repeat_rejects_missing_test_before_database",

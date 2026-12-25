@@ -9,6 +9,11 @@ import time
 from test_manifest import OPTIONAL_TESTS
 
 
+def synthetic_storage(scripts):
+    with (scripts / 'exec_test_mysql.py').open('a') as stream:
+        stream.write('\nimport tempfile\ndef storage_candidates():\n    yield tempfile.gettempdir()\n')
+
+
 class RepeatScenarios:
     def repeat_tools(self, *scenarios):
         self.mysql_tools()

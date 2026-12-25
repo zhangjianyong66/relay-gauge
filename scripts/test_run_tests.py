@@ -23,7 +23,7 @@ import run_tests
 import test_manifest
 import db_traffic
 import test_mysql_lifecycle as faults
-from test_mysql_repeat import RepeatScenarios
+from test_mysql_repeat import RepeatScenarios, synthetic_storage
 
 
 class TrafficTests(unittest.TestCase):
@@ -641,6 +641,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                      "runner_preflight.py", "runner_evidence.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
+        synthetic_storage(scripts)
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
             (scripts / name).touch()
@@ -662,6 +663,14 @@ class Example(unittest.TestCase):
     def command(self, *args):
         return subprocess.run(["./scripts/test.sh", *args], cwd=self.repo, env=self.env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+
+    def test_invalid_arguments_do_not_echo_values(self):
+        for args in (("mysql-repeat", "TestFixture", "--count"), ("quick", "--parallel"),
+                     ("verify-report", "--report", "file", "--commit", "HEAD"), ("private-marker",)):
+            with self.subTest(mode=args[0]):
+                result = self.command(*args, "private-marker")
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("private-marker", result.stdout)
 
     def commit(self):
         (self.repo / ".gitignore").write_text("__pycache__/\n.venv/\n")
@@ -1097,7 +1106,7 @@ class Extra(unittest.TestCase):
         self.tool("go", '''test "$GOPROXY" = off && test "$1" = version || exit 1
 echo 'go version go1.25.7 linux/amd64' ''')
         self.tool("node", '''case "$1" in
---test) test "$2" = --help || exit 1;;
+--test) test "$*" = '--test --test-reporter=tap --help' || exit 1;;
 *) echo v24.0.0;; esac''')
 
     def test_quick_probes_tools_before_tests_but_not_for_docs(self):
@@ -1168,6 +1177,11 @@ echo "{tool}  Ver 8.4.0"''')
 
     def test_mysql_preflight_is_static_and_honors_disk_policy(self):
         self.mysql_tools()
+        with (self.repo / "scripts/exec_test_mysql.py").open("a") as stream:
+            stream.write("\nfrom types import SimpleNamespace\nshutil = SimpleNamespace(disk_usage=lambda path: SimpleNamespace(free=0))\n")
+        result, report = self.reported("disk", "--preflight")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["preflight"]["mysql_storage"]["storage"], "磁盘")
         self.tool("stat", "echo tmpfs")
         result, report = self.reported("disk", "--preflight")
         self.assertNotEqual(result.returncode, 0)
@@ -1213,6 +1227,25 @@ version) echo 'go version go1.25.7 linux/amd64';;
         self.assertFalse((self.repo / ".git/started").exists())
         result, report = self.reported("db-traffic", "--preflight")
         self.assertNotIn("baseline", report["preflight"])
+
+    def test_preflight_requires_tap_and_all_baseline_calibrations(self):
+        self.mysql_tools()
+        self.tool("node", 'case "$*" in *--test-reporter=tap*) exit 1;; *) echo v24.0.0;; esac')
+        package = self.repo / "internal/relaygauge"
+        package.mkdir(parents=True)
+        fixture = package / "traffic_test.go"
+        fixture.write_text("func TestDBTrafficWindowMySQL(t *testing.T) {}\n")
+        baseline = self.commit()
+        for mode, probe, flags in (("quick", "node", ()), ("db-traffic", "baseline", ("--baseline", baseline))):
+            with self.subTest(probe=probe):
+                result, report = self.reported(mode, "--preflight", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(report["preflight"][probe]["status"], "fail")
+        with fixture.open("a") as stream:
+            for test in ("TestDBTrafficMySQL", "TestDBTrafficLogMySQL", "TestDBTrafficRankingFallbackMySQL"):
+                stream.write(f"func {test}(t *testing.T) {{}}\n")
+        result, report = self.reported("db-traffic", "--preflight", "--baseline", self.commit())
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_only_full_validates_explicit_cli_and_version(self):
         self.mysql_tools()

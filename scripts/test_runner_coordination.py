@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+from test_mysql_repeat import synthetic_storage
+
 
 class CoordinationTests(unittest.TestCase):
     def setUp(self):
@@ -37,6 +39,7 @@ class CoordinationTests(unittest.TestCase):
         for source in Path("scripts").glob("*.py"):
             shutil.copy2(source, scripts)
         shutil.copy2("scripts/test.sh", scripts)
+        synthetic_storage(scripts)
         (self.repo / "go.mod").write_text("module example\n\ngo 1.25.7\n")
         (scripts / "test_run_tests.py").write_text('''import os, time
 from pathlib import Path

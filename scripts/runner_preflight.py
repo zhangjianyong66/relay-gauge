@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from exec_test_mysql import INTERRUPTS, PR_SET_CHILD_SUBREAPER, pidfd_call, storage_root, wait_for_children
-from test_manifest import GITLEAKS_SUITES, TRAFFIC_WINDOW
+from test_manifest import GITLEAKS_SUITES, TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW
 
 WORKBENCHES = ("A", "B", "C", "LEGACY", "PRE_STREAMING", "PRE_RETIREMENT")
 
@@ -90,7 +90,7 @@ def git_version():
 
 
 def node_version():
-    output("node", "--test", "--help")
+    output("node", "--test", "--test-reporter=tap", "--help")
     version = output("node", "-p", 'typeof require("node:test") === "function" && process.version')
     if not re.fullmatch(r"v\d+\.\d+\.\d+", version):
         return dict(reason="node:test 不可用")
@@ -127,7 +127,8 @@ def traffic_baseline(ref, env):
     commit = output("git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}", env=offline)
     if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
         return dict(reason="无法确认提交")
-    output("git", "grep", "-qF", f"func {TRAFFIC_WINDOW}(", commit, "--", "internal/relaygauge/*_test.go", env=offline)
+    for test in (*TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW):
+        output("git", "grep", "-qE", rf"^func {test}\(", commit, "--", ":(glob)internal/relaygauge/*_test.go", env=offline)
     return dict(commit=commit)
 
 

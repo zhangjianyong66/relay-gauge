@@ -85,6 +85,13 @@ def checkpoint(report, point, *, stop=True):
         raise RuntimeError("正式验收要求版本固定、工作树干净且无进行中的 Git 操作")
 
 
+class SafeParser(argparse.ArgumentParser):
+    def error(self, message):
+        option = re.match(r"argument (--[a-z-]+):", message)
+        label = option[1] if option and option[1] in self._option_string_actions else "命令行"
+        super().error(f"{label} 参数无效，请核对 --help")
+
+
 class Rejected(Exception):
     pass
 
@@ -440,7 +447,7 @@ def unique_fields(pairs):
 
 
 def review(argv, select):
-    parser = argparse.ArgumentParser(prog="./scripts/test.sh verify-report", allow_abbrev=False)
+    parser = SafeParser(prog="./scripts/test.sh verify-report", allow_abbrev=False)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--base")

@@ -1,6 +1,5 @@
 """私有 MySQL 单用例诊断，不生成正式验收凭证。"""
 
-import argparse
 from collections import Counter
 from contextlib import contextmanager
 import ctypes
@@ -22,7 +21,7 @@ DATABASE_PHASES = frozenset({'create_database', 'drop_database', 'drop_user'})
 
 
 def parse(argv):
-    parser = argparse.ArgumentParser(prog='./scripts/test.sh mysql-repeat', allow_abbrev=False)
+    parser = evidence.SafeParser(prog='./scripts/test.sh mysql-repeat', allow_abbrev=False)
     parser.add_argument('test', help='仅限 internal/relaygauge 顶层测试名')
     parser.add_argument('--count', type=int, default=1, help='次数 1–1000')
     parser.add_argument('--timeout', type=int, default=300, help='单轮秒数 1–3600')

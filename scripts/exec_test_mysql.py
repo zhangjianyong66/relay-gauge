@@ -32,13 +32,18 @@ def wait_for_children(deadline, force=False):
     raise TimeoutError("回收超时，仍有子进程残留")
 
 
-def storage_root(disk):
-    fallback = None
+def storage_candidates():
     for path in ("/tmp", "/dev/shm", "/var/tmp"):
         if not os.access(path, os.W_OK | os.X_OK) or os.statvfs(path).f_flag & os.ST_NOEXEC:
             continue
         if shutil.disk_usage(path).free < 1024**3:
             continue
+        yield path
+
+
+def storage_root(disk):
+    fallback = None
+    for path in storage_candidates():
         fs = subprocess.check_output(["stat", "-f", "-c", "%T", path], text=True).strip()
         if fs == "tmpfs":
             if not disk:
