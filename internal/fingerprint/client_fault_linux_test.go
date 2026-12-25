@@ -22,8 +22,14 @@ import json, os, pathlib, resource, signal, sys, time
 
 program = pathlib.Path(sys.argv[0])
 mode = program.name
-assert sys.argv[1:] == ['fingerprint-score']
 assert 'SYNTHETIC_PARENT_ONLY' not in os.environ
+if sys.argv[1:] == ['fingerprint-verify']:
+    program.with_suffix('.pid').write_text(str(os.getpid()))
+    if mode == 'hang':
+        time.sleep(10)
+    print(os.environ['RELAYGAUGE_FINGERPRINT_PACKAGE_DIGEST'] if mode == 'healthy' else 'fixture-invalid', end='')
+    sys.exit(0)
+assert sys.argv[1:] == ['fingerprint-score']
 request = json.load(sys.stdin)
 assert request['package_id'] == os.environ['RELAYGAUGE_FINGERPRINT_PACKAGE_DIGEST']
 answer = request['outputs'][0]['text']
@@ -141,6 +147,21 @@ func checkFault(t *testing.T, client fingerprint.Client, input fingerprint.Input
 	checkReaped(t, client)
 	if err != nil || next.Status != "scored" || len(next.Candidates) != 89 || next.Probability != nil {
 		t.Fatal("next score with exactly 256 KiB stdout did not recover")
+	}
+}
+
+func TestClientVerifyReapsChild(t *testing.T) {
+	for _, mode := range []string{"hang", "broken", "healthy"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _ := faultClient(t, mode)
+			client.Timeout = time.Second
+			started := time.Now()
+			err := client.Verify(t.Context())
+			checkReaped(t, client)
+			if time.Since(started) > 3*time.Second || (err == nil) != (mode == "healthy") {
+				t.Fatal("self-test did not enforce timeout and digest")
+			}
+		})
 	}
 }
 

@@ -75,11 +75,48 @@ func (client Client) Score(ctx context.Context, input Input) (Response, error) {
 	if err != nil || len(request) > MaxInputBytes {
 		return Response{}, errInvalidProtocol
 	}
+	output, err := client.run(ctx, "fingerprint-score", request, MaxOutputBytes)
+	if err != nil {
+		return Response{}, err
+	}
+	response, err := decodeResponse(output)
+	if err != nil || response.PackageID != input.PackageID || response.ProtocolVersion != ProtocolVersion {
+		return Response{}, errInvalidResponse
+	}
+	if err := validateResponse(response, candidateIDs, allowUncalibrated); err != nil {
+		return Response{}, errInvalidResponse
+	}
+	return response, nil
+}
+
+func (client Client) Verify(ctx context.Context) error {
+	if client.PackageDir == "" || !isDigest(client.PackageDigest) {
+		return errInvalidPackage
+	}
+	output, err := client.run(ctx, "fingerprint-verify", nil, len(client.PackageDigest))
+	if err != nil || string(output) != client.PackageDigest {
+		return errInvalidPackage
+	}
+	return nil
+}
+
+func FingerprintVerifyCommand() error {
+	dir, digest := ParseEnvironment(os.Environ())
+	os.Clearenv()
+	if dir == "" || !isDigest(digest) || dubiaspackage.Verify(dir, digest, true) != nil {
+		return errInvalidPackage
+	}
+	_, err := io.WriteString(os.Stdout, digest)
+	return err
+}
+
+func (client Client) run(ctx context.Context, mode string, request []byte, limit int) ([]byte, error) {
 	executable := client.Executable
 	if executable == "" {
+		var err error
 		executable, err = os.Executable()
 		if err != nil {
-			return Response{}, errScoringFailed
+			return nil, errScoringFailed
 		}
 	}
 	timeout := client.Timeout
@@ -88,23 +125,16 @@ func (client Client) Score(ctx context.Context, input Input) (Response, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	command := exec.CommandContext(ctx, executable, "fingerprint-score")
+	command := exec.CommandContext(ctx, executable, mode)
 	command.Env = AllowedEnvironment(client.PackageDir, client.PackageDigest)
 	command.Stdin = bytes.NewReader(request)
-	output := &limitedBuffer{limit: MaxOutputBytes, cancel: cancel}
+	output := &limitedBuffer{limit: limit, cancel: cancel}
 	command.Stdout = output
 	command.Stderr = io.Discard
 	if err := command.Run(); err != nil || ctx.Err() != nil {
-		return Response{}, errScoringFailed
+		return nil, errScoringFailed
 	}
-	response, err := decodeResponse(output.data.Bytes())
-	if err != nil || response.PackageID != input.PackageID || response.ProtocolVersion != ProtocolVersion {
-		return Response{}, errInvalidResponse
-	}
-	if err := validateResponse(response, candidateIDs, allowUncalibrated); err != nil {
-		return Response{}, errInvalidResponse
-	}
-	return response, nil
+	return output.data.Bytes(), nil
 }
 
 func decodeResponse(data []byte) (Response, error) {

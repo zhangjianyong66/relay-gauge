@@ -112,6 +112,10 @@ func currentWorkbench(t *testing.T) string {
 }
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "fingerprint-verify" {
+		runTestFingerprintVerify()
+		return
+	}
 	code := m.Run()
 	if workbenchBuildDir != "" {
 		if err := os.RemoveAll(workbenchBuildDir); err != nil {

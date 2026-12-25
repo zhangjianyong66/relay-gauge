@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"relaygauge/internal/dubiaspackage"
+	"relaygauge/internal/fingerprint"
 	"relaygauge/internal/fingerprinttest"
 )
 
@@ -94,6 +95,67 @@ func TestFingerprintReleaseRequiresIndependentApprovalMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseRequest(t, owner, releaseAction(pkg), 400)
+}
+
+func runTestFingerprintVerify() {
+	dir, _ := fingerprint.ParseEnvironment(os.Environ())
+	if filepath.Base(dir) == "verify" {
+		if err := os.WriteFile(dir+".started", nil, 0600); err != nil {
+			os.Exit(1)
+		}
+		for {
+			if data, _ := os.ReadFile(dir); string(data) != "hold" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if fingerprint.FingerprintVerifyCommand() != nil {
+		os.Exit(1)
+	}
+}
+
+func TestFingerprintReleaseVerificationAllowsCancelMySQL(t *testing.T) {
+	started := make(chan struct{})
+	owner, _, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		close(started)
+		<-ctx.Done()
+		return fingerprintResult{}, ctx.Err()
+	})
+	waitFingerprintRequest(t, started)
+	pkg := releaseFixture(t, "held")
+	gate := filepath.Join(t.TempDir(), "verify")
+	pkg.Directory = gate
+	configureReleases(t, owner, pkg)
+	if err := os.WriteFile(gate, []byte("hold"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checked := make(chan error, 1)
+	go func() { checked <- owner.switchFingerprintPackage(pkg) }()
+	for {
+		if _, err := os.Stat(gate + ".started"); err == nil {
+			break
+		}
+		select {
+		case <-checked:
+			t.Fatal("self-test did not run in the isolated child")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := owner.cancelFingerprintRun(work, id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-checked:
+		t.Fatal("cancel waited for self-test")
+	default:
+	}
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if <-checked == nil {
+		t.Fatal("invalid package accepted")
+	}
 }
 
 func configureReleases(t *testing.T, entry *store, packages ...fingerprintPackage) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"relaygauge/internal/dubiaspackage"
 	"relaygauge/internal/fingerprint"
@@ -18,12 +19,13 @@ type fingerprintRelease struct {
 	nodes    string
 	previous string
 	revoked  bool
+	updated  time.Time
 }
 
 func readFingerprintRelease(ctx context.Context, tx *sql.Tx) (fingerprintRelease, error) {
 	var current fingerprintRelease
-	err := tx.QueryRowContext(ctx, `SELECT c.enabled,COALESCE(c.package_version,''),COALESCE(c.package_digest,''),COALESCE(r.nodes,''),COALESCE(r.previous_version,''),COALESCE(r.revoked,0)
- FROM model_fingerprint_control c LEFT JOIN model_fingerprint_releases r ON r.version=c.package_version COLLATE ascii_bin AND r.digest=c.package_digest AND r.activated WHERE c.id=1`).Scan(&current.Enabled, &current.Version, &current.Digest, &current.nodes, &current.previous, &current.revoked)
+	err := tx.QueryRowContext(ctx, `SELECT c.enabled,COALESCE(c.package_version,''),COALESCE(c.package_digest,''),COALESCE(r.nodes,''),COALESCE(r.previous_version,''),COALESCE(r.revoked,0),c.updated_at
+ FROM model_fingerprint_control c LEFT JOIN model_fingerprint_releases r ON r.version=c.package_version COLLATE ascii_bin AND r.digest=c.package_digest AND r.activated WHERE c.id=1`).Scan(&current.Enabled, &current.Version, &current.Digest, &current.nodes, &current.previous, &current.revoked, &current.updated)
 	return current, err
 }
 
@@ -68,9 +70,10 @@ func (s *store) fingerprintPackageStatus() fingerprintPackageView {
 	return status
 }
 
-func verifyFingerprintRelease(pkg fingerprintPackage) (fingerprintPackage, error) {
+func verifyFingerprintRelease(ctx context.Context, pkg fingerprintPackage) (fingerprintPackage, error) {
 	invalid := validationError("模型指纹发布包未通过独立校验。")
-	if dubiaspackage.Verify(pkg.Directory, pkg.Digest, true) != nil {
+	client := fingerprint.Client{PackageDir: pkg.Directory, PackageDigest: pkg.Digest}
+	if client.Verify(ctx) != nil {
 		return fingerprintPackage{}, invalid
 	}
 	data, err := os.ReadFile(filepath.Join(pkg.Directory, dubiaspackage.QuestionsName))
@@ -106,11 +109,10 @@ func (s *store) rollbackFingerprintPackage() error {
 }
 
 func (s *store) prepareFingerprintRelease(input fingerprintPackage, rollback bool) error {
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return errStoreUnavailable
+	if !s.fingerprintVerifyMu.TryLock() {
+		return validationError("本节点正在复核发布包。")
 	}
+	defer s.fingerprintVerifyMu.Unlock()
 	var before fingerprintRelease
 	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		var err error
@@ -125,11 +127,23 @@ func (s *store) prepareFingerprintRelease(input fingerprintPackage, rollback boo
 		}
 		input.Version = before.previous
 	}
+	s.queueMu.Lock()
 	pkg, ok := s.fingerprintPackages[input.Version]
+	nodes := s.fingerprintNodes
+	s.queueMu.Unlock()
 	if !ok || (input.Directory != "" && input.Directory != pkg.Directory) || (input.Digest != "" && input.Digest != pkg.Digest) {
 		return validationError("模型指纹发布包未经独立审核与回放。")
 	}
-	verified, verifyErr := verifyFingerprintRelease(pkg)
+	verified, verifyErr := verifyFingerprintRelease(s.ctx, pkg)
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.closed || s.ctx.Err() != nil {
+		return errStoreUnavailable
+	}
+	current := s.fingerprintPackages[input.Version]
+	if current.Directory != pkg.Directory || current.Digest != pkg.Digest || nodes != s.fingerprintNodes {
+		return validationError("发布清单已变化，请复核。")
+	}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -237,7 +251,7 @@ func (s *store) stopFingerprintRelease(version, reason string) error {
 			if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_releases SET revoked=1 WHERE digest=?`, digest); err != nil {
 				return err
 			}
-		} else if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=0 WHERE id=1`); err != nil {
+		} else if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=0,updated_at=CURRENT_TIMESTAMP(3) WHERE id=1`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_ready`); err != nil {

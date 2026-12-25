@@ -161,6 +161,7 @@ type store struct {
 	fingerprintPackage       fingerprintPackage
 	fingerprintPackages      map[string]fingerprintPackage
 	fingerprintNodes         string
+	fingerprintVerifyMu      sync.Mutex
 	fingerprintPending       map[int64]fingerprintTask
 	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner

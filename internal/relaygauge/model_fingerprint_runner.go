@@ -16,8 +16,9 @@ func configuredFingerprintRunner(packageDir, packageDigest string) fingerprintRu
 }
 
 func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, preflight func(fingerprintTask) error) fingerprintRunner {
+	client := fingerprint.Client{PackageDir: packageDir, PackageDigest: packageDigest}
 	return func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
-		if err := dubiaspackage.Verify(packageDir, packageDigest, true); err != nil {
+		if err := client.Verify(ctx); err != nil {
 			return fingerprintResult{}, errors.New("模型指纹发布包复核失败。")
 		}
 		if preflight != nil {
@@ -74,7 +75,7 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 		for index, completion := range completions {
 			outputs[index] = fingerprint.Output{Text: completion.Text, ExpectedCount: fingerprintChallenges[index].ExpectedCount}
 		}
-		scored, scoreErr := (fingerprint.Client{PackageDir: packageDir, PackageDigest: packageDigest}).Score(ctx, fingerprint.Input{
+		scored, scoreErr := client.Score(ctx, fingerprint.Input{
 			ProtocolVersion: fingerprint.ProtocolVersion,
 			PackageID:       packageDigest,
 			Outputs:         outputs,
