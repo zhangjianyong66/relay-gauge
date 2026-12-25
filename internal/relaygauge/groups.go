@@ -830,6 +830,9 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				if err := startPelicanRun(ctx, tx, runID); err != nil {
 					return err
 				}
+				if err := setPelicanNotificationTrigger(ctx, tx, runID); err != nil {
+					return err
+				}
 			}
 			runIDs = append(runIDs, runID)
 			tasks = append(tasks, runTask{
