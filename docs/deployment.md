@@ -17,7 +17,20 @@
 # ./scripts/install-security-hooks.sh --tool-only  # 仅安装扫描工具（不修改 Git）
 ```
 
-如需私有检查，先在仓库外创建 `${XDG_CONFIG_HOME:-$HOME/.config}/relaygauge/sensitive-patterns.json`，仅本人可读写（0600）。格式为非空 JSON 字符串数组，例如 `["private-host.example.invalid"]`。只填需要拦截的非凭据标识，**不要将真实密钥或密码存成匹配规则**。按字面值检查路径、内容和提交说明；配置后缺失、损坏或权限不符都会阻止检查通过。通过 `git config --get core.hooksPath` 在本机核对 `.githooks`，检查输出应显示已加载的规则类型。`./scripts/install-security-hooks.sh --uninstall` 仅移除本工具添加的当前工作树设置，保留私有文件和工具；切换模式时先卸载再安装。
+如需私有检查，先在仓库外创建 `${XDG_CONFIG_HOME:-$HOME/.config}/relaygauge/sensitive-patterns.json`，仅本人可读写（0600）。格式为非空 JSON 字符串数组，例如 `["private-host.example.invalid"]`。只填需要拦截的非凭据标识，**不要将真实密钥或密码存成匹配规则**。按字面值检查路径、内容和提交说明；配置后缺失、损坏或权限不符都会阻止检查通过。仅在确认配置由本工具安装、没有用户改动时，才用 `./scripts/install-security-hooks.sh --uninstall` 移除当前工作树设置，保留私有文件和工具；切换模式时先卸载再安装。
+
+### 只读诊断当前工作树
+
+在**每个工作树根目录**、与提交相同的环境中运行 `python3 -I scripts/security_hooks.py`。它核对 Git 实际解析的钩子位置、配置来源与安装脚本格式，逐一检查 `pre-commit`（暂存内容）、`commit-msg`（提交说明）、执行权限和扫描入口。不执行钩子、不改配置、不安装工具、不扫描工作区内容；仅在临时目录用合成样本验证公共规则，按扫描器原有要求校验已启用的私有规则。输出不含路径和规则原文。
+
+- 退出 **0**：`owner=managed config=active` 且各项检查通过。`mode=public` 对应 `private=disabled`；需要私有检查时必须看到 `mode=private` 和 `private=ok`。
+- 退出 **1**：未安装、异常或无法确认。`not-installed` 表示未发现安装记录，确认无既有配置后按需安装。`missing-reference`、`missing-file`、`missing-hookspath` 分别表示缺少登记、目标文件或生效路径；`broken-reference` 表示引用不匹配。`legacy` 或 `legacy-*` 提示改名前的引用或键。先核对原设置和备份，模式不明时不要按公共模式重装。
+- `owner=custom` 表示自定义配置，`owner=unknown` 表示归属未证实。即使实际目录恰好是 `.githooks`，也不能据此覆盖。`overridden` 时核对配置优先级。`missing`、`not-executable`、`unexpected`、`unsafe` 分别提示缺失、无执行权限、内容不符或符号链接；`invalid` 时检查对应规则和权限。暂停提交，解决后重新诊断。
+- 退出 **2**：诊断未完成，先核对 Git 工作树、配置可读性和语法。任何非零结果都不是修复授权，不要公开原始配置或工具日志。
+
+诊断是当前环境的快照，不替代实际提交拦截测试。变更钩子或扫描器时同步复核诊断中的入口模板和 `SCANNER_SHA256`。使用已安装的指定版本 Gitleaks，运行 `python3 -I scripts/test_security_hooks.py` 在临时仓库验证多工作树隔离、历史配置、异常分类和只读性。
+
+### 扫描范围
 
 | 命令 | 范围 |
 | --- | --- |
@@ -45,7 +58,7 @@ RelayGauge 的部署服务名、程序名、默认配置目录、环境变量和
 
 复用既有数据库前，应先停止旧入口并备份数据库及私有凭据。用新程序和原 `mysql.json`、原主密钥运行 `-init-db-identity`，该操作会验证可读取的历史密文后登记新身份表；不得清除旧表或更换主密钥来绕过验证。新入口通过 `-check-db` 后再单独安排服务切换。
 
-使用本机私有敏感信息规则的维护者，应在升级钩子前自行复核现有规则是否仍生效，并在自己的 Git 配置中把设置迁移至 `relaygauge.sensitivePatterns`、把私有规则文件移到新配置目录；仓库工具不会读取、迁移或删除旧私有设置。完成迁移后再次确认 `./scripts/check-sensitive.sh working` 的输出显示私有规则已加载。
+使用本机私有敏感信息规则的维护者，应在升级钩子前自行复核现有规则是否仍生效。只读诊断会识别旧 `modelcheck-security.config` 引用和 `modelcheck.sensitivePatterns` 键，不迁移或删除旧设置；当前扫描器不会加载旧键。确认归属和原模式后，在自己的 Git 配置中把设置迁移至 `relaygauge.sensitivePatterns`、把私有规则文件移到新配置目录。重新诊断并确认 `./scripts/check-sensitive.sh working` 的输出显示私有规则已加载。
 
 ## 使用部署脚本
 
