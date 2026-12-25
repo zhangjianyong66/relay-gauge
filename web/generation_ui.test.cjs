@@ -1830,3 +1830,37 @@ test("作品预览旁证显示运行中的当前题次和已记录事实", async
   assert.match(page.node("preview-fingerprint-result").textContent, /正在采样第 2\/3 题/);
   assert.match(page.node("preview-fingerprint-result").textContent, /gpt-5-nano/);
 });
+
+test("作品预览旁证可以取消排队中的运行", async () => {
+  const current = run(8, primary);
+  const page = await generationPage([current], [primary]);
+  const originalFetch = page.context.fetch;
+  const writes = [];
+  let active = { id: 11, work_id: 8, status: "queued", model: primary.model, created_at: new Date().toISOString() };
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/model-fingerprint/runs?work_id=8") return Response.json(active ? [active] : []);
+    if (path === "/api/model-fingerprint/runs") {
+      active = { ...active, status: "queued" };
+      return Response.json({ id: active.id }, { status: 202 });
+    }
+    const fingerprintCancel = /^\/api\/model-fingerprint\/runs\/(\d+)\/cancel$/.exec(path);
+    if (fingerprintCancel) {
+      writes.push({ id: Number(fingerprintCancel[1]), ...JSON.parse(options.body) });
+      active = { ...active, status: "error", error: "模型指纹运行已取消。" };
+      return Response.json({ id: Number(fingerprintCancel[1]) }, { status: 202 });
+    }
+    return originalFetch(path, options);
+  };
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(8).preview.click();
+  await settle();
+  page.node("preview-fingerprint-start").click();
+  await settle();
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, false);
+  page.node("preview-fingerprint-cancel").click();
+  await settle();
+  assert.deepEqual(writes, [{ id: 11, work_id: 8 }]);
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, true);
+});

@@ -269,6 +269,15 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"enabled": fingerprints.fingerprintAvailable()})
+	case "/api/model-fingerprint/package":
+		packages, ok := h.store.(interface {
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, packages.fingerprintPackageStatus())
 	case "/api/relays/browser/sites":
 		if h.relay == nil {
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
@@ -718,6 +727,43 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeStoreResult(w, http.StatusOK, map[string]bool{"cancelled": true}, fingerprints.cancelFingerprintRun(input.WorkID, input.RunID))
+	case "/api/model-fingerprint/package":
+		var input struct {
+			Action  string `json:"action"`
+			Dir     string `json:"directory"`
+			Digest  string `json:"digest"`
+			Version string `json:"version"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || input.Action == "" {
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作无效。")
+			return
+		}
+		packages, ok := h.store.(interface {
+			switchFingerprintPackage(fingerprintPackage) error
+			rollbackFingerprintPackage() error
+			disableFingerprintPackage() error
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		var err error
+		switch input.Action {
+		case "activate":
+			err = packages.switchFingerprintPackage(fingerprintPackage{Directory: input.Dir, Digest: input.Digest, Version: input.Version})
+		case "rollback":
+			err = packages.rollbackFingerprintPackage()
+		case "disable":
+			err = packages.disableFingerprintPackage()
+		default:
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作不受支持。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, packages.fingerprintPackageStatus(), err)
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget

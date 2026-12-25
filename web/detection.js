@@ -107,13 +107,20 @@
     const candidateCount = Number(result.candidate_count);
     const candidateLabel = Number.isFinite(candidateCount) && candidateCount > 0 ? ` · 参考库 ${candidateCount} 个候选` : "";
     const headline = element("p", "", `有效回答 ${questions.filter((question) => question.completed).length || 0}/3 · 用时 ${fingerprintElapsed(run)}${candidateLabel}`);
+    const match = result.requested_match === "exact"
+      ? `请求模型在本轮排名第 ${result.requested_rank}`
+      : "请求模型未收录于参考库，无法映射名次";
+    const explanation = element("p", "field-note", `${match}。排名只比较库内候选，不能证明模型身份；分数不是百分比。`);
     const ranking = element("ol", "preview-fingerprint-ranking");
     for (const candidate of result.ranking.slice(0, 3)) {
       const item = element("li");
-      item.append(element("span", "", candidate.id), element("strong", "", Number(candidate.score).toPrecision(6)));
+      const label = candidate.display_name && candidate.display_name !== candidate.id
+        ? `${candidate.display_name}（${candidate.id}）`
+        : candidate.id;
+      item.append(element("span", "", `第 ${candidate.rank || ranking.children.length + 1} 名 · ${label}`), element("strong", "", Number(candidate.score).toPrecision(6)));
       ranking.append(item);
     }
-    fingerprintResult.append(headline, ranking);
+    fingerprintResult.append(headline, explanation, ranking);
     const facts = element("p", "field-note", fingerprintQuestionFacts(questions));
     if (questions.length) fingerprintResult.append(facts);
     if (result.calibration === "calibrated") {
@@ -194,7 +201,7 @@
   async function cancelFingerprint() {
     const workID = currentReview?.run?.id;
     const latest = fingerprintRuns.get(workID)?.at(-1);
-    if (!workID || !latest || fingerprintCancel.disabled) return;
+    if (!workID || !latest || (latest.status !== "queued" && latest.status !== "running") || fingerprintCancel.disabled) return;
     fingerprintCancel.disabled = true;
     setFingerprintMessage("正在请求取消…");
     try {

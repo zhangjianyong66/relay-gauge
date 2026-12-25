@@ -291,3 +291,16 @@ func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testin
 		t.Fatalf("stopped run was replayed or misclassified: %q, runner calls %d", message, calls.Load())
 	}
 }
+
+func TestFingerprintResultFinalizesRequestedModelExplanation(t *testing.T) {
+	result := testFingerprintResult()
+	result.finalize(fingerprintTask{Model: "two", Package: fingerprintPackage{Version: "fixture-v1", Candidates: []string{"one", "two"}}}, nil)
+	if result.RequestedRank != 1 || result.RequestedMatch != "exact" {
+		t.Fatalf("missing exact requested-model explanation: %+v", result)
+	}
+	result = testFingerprintResult()
+	result.finalize(fingerprintTask{Model: "absent", Package: fingerprintPackage{Version: "fixture-v1", Candidates: []string{"one", "two"}}}, nil)
+	if result.RequestedRank != -1 || result.RequestedMatch != "not_in_reference" {
+		t.Fatalf("missing absent requested-model explanation: %+v", result)
+	}
+}

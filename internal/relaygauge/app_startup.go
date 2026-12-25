@@ -238,14 +238,23 @@ func configureFingerprintRunner(store *store) {
 		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package candidate index unavailable")
 		return
 	}
-	store.fingerprintPackage = fingerprintPackage{
-		Version:    fingerprintSamplingVersion,
-		Candidates: candidates,
-		Calibrated: calibrated,
-		Directory:  packageDir,
-		Digest:     packageDigest,
+	metadata, err := fingerprint.PackageCandidateMetadata(packageDir)
+	if err != nil || len(metadata) != len(candidates) {
+		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package candidate metadata unavailable")
+		return
 	}
-	store.fingerprintRunner = configuredFingerprintRunnerWithPreflight(packageDir, packageDigest, store.validateFingerprintTask)
+	details := make([]fingerprintCandidateMetadata, len(metadata))
+	for index, candidate := range metadata {
+		details[index] = fingerprintCandidateMetadata{ID: candidate.ID, DisplayName: candidate.DisplayName, Family: candidate.Family, FamilyName: candidate.FamilyName}
+	}
+	version := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_PACKAGE_VERSION"))
+	if version == "" {
+		version = fingerprintSamplingVersion
+	}
+	store.installFingerprintPackage(fingerprintPackage{
+		Version: version, Candidates: candidates, Metadata: details, Calibrated: calibrated,
+		Directory: packageDir, Digest: packageDigest,
+	})
 }
 
 // Serialize admission with shutdown so no Add can race the final Wait.

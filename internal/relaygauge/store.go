@@ -159,6 +159,8 @@ type store struct {
 	schedulerWake            chan struct{}
 	pendingTasks             map[int64]runTask
 	fingerprintPackage       fingerprintPackage
+	fingerprintPackages      map[string]fingerprintPackage
+	fingerprintPackageOrder  []string
 	fingerprintPending       map[int64]fingerprintTask
 	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
@@ -258,6 +260,7 @@ func (s *store) start(ctx context.Context, database string) error {
 	s.billingWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
+	s.fingerprintPackages = make(map[string]fingerprintPackage)
 	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
@@ -638,6 +641,14 @@ func (s *store) initialize(ctx context.Context) error {
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_control (
+			id TINYINT NOT NULL PRIMARY KEY,
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			package_version VARCHAR(128) CHARACTER SET ascii NULL,
+			package_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+			updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO model_fingerprint_control (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,
             enabled BOOLEAN NOT NULL DEFAULT FALSE,

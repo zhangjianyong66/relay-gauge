@@ -40,7 +40,11 @@ type fingerprintQuestion struct {
 
 type fingerprintCandidate struct {
 	ID          string   `json:"id"`
+	DisplayName string   `json:"display_name,omitempty"`
+	Family      string   `json:"family,omitempty"`
+	FamilyName  string   `json:"family_name,omitempty"`
 	Score       float64  `json:"score"`
+	Rank        int      `json:"rank"`
 	Probability *float64 `json:"probability,omitempty"`
 }
 
@@ -50,6 +54,8 @@ type fingerprintResult struct {
 	Ranking        []fingerprintCandidate `json:"ranking,omitempty"`
 	Calibration    string                 `json:"calibration,omitempty"`
 	CandidateCount int                    `json:"candidate_count"`
+	RequestedRank  int                    `json:"requested_rank,omitempty"`
+	RequestedMatch string                 `json:"requested_match,omitempty"`
 	PackageVersion string                 `json:"package_version"`
 }
 
@@ -123,6 +129,15 @@ func (result *fingerprintResult) finalize(task fingerprintTask, runErr error) st
 		result.PackageVersion = task.Package.Version
 	}
 	result.estimate(task.Price)
+	result.RequestedRank = -1
+	result.RequestedMatch = "not_in_reference"
+	for index, candidate := range result.Ranking {
+		if candidate.ID == task.Model {
+			result.RequestedRank = index + 1
+			result.RequestedMatch = "exact"
+			break
+		}
+	}
 	result.Calibration = ""
 	reason := result.failure(task.Package, runErr)
 	if reason != "" {

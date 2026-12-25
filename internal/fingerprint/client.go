@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	"relaygauge/internal/dubiaspackage"
@@ -24,6 +25,37 @@ type Client struct {
 
 func PackageCandidates(packageDir string) ([]string, bool, error) {
 	return readPackageContract(packageDir)
+}
+
+type CandidateMetadata struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+	Family      string `json:"family"`
+	FamilyName  string `json:"family_name"`
+}
+
+func PackageCandidateMetadata(packageDir string) ([]CandidateMetadata, error) {
+	data, err := os.ReadFile(filepath.Join(packageDir, dubiaspackage.BankName))
+	if err != nil {
+		return nil, errInvalidPackage
+	}
+	var bank struct {
+		Models []CandidateMetadata `json:"models"`
+	}
+	if json.Unmarshal(data, &bank) != nil || len(bank.Models) != dubiaspackage.ExpectedCandidates {
+		return nil, errInvalidPackage
+	}
+	seen := make(map[string]struct{}, len(bank.Models))
+	for _, candidate := range bank.Models {
+		if candidate.ID == "" || candidate.DisplayName == "" || candidate.Family == "" || candidate.FamilyName == "" {
+			return nil, errInvalidPackage
+		}
+		if _, ok := seen[candidate.ID]; ok {
+			return nil, errInvalidPackage
+		}
+		seen[candidate.ID] = struct{}{}
+	}
+	return bank.Models, nil
 }
 
 func (client Client) Score(ctx context.Context, input Input) (Response, error) {
