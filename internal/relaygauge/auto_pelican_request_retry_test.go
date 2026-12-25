@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,6 +77,43 @@ func TestAutoPelicanRequestRetryInterruptedMySQL(t *testing.T) {
 		t.Fatal("interrupted retry did not record the service stop")
 	}
 	fixture.checkCalls(t, map[string]int{"gpt-5": 2})
+}
+
+func TestAutoPelicanDisableAndReenableStopsCurrentRetryMySQL(t *testing.T) {
+	entry, _ := openRelayTestStore(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		close(started)
+		<-release
+		http.Error(response, "fixture failure", http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+	defer entry.close()
+	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":1,"auto_pelican_retry_count":2`)
+	saved, err := entry.saveStation(StationInput{Name: "toggle", BaseURL: upstream.URL, Model: "gpt-5", APIKey: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	if err := entry.recordCodexRequest(responses.RequestRecord{ID: "toggle-request", CodexCLI: true, StationID: station.ID,
+		GroupID: station.Groups[0].ID, Model: "gpt-5", Status: "success", StartedAt: time.Now().Add(-time.Second), FinishedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial request did not start")
+	}
+	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
+	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":1`)
+	close(release)
+	waitRequestRetryResults(t, entry, map[string]string{"gpt-5": "error"})
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("upstream calls=%d, want 1", got)
+	}
 }
 
 type requestRetryFixture struct {
