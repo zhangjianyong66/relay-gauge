@@ -239,6 +239,46 @@ func (f testRoundTripper) RoundTrip(request *http.Request) (*http.Response, erro
 	return f(request)
 }
 
+func TestStreamWithOptionsUsesFingerprintRequestShape(t *testing.T) {
+	const prompt = "frozen challenge"
+	transport := testRoundTripper(func(request *http.Request) (*http.Response, error) {
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload) != 6 {
+			t.Fatalf("request has %d fields, want only model, input, stream, store, reasoning and max_output_tokens", len(payload))
+		}
+		var reasoning map[string]string
+		if err := json.Unmarshal(payload["reasoning"], &reasoning); err != nil || reasoning["effort"] != "low" || len(reasoning) != 1 {
+			t.Fatalf("reasoning = %s, %v", payload["reasoning"], err)
+		}
+		var outputLimit int
+		if err := json.Unmarshal(payload["max_output_tokens"], &outputLimit); err != nil || outputLimit != 4096 {
+			t.Fatalf("max_output_tokens = %s, %v", payload["max_output_tokens"], err)
+		}
+		if _, ok := payload["tools"]; ok {
+			t.Fatal("fingerprint request must not include tools")
+		}
+		var envelope []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(payload["input"], &envelope); err != nil || len(envelope) != 1 || envelope[0].Role != "user" || len(envelope[0].Content) != 1 || envelope[0].Content[0].Text != prompt {
+			t.Fatalf("input = %s, %v", payload["input"], err)
+		}
+		body := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"1,2,3\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"fixture-response-model\",\"usage\":{\"input_tokens\":4,\"output_tokens\":3}}}\n\n"
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+	})
+	completion, err := StreamWithOptions(t.Context(), "https://api.example.test/v1", "fixture-request-model", "fixture-key", prompt, transport, RequestOptions{ReasoningEffort: "low", MaxOutputTokens: 4096, MaxResponseBytes: 128 << 10, DisableTools: true})
+	if err != nil || completion.Text != "1,2,3" || completion.ResponseModel != "fixture-response-model" {
+		t.Fatalf("StreamWithOptions() = %+v, %v", completion, err)
+	}
+}
+
 func TestStreamRequestAndProgress(t *testing.T) {
 	const whitespace = "data: {\"type\":\"response.output_text.delta\",\"delta\":\" \u3000\"}\r\n\r\n"
 	const withContent = "event: response.output_text.delta\rdata: {\rdata: \"delta\":\"鹈鹕🦤\"}\r\r"
