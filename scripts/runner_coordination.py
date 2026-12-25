@@ -119,6 +119,8 @@ def acquire(directory, slot, limit, report):
                 raise RuntimeError("等待重型回归超时，请重新发起")
             descriptor, owner = register(directory, slot, report)
             if descriptor is not None:
+                if limit and time.monotonic() - started >= limit:
+                    state["status"] = "timeout"
                 return descriptor
             if not owner:
                 if not limit and time.monotonic() - started > 0.5:
@@ -177,8 +179,10 @@ def coordinate(args, report, select_tests):
             raise RuntimeError("重型回归锁不可用，请复核") from None
         if state["previous_cleanup_unverified"]:
             print("警告：发现遗留运行描述，锁已释放不代表清理成功，请复核子进程和临时 MySQL。", file=sys.stderr)
-        state["status"] = "acquired"
         try:
+            if state["status"] == "timeout":
+                raise RuntimeError("等待重型回归超时，请重新发起")
+            state["status"] = "acquired"
             evidence.checkpoint(report, "after_acquire", stop=False)
             if any(report[field] != report["checkpoints"][-1][field] for field in ("commit", "tree", "worktree")):
                 changed(state)
@@ -194,7 +198,7 @@ def coordinate(args, report, select_tests):
                     changed(state)
             yield
         finally:
-            if report["cleanup"] == "unverified":
+            if report["cleanup"] == "unverified" or report.get("process_cleanup") == "unverified":
                 print("警告：本轮清理未确认，请复核子进程和临时 MySQL。", file=sys.stderr)
             else:
                 try:

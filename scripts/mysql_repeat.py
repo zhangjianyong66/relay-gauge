@@ -1,8 +1,9 @@
 """私有 MySQL 单用例诊断，不生成正式验收凭证。"""
 
+from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager
-import ctypes
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ import time
 
 import db_traffic
 import runner_evidence as evidence
-from exec_test_mysql import INTERRUPTS, PR_SET_CHILD_SUBREAPER, wait_for_children
+from exec_test_mysql import child_scope
 from test_manifest import OPTIONAL_TESTS, TRAFFIC_PACKAGE
 
 
@@ -73,31 +74,23 @@ def limit(deadline):
         signal.signal(signal.SIGALRM, previous)
 
 
-@contextmanager
-def build_children():
-    libc = ctypes.CDLL(None)
-    if Path('/proc/thread-self/children').read_text().strip() or libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
-        raise RuntimeError('无法隔离诊断编译进程')
-    try:
-        yield
-    finally:
-        previous = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
-        try:
-            remaining = wait_for_children(time.monotonic() + 5, force=True)
-        finally:
-            libc.prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-    if remaining:
-        raise RuntimeError('诊断编译结束时存在残留子进程')
+@dataclass(frozen=True, repr=False)
+class DiagnosticRun:
+    args: Namespace
+    env: dict
+    report: dict
+    binary: Path
+    deadline: float
 
 
-def build(binary, env, diagnostic, deadline):
+def build(run):
+    diagnostic = run.report['diagnostic']
     diagnostic['stop_reason'] = 'build_failed'
     name = diagnostic['test']
-    with build_children(), limit(deadline):
-        db_traffic.compile_test(binary, env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        listed = subprocess.check_output([binary, '-test.list', f'^{name}$'], cwd=TRAFFIC_PACKAGE,
-                                         env=env, stderr=subprocess.DEVNULL, text=True)
+    with child_scope(diagnostic, independent=True), limit(run.deadline):
+        db_traffic.compile_test(run.binary, run.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        listed = subprocess.check_output([run.binary, '-test.list', f'^{name}$'], cwd=TRAFFIC_PACKAGE,
+                                         env=run.env, stderr=subprocess.DEVNULL, text=True)
     if listed.splitlines() != [name]:
         diagnostic['stop_reason'] = 'test_not_found'
         raise RuntimeError('未找到唯一的指定顶层测试')
@@ -127,6 +120,9 @@ def verdict(events, report):
             or any(test != name and not test.startswith(name + '/') for test in tests)):
         return 'fail', 'process_error', '进程异常或用例事件不完整'
     if any(test['status'] == 'skip' for test in tests.values()):
+        if (events['go_exit'] or 'fail' in events['go_packages'].values()
+                or any(test['status'] == 'fail' for test in tests.values())):
+            return 'fail', 'failure_with_skip', '失败伴随跳过，停止诊断'
         return 'skip', 'skipped', '顶层或子用例跳过'
     counts = events['phase_counts']
     try:
@@ -144,26 +140,27 @@ def verdict(events, report):
     return 'pass', None, '顶层用例通过，清理已核实'
 
 
-def sample(args, env, report, binary, inventory, execute_go, timestamp, deadline):
-    diagnostic = report['diagnostic']
-    env['RELAYGAUGE_TEST_TIMINGS'] = '1'
-    command = ['go', 'tool', 'test2json', '-t', '-p', evidence.GO_PREFIX.rstrip('/'), binary,
+def sample(run, inventory, execute_go, timestamp):
+    args = run.args
+    diagnostic = run.report['diagnostic']
+    run.env['RELAYGAUGE_TEST_TIMINGS'] = '1'
+    command = ['go', 'tool', 'test2json', '-t', '-p', evidence.GO_PREFIX.rstrip('/'), run.binary,
                '-test.v=test2json', '-test.run', f'^{args.test}$', f'-test.timeout={args.timeout}s', '-test.parallel=1']
     for number in range(1, args.count + 1):
         started = time.monotonic()
-        if started >= deadline:
+        if started >= run.deadline:
             diagnostic['stop_reason'] = 'batch_timeout'
             raise Deadline('隔离诊断达到整批时限')
-        cutoff = min(started + args.timeout, deadline)
-        timeout = 'batch_timeout' if cutoff == deadline else 'round_timeout'
+        cutoff = min(started + args.timeout, run.deadline)
+        timeout = 'batch_timeout' if cutoff == run.deadline else 'round_timeout'
         entry = dict(number=number, started_at=timestamp(), status='fail', executed=False, completed=False,
                      inventory={}, phase_counts={}, phases={}, failure='process_error', summary='无法核实测试进程')
         diagnostic['rounds'].append(entry)
         events = dict(terminals=0, phase_counts=Counter())
         try:
-            with limit(cutoff):
-                execute_go(command, args, env, None, events, compiled_test=args.test)
-            entry['status'], entry['failure'], entry['summary'] = verdict(events, report)
+            with child_scope(entry), limit(cutoff):
+                execute_go(command, args, run.env, None, events, compiled_test=args.test)
+            entry['status'], entry['failure'], entry['summary'] = verdict(events, run.report)
         except Deadline:
             entry.update(failure=timeout, summary='达到时限，停止诊断')
         except KeyboardInterrupt:
@@ -174,6 +171,7 @@ def sample(args, env, report, binary, inventory, execute_go, timestamp, deadline
         finally:
             name = evidence.GO_PREFIX + args.test
             entry.update(executed=name in events.get('go_started', []), completed=name in events.get('tests', {}),
+                         test_status=events.get('tests', {}).get(name, {}).get('status'),
                          go_exit=events.get('go_exit'), phases=events.get('phases', {}), phase_counts=events['phase_counts'])
             try:
                 entry['inventory'] = inventory()
@@ -208,8 +206,7 @@ def summarize(report):
         batch['stop_reason'] = 'preflight_failed'
     elif batch['stop_reason'] == 'completed' and report['cleanup'] != 'pass':
         batch['stop_reason'] = 'cleanup_error'
-    batch['instance_removed'] = any(stage['name'] == 'mysql_cleanup' and stage['status'] == 'pass'
-                                    for stage in report['stages'])
+    batch.setdefault('instance_removed', False)
     executed = [entry for entry in rounds if entry['executed']]
     durations = [entry['seconds'] for entry in executed]
     failed = sum(entry['status'] == 'fail' for entry in executed)

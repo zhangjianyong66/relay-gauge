@@ -1,6 +1,5 @@
 """按本次测试范围探测依赖，不执行测试。"""
 
-import ctypes
 from functools import partial
 import json
 import os
@@ -8,7 +7,6 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -16,7 +14,7 @@ import tarfile
 import tempfile
 import time
 
-from exec_test_mysql import INTERRUPTS, PR_SET_CHILD_SUBREAPER, pidfd_call, storage_root, wait_for_children
+from exec_test_mysql import child_scope, defer_interrupts, pidfd_call, storage_root, wait_for_children
 from test_manifest import GITLEAKS_SUITES, TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW
 
 WORKBENCHES = ("A", "B", "C", "LEGACY", "PRE_STREAMING", "PRE_RETIREMENT")
@@ -69,11 +67,8 @@ def isolated(probe, timeout, env):
         except TimeoutError:
             return dict(reason="探测超时")
         finally:
-            previous = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
-            try:
+            with defer_interrupts():
                 wait_for_children(time.monotonic() + 5, force=True)
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def python_version():
@@ -302,13 +297,8 @@ def probes(args, selection, env):
 
 
 def check(args, selection, env, report):
-    libc = ctypes.CDLL(None)
-    if Path("/proc/thread-self/children").read_text().strip() or libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
-        raise RuntimeError("预检需要独立运行和 Linux 子进程收割支持")
-    try:
+    with child_scope(report, independent=True):
         run_probes(args, selection, env, report)
-    finally:
-        libc.prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
 
 
 def run_probes(args, selection, env, report):

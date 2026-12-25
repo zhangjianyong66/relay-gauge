@@ -1,6 +1,7 @@
 """看护本轮 mysqld：编排器请求时正常停机，控制管道断开时强制回收。"""
 
 import ctypes
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
 import select
@@ -13,6 +14,69 @@ import time
 INTERRUPTS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 SHUTDOWN = b"T"
 PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
+
+
+@contextmanager
+def defer_interrupts():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS | {signal.SIGALRM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def child_ids():
+    return set(map(int, Path('/proc/thread-self/children').read_text().split()))
+
+
+def reap_new_children(existing):
+    started = time.monotonic()
+    notified = set()
+    while True:
+        children = child_ids() - existing
+        if not children:
+            return notified
+        elapsed = time.monotonic() - started
+        if elapsed >= 8:
+            raise TimeoutError('无法确认后代进程清理')
+        for child in children:
+            with suppress(ProcessLookupError):
+                if os.waitpid(child, os.WNOHANG)[0]:
+                    continue
+                if elapsed >= 5:
+                    os.kill(child, signal.SIGKILL)
+                elif child not in notified:
+                    os.kill(child, signal.SIGTERM)
+                notified.add(child)
+        time.sleep(0.02)
+
+
+@contextmanager
+def child_scope(report, *, independent=False):
+    libc = ctypes.CDLL(None)
+    previous = ctypes.c_int()
+    existing = child_ids()
+    if independent and existing:
+        raise RuntimeError('预检需要独立的进程环境')
+    if libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(previous), 0, 0, 0) or libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+        raise RuntimeError('需要 Linux 子进程收割支持')
+    try:
+        yield
+    finally:
+        with defer_interrupts():
+            try:
+                try:
+                    remaining = reap_new_children(existing)
+                finally:
+                    if libc.prctl(PR_SET_CHILD_SUBREAPER, previous.value, 0, 0, 0):
+                        raise RuntimeError('无法恢复子进程收割设置')
+            except (OSError, RuntimeError):
+                report['process_cleanup'] = 'unverified'
+                raise RuntimeError('无法确认本轮后代进程清理') from None
+            report.setdefault('process_cleanup', 'pass')
+    if remaining:
+        raise RuntimeError('检测到残留子进程，已回收并停止')
 
 
 def wait_for_children(deadline, force=False):
@@ -104,7 +168,7 @@ def main():
 
     for signum in INTERRUPTS:
         signal.signal(signum, interrupt)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, INTERRUPTS)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, INTERRUPTS | {signal.SIGALRM})
     with subprocess.Popen(["mysqld", *sys.argv[1:]], stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as server:
         try:

@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -26,7 +26,7 @@ import runner_coordination
 import runner_evidence as evidence
 import runner_preflight
 from check_mysql_faults import verify_receipt, verify_self_tests
-from exec_test_mysql import INTERRUPTS, SHUTDOWN, pidfd_call, storage_root
+from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, go_packages, verify_python_suites)
 
@@ -302,15 +302,6 @@ def create_table_seconds(env):
     return int(value) / 1e12 if value else 0
 
 
-@contextmanager
-def defer_interrupts():
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
-    try:
-        yield
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
 class GuardExited(RuntimeError):
     pass
 
@@ -440,24 +431,27 @@ def remove_mysql_directory(work):
 
 
 @contextmanager
-def temporary_mysql(env, disk):
-    with mysql_attempt(env, disk) as current:
+def temporary_mysql(env, disk, diagnostic=None):
+    with mysql_attempt(env, disk, diagnostic) as current:
         if current is not None:
             yield current
             return
     print("mysqld 无法在 tmpfs 初始化，改用私有磁盘临时目录", file=sys.stderr)
-    with mysql_attempt(env, True) as fallback:
+    with mysql_attempt(env, True, diagnostic) as fallback:
         yield fallback
 
 
 @contextmanager
-def mysql_attempt(env, disk):
+def mysql_attempt(env, disk, diagnostic):
     parent, storage = storage_root(disk)
     instance = MySQLProcess()
     work = None
     try:
         try:
-            work = tempfile.mkdtemp(prefix="relaygauge-test-", dir=parent)
+            with defer_interrupts():
+                work = tempfile.mkdtemp(prefix="relaygauge-test-", dir=parent)
+                if diagnostic is not None:
+                    diagnostic['instance_removed'] = False
             root = Path(work)
             data = root / "data"
             data.mkdir()
@@ -504,6 +498,8 @@ def mysql_attempt(env, disk):
                 raise RuntimeError("无法确认临时 MySQL 退出，保留本轮目录等待复核")
             if work:
                 remove_mysql_directory(work)
+                if diagnostic is not None:
+                    diagnostic['instance_removed'] = True
 
 
 def run_mysql_fault(phase, storage):
@@ -538,13 +534,14 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
     report["cleanup"] = "unverified"
     report.update(mysql_identity="unverified", mysql_inventory="unverified")
     failure = None
+    diagnostic = report.get('diagnostic')
     with measured_stage(report, "mysql_lifecycle"):
-        with measured_stage(report, "mysql_startup"):
-            instance = temporary_mysql(env, mode == "disk")
-            with mysql_repeat.limit(deadline):
-                data, pid = instance.__enter__()
-            report["mysql_storage"] = env.get("RELAYGAUGE_TEST_MYSQL_STORAGE", "unknown")
+        instances = ExitStack()
         try:
+            with measured_stage(report, "mysql_startup"), mysql_repeat.limit(deadline):
+                instance = temporary_mysql(env, False, diagnostic) if diagnostic else temporary_mysql(env, mode == "disk")
+                data, pid = instances.enter_context(instance)
+                report["mysql_storage"] = env.get("RELAYGAUGE_TEST_MYSQL_STORAGE", "unknown")
             with mysql_repeat.limit(deadline):
                 before = snapshot(env, data, pid)
             report["mysql_identity"] = "pass"
@@ -578,18 +575,28 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
                 print("测试已中断，正在回收整个临时实例", file=sys.stderr)
             else:
                 raise RuntimeError("测试前后的实例、库或账号清单不一致，请检查本次残留") from failure
+        except mysql_repeat.Deadline:
+            if diagnostic and diagnostic.get('instance_removed'):
+                report['cleanup'] = 'pass'
+            raise
         finally:
-            with measured_stage(report, "mysql_cleanup"):
-                instance.__exit__(None, None, None)
-            if "checkpoints" in report:
-                evidence.checkpoint(report, "mysql_cleanup", stop=False)
+            with defer_interrupts():
+                if "mysql_storage" in report:
+                    with measured_stage(report, "mysql_cleanup"):
+                        instances.close()
+                    if "checkpoints" in report:
+                        evidence.checkpoint(report, "mysql_cleanup", stop=False)
+                else:
+                    instances.close()
     report["cleanup"] = report.get("mysql_fault_cleanup", "pass")
     if failure is not None:
         raise failure
 
 
 def test_environment(source, mode):
-    allowed = {"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES"}
+    allowed = set()
+    if mode not in ('quick', 'delivery'):
+        allowed.update({"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES"})
     if mode == "full":
         allowed.update({"PELICAN_TEST_BACKUP_DIR", "RELAYGAUGE_TEST_CODEX"})
         allowed.update("PELICAN_TEST_WORKBENCH_" + name for name in runner_preflight.WORKBENCHES)
@@ -771,10 +778,13 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
         proc.stdout.close()
+        report.update(tests=tests, go_exit=proc.returncode,
+                      phases={phase: value / 1e6 if diagnostic else round(value / 1e6, 3)
+                              for phase, value in phases.items()})
     elapsed = round(time.monotonic() - started, 3)
-    seconds = {k: round(v / 1e6, 3) for k, v in phases.items()}
+    seconds = report['phases']
     ddl = round(create_table_seconds(env) - ddl_before, 3) if measure_ddl else None
-    report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests, go_exit=status)
+    report.update(go_seconds=elapsed, create_table_seconds=ddl)
     if diagnostic:
         return
     if compiled_test:
@@ -886,28 +896,31 @@ def main():
         sys.exit(evidence.review(sys.argv[2:], selected_files))
     args = parse_args()
     started = time.monotonic()
-    env = test_environment(os.environ, args.mode)
     report = dict(format_version=1, run_id=secrets.token_hex(16), started_at=timestamp(), formal=args.formal,
                   evidence=dict(valid=False, reasons=[] if args.formal else ["development"]), checkpoints=[],
                   mode=args.mode, parallel=args.parallel, shuffle=args.shuffle, base=None, baseline=None,
                   python_counts={}, checked_scripts=[], stages=[], planned_stages=[], preflight={},
-                  optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env),
+                  optional_inputs=[], ranking_rows=None,
                   selection=None, status="fail", cleanup="not_started",
                   preflight_only=args.preflight,
                   host_os=platform.system(), python_version=platform.python_version())
     if args.mode == "mysql-repeat":
         report["diagnostic"] = mysql_repeat.plan(args)
-        env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
     if args.dry_run:
         announce_selection(select_tests(args, report))
         return
     try:
         evidence.checkpoint(report, "before_selection")
         selection = report["selection"] = select_tests(args, report)
-        selected = runner_preflight.scope(args.mode, selection)["accept"]
+        plan = runner_preflight.scope(args.mode, selection)
+        env = test_environment(os.environ, args.mode if plan['needs_mysql'] else 'quick')
+        if args.mode == 'mysql-repeat':
+            env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
+        report.update(optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env))
+        selected = plan['accept']
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
         report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight)
-        with runner_coordination.coordinate(args, report, select_tests):
+        with runner_coordination.coordinate(args, report, select_tests), child_scope(report):
             if args.mode == "affected":
                 announce_selection(selection)
             with measured_stage(report, "orchestrator"):
@@ -956,12 +969,20 @@ def main():
     print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
+def captured(command, env, *, stderr=None):
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as output:
+        result = subprocess.run(command, env=env, stdout=output, stderr=stderr, start_new_session=True)
+        output.seek(0)
+        result.stdout = output.read()
+        return result
+
+
 def run_node(files, env, report):
     counts = Counter()
     report.update(node="fail", node_files=files, node_results=[], node_counts=counts)
     for path in files:
-        node = subprocess.run(["node", "--test", "--test-reporter=tap", path], env=env, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with child_scope(report):
+            node = captured(["node", "--test", "--test-reporter=tap", path], env, stderr=subprocess.DEVNULL)
         summary = re.findall(r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)
         totals = {key: int(value) for key, value in summary}
         names = re.findall(r"^\s*ok \d+ - (.+)$", node.stdout, re.MULTILINE)
@@ -979,22 +1000,22 @@ def execute(args, selection, env, report):
         deadline = time.monotonic() + args.batch_timeout
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory).resolve() / "diagnostic.test"
+            run = mysql_repeat.DiagnosticRun(args, env, report, binary, deadline)
             with measured_stage(report, "go_build"):
-                mysql_repeat.build(binary, env, report["diagnostic"], deadline)
+                mysql_repeat.build(run)
             with database(args.mode, env, report, deadline=deadline) as inventory, measured_stage(report, "go_tests"):
-                mysql_repeat.sample(args, env, report, binary, inventory, execute_go, timestamp, deadline)
+                mysql_repeat.sample(run, inventory, execute_go, timestamp)
         return
-    with measured_stage(report, "orchestrator_tests"):
+    with measured_stage(report, "orchestrator_tests"), child_scope(report):
         report["orchestrator_passed"] = run_framework_tests()
     if args.mode in ("affected", "delivery"):
         if args.mode == "affected" and selection["tooling"]:
             with measured_stage(report, "script_checks"):
                 report["checked_scripts"] = check_changed_scripts(selection["paths"], env)
         for suite in selection["python_tests"]:
-            with measured_stage(report, suite):
+            with measured_stage(report, suite), child_scope(report):
                 print(f"运行 Python 专项 {suite}", flush=True)
-                result = subprocess.run([sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite], env=env,
-                                        text=True, stdout=subprocess.PIPE)
+                result = captured([sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite], env)
                 print(result.stdout, end="")
                 result.check_returncode()
                 count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", result.stdout, re.MULTILINE)
@@ -1019,7 +1040,7 @@ def execute(args, selection, env, report):
                                   compiled_test=test)
 
         with database(args.mode, env, report):
-            with measured_stage(report, 'db_traffic'):
+            with measured_stage(report, 'db_traffic'), child_scope(report):
                 db_traffic.run(args, env, report, invoke)
         return
     plan = runner_preflight.scope(args.mode, selection)
@@ -1037,7 +1058,7 @@ def execute(args, selection, env, report):
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
         fault_tests = db_mode in ("full", "disk") or bool(selection and selection["full"])
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
-            with measured_stage(report, "go_tests"):
+            with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
     if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"] or selection["python_tests"]):
         print("affected 未发现需要执行的代码测试。")
@@ -1045,8 +1066,8 @@ def execute(args, selection, env, report):
 
 def run_framework_tests():
     """Test the test-selection and safety logic before invoking project tests."""
-    result = subprocess.run([sys.executable, "scripts/test_run_tests.py"], env=test_environment(os.environ, "quick"),
-                            check=True, stdout=subprocess.PIPE)
+    result = captured([sys.executable, "scripts/test_run_tests.py"], test_environment(os.environ, "quick"))
+    result.check_returncode()
     try:
         passed = json.loads(result.stdout)
     except ValueError:

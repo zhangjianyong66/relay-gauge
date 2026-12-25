@@ -199,6 +199,7 @@ def verify_stages(report, selection, source):
 
 def verify_preflight(report, selection, source):
     inputs = report["optional_inputs"]
+    require(not inputs or runner_preflight.scope(report['mode'], selection)['needs_mysql'], '未选中数据库却声明可选配置')
     env = dict.fromkeys(inputs, "1")
     require(optional_inputs(env) == inputs, "可选配置摘要无效")
     rows = report["ranking_rows"]
@@ -478,6 +479,7 @@ def verify(report, select):
         selection = dict(python_tests=sorted(PYTHON_SUITES))
     require(json.dumps(report["selection"], sort_keys=True) == json.dumps(selection, sort_keys=True), "选测与提交差异不符")
     coordination = report["coordination"]
+    require(report["process_cleanup"] == "pass", "子进程清理未确认")
     require(coordination["parallel_verification"] is False, "并行验证不能代替正式验收")
     if heavy_run(report["mode"], selection):
         require(coordination["status"] == "acquired" and duration(coordination["wait_seconds"])

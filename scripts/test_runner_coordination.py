@@ -23,7 +23,7 @@ class CoordinationTests(unittest.TestCase):
         tools = self.root / "bin"
         tools.mkdir()
         for name in ("bash", "dirname", "git", "python3"):
-            (tools / name).symlink_to(shutil.which(name))
+            (tools / name).symlink_to(sys.executable if name == 'python3' else shutil.which(name))
         self.env = dict(PATH=str(tools), HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="",
                         PYTHONDONTWRITEBYTECODE="1", LANG="C.UTF-8")
         for name, version in (("node", "v24.0.0"), ("go", "go version go1.25.7 linux/amd64"),
@@ -126,6 +126,27 @@ raise SystemExit(1)
         self.assertTrue((second.events / "entered").exists())
         self.assertNotEqual(self.report(owner)["run_id"], self.report(second)["run_id"])
         self.assertEqual(self.report(second)["coordination"]["status"], "acquired")
+
+    def test_wait_deadline_includes_lock_registration(self):
+        tree = self.trees[0]
+        with (tree / "scripts/runner_coordination.py").open("a") as stream:
+            stream.write('''
+lock = fcntl.lockf
+def delayed_lock(*args):
+    lock(*args)
+    time.sleep(0.55)
+fcntl.lockf = delayed_lock
+''')
+        attempt = self.start(tree, "full", "--wait-seconds", "1")
+        self.release(attempt)
+        report = self.report(attempt)
+        self.assertNotEqual(attempt.returncode, 0)
+        self.assertEqual(report["coordination"]["status"], "timeout")
+        self.assertFalse(report["preflight"])
+        self.assertFalse((attempt.events / "entered").exists())
+        following = self.run_once(self.trees[1], "disk")
+        self.assertEqual(following["coordination"]["status"], "acquired")
+        self.assertFalse(following["coordination"]["previous_cleanup_unverified"])
 
     def test_interrupted_wait_and_unknown_revision_do_not_affect_holder(self):
         owner = self.hold(self.trees[0], "full")
@@ -310,6 +331,74 @@ print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
             self.assertTrue(self.report(run)["evidence"]["valid"])
             self.assertFalse(self.report(run)["coordination"]["previous_cleanup_unverified"])
         self.assertNotEqual(self.report(passed)["run_id"], self.report(waiting)["run_id"])
+
+    def test_detached_nested_cleanup_precedes_unlock(self):
+        tree = self.trees[0]
+        (tree / "scripts/test_run_tests.py").write_text('''import os, subprocess, sys
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", """
+import os, signal, time
+from pathlib import Path
+events = Path(os.environ['EVENTS'])
+def finish(*args):
+    (events / 'stopping').touch()
+    deadline = time.monotonic() + 4
+    while not (events / 'release').exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, finish)
+(events / 'detached').write_text(str(os.getpid()))
+(events / 'entered').touch()
+time.sleep(6)
+"""], start_new_session=True, stdout=subprocess.DEVNULL)
+child.wait()
+''')
+        owner = self.hold(tree, "full")
+        detached = Path("/proc", (owner.events / "detached").read_text())
+        owner.terminate()
+        self.until(lambda: owner.poll() is not None or (owner.events / "stopping").exists())
+        self.assertIsNone(owner.poll())
+        self.assertEqual(self.run_once(self.trees[1], "disk")["coordination"]["status"], "busy")
+        self.release(owner)
+        self.assertEqual(owner.returncode, 130)
+        self.assertFalse(detached.exists())
+        self.assertEqual(self.report(owner)["process_cleanup"], "pass")
+        self.assertFalse(self.run_once(self.trees[1], "disk")["coordination"]["previous_cleanup_unverified"])
+
+    def test_completed_self_test_with_live_descendant_stops_before_node(self):
+        tree = self.trees[0]
+        (tree / 'scripts/test_run_tests.py').write_text('''import json, os, subprocess, sys
+from pathlib import Path
+from check_mysql_faults import REQUIRED_SELF_TESTS
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], start_new_session=True)
+Path(os.environ['EVENTS'], 'detached').write_text(str(child.pid))
+print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
+''')
+        owner = self.start(tree, 'full')
+        report = self.report(owner)
+        self.assertEqual(owner.returncode, 1)
+        self.assertNotIn('node_tests', [stage['name'] for stage in report['stages']])
+        self.assertEqual(report['process_cleanup'], 'pass')
+        self.assertFalse(Path('/proc', (owner.events / 'detached').read_text()).exists())
+
+    def test_unverified_process_cleanup_leaves_warning_without_database(self):
+        tree = self.trees[0]
+        with (tree / 'scripts/exec_test_mysql.py').open('a') as stream:
+            stream.write('''
+read_children = child_ids
+def child_ids():
+    if Path(os.environ['EVENTS'], 'finished').exists():
+        raise OSError('private-marker')
+    return read_children()
+''')
+        owner = self.start(tree, 'full')
+        self.release(owner)
+        report = self.report(owner)
+        self.assertEqual(owner.returncode, 1)
+        self.assertEqual(report['process_cleanup'], 'unverified')
+        self.assertEqual(report['cleanup'], 'not_started')
+        self.assertNotIn('private-marker', (owner.events / 'output').read_text() + json.dumps(report))
+        self.assertTrue(self.run_once(self.trees[1], 'disk')['coordination']['previous_cleanup_unverified'])
 
     def test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools(self):
         owner = self.hold(self.trees[0], "full")

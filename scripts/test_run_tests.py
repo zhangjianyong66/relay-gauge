@@ -559,6 +559,7 @@ Path(sys.argv[2]).touch()
             self.assertTrue(cleaned.exists())
 
     def test_real_mysql_faults_run_on_full_suites_only(self):
+        tap = 'TAP version 13\n# Subtest: fixture\nok 1 - fixture\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# cancelled 0\n# todo 0\n'
         for mode, path, expected in (("quick", None, False), ("full", None, True), ("disk", None, True),
                                      ("affected", "go.mod", True),
                                      ("affected", "internal/relaygauge/group_rankings.go", False)):
@@ -566,7 +567,7 @@ Path(sys.argv[2]).touch()
             with self.subTest(mode=mode, path=path), patch.object(run_tests, "run_framework_tests"), \
                     patch.object(run_tests, "database") as database, patch.object(run_tests, "local_upstream"), \
                     patch.object(run_tests, "run_go"), patch.object(run_tests, "check_changed_scripts"), \
-                    patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")):
+                    patch.object(run_tests, "captured", return_value=SimpleNamespace(returncode=0, stdout=tap)):
                 run_tests.execute(SimpleNamespace(mode=mode), selection, {}, {})
                 self.assertEqual(database.call_args.kwargs["fault_tests"], expected)
 
@@ -632,7 +633,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.tools = self.repo / ".git/bin"
         self.tools.mkdir()
         for tool in ("bash", "dirname", "git", "python3"):
-            (self.tools / tool).symlink_to(shutil.which(tool))
+            (self.tools / tool).symlink_to(sys.executable if tool == 'python3' else shutil.which(tool))
         self.env["PATH"] = str(self.tools)
         scripts = self.repo / "scripts"
         scripts.mkdir()
@@ -924,6 +925,25 @@ ok 1 - $name
         self.verify(dict(report, ranking_rows=None), "HEAD", code=1)
         self.verify(dict(report, optional_inputs=[*report["optional_inputs"], "RELAYGAUGE_RANKING_WRITES"]), "HEAD", code=1)
 
+    def test_database_options_are_absent_without_selected_mysql(self):
+        self.env.update(RELAYGAUGE_TEST_INTERPOLATE='1', RELAYGAUGE_RANKING_ROWS='1000', RELAYGAUGE_RANKING_WRITES='1')
+        self.go_fixture([dict(Action='run', Test='TestFirst'), dict(Action='pass', Test='TestFirst'), dict(Action='pass')])
+        self.commit()
+        tool = self.tools / 'go'
+        tool.write_text(tool.read_text().replace('printf', '''test -z "$RELAYGAUGE_RANKING_ROWS$RELAYGAUGE_RANKING_WRITES$RELAYGAUGE_TEST_INTERPOLATE" || exit 1
+printf'''))
+        result, report = self.reported('quick', '--formal')
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(report['optional_inputs'], [])
+        self.assertIsNone(report['ranking_rows'])
+        self.verify(report, 'HEAD')
+        self.verify(dict(report, optional_inputs=['RELAYGAUGE_TEST_INTERPOLATE']), 'HEAD', code=1)
+        (self.repo / 'README.md').touch()
+        result, report = self.reported('affected', '--base', 'HEAD', '--preflight')
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(report['optional_inputs'], [])
+        self.assertIsNone(report['ranking_rows'])
+
     def test_quick_mysql_needs_fixture_evidence_including_subtests(self):
         sql = "TestCodexModelRouteMigrationMySQL"
         other = "TestDiscoverSavedStationUsesDirect"
@@ -977,7 +997,8 @@ ok 1 - $name
     def test_verify_requires_mysql_identity_inventory_faults_and_cleanup(self):
         report = self.mysql_report()
         self.verify(report, "HEAD", "--require-mysql")
-        for change in (dict(cleanup="unverified"), dict(mysql_identity="fail"), dict(mysql_inventory="fail"),
+        for change in (dict(process_cleanup="unverified"), dict(cleanup="unverified"),
+                       dict(mysql_identity="fail"), dict(mysql_inventory="fail"),
                        dict(mysql_fault_evidence=[]), dict(mysql_fault_cleanup="unverified"), dict(mysql_storage="unknown"),
                        dict(phases={}), dict(phases=dict(report["phases"], create_database=0))):
             self.verify(dict(report, **change), "HEAD", code=1)

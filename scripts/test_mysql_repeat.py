@@ -113,7 +113,9 @@ if scenario == 'skip':
     emit('pass', '')
     sys.exit()
 emit('run', name+'/child')
-emit('skip' if scenario == 'child_skip' else 'pass', name+'/child')
+emit('skip' if scenario in ('child_skip', 'mixed') else 'pass', name+'/child')
+if scenario == 'mixed':
+    scenario = 'fail'
 for phase in ('create_database', 'drop_database', 'drop_user'):
     if scenario != phase:
         emit('output', output='test_phase '+phase+' 2500')
@@ -132,6 +134,15 @@ if scenario == 'crash':
     emit('fail')
     emit('fail', '')
     sys.exit(1)
+if scenario == 'late_stall':
+    import time
+    emit('pass')
+    time.sleep(4)
+if scenario == 'detached':
+    import subprocess
+    orphan = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], start_new_session=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root/'detached').write_text(str(orphan.pid))
 if scenario not in ('pass', 'fail'):
     scenario = 'pass'
 emit(scenario)
@@ -199,6 +210,16 @@ sys.exit(int(scenario == 'fail'))
                     self.assertNotEqual(report['mysql_inventory'], 'pass')
                 self.assertFalse(Path((self.tools / 'instance').read_text()).exists())
 
+    def test_mysql_repeat_failure_with_skip_counts_failure_and_stops(self):
+        self.repeat_tools('mixed', 'pass')
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--statistics', '--count', '2')
+        self.assertEqual(result.returncode, 1)
+        batch = report['diagnostic']
+        self.assertEqual(batch['stop_reason'], 'failure_with_skip')
+        self.assertEqual([batch[key] for key in ('failed', 'skipped', 'first_failure', 'failure_rate', 'not_run')],
+                         [1, 0, 1, 1, 1])
+        self.assertEqual(report['cleanup'], 'pass')
+
     def test_mysql_repeat_early_stop_excludes_unattempted_rounds(self):
         self.repeat_tools('pass', 'fail', 'pass')
         result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--count', '3')
@@ -211,6 +232,32 @@ sys.exit(int(scenario == 'fail'))
         self.assertEqual(batch['first_failure'], 2)
         self.assertEqual(batch['longest_failure_streak'], 1)
         self.assertEqual(report['cleanup'], 'pass')
+
+    def test_mysql_repeat_detached_descendant_stops_statistics(self):
+        self.repeat_tools('detached', 'pass')
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--count', '2', '--statistics')
+        self.assertEqual(result.returncode, 1)
+        batch = report['diagnostic']
+        self.assertEqual(batch['stop_reason'], 'process_error')
+        self.assertEqual((batch['completed'], batch['failed'], batch['not_run']), (1, 1, 1))
+        self.assertEqual(batch['rounds'][0]['process_cleanup'], 'pass')
+        self.assertFalse(Path('/proc', (self.tools / 'detached').read_text()).exists())
+        self.assertEqual(report['cleanup'], 'pass')
+        self.assertTrue(batch['instance_removed'])
+
+    def test_mysql_repeat_timeout_keeps_observed_terminal_and_timings(self):
+        self.repeat_tools('late_stall', 'pass')
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--count', '2', '--timeout', '1')
+        self.assertEqual(result.returncode, 1)
+        batch = report['diagnostic']
+        self.assertEqual(batch['stop_reason'], 'round_timeout')
+        self.assertEqual((batch['completed'], batch['failed'], batch['not_run']), (1, 1, 1))
+        entry, = batch['rounds']
+        self.assertEqual((entry['test_status'], entry['status']), ('pass', 'fail'))
+        self.assertLess(entry['go_exit'], 0)
+        self.assertEqual(entry['phase_counts'], {'create_database': 1, 'drop_database': 1, 'drop_user': 1})
+        self.assertEqual(entry['phases'], {'create_database': 0.0025, 'drop_database': 0.0025, 'drop_user': 0.0025})
+        self.assertEqual((entry['process_cleanup'], report['cleanup'], batch['instance_removed']), ('pass', 'pass', True))
 
     def test_mysql_repeat_deadlines_stop_and_reap(self):
         self.repeat_tools('pass', 'stall', 'pass')
@@ -262,6 +309,23 @@ sys.exit(int(scenario == 'fail'))
         self.assertFalse((self.tools / 'runs').exists())
         self.assertFalse(Path((self.tools / 'instance').read_text()).exists())
         self.assertLess(time.monotonic() - started, 4)
+
+    def test_mysql_repeat_batch_deadline_during_guard_handoff(self):
+        self.repeat_tools('pass')
+        guard = self.repo / 'scripts/exec_test_mysql.py'
+        guard.write_text(guard.read_text().replace('            os.write(1, f"{server.pid}', '''
+            if '--initialize-insecure' not in sys.argv:
+                Path(os.environ['FIXTURE'], 'handoff').write_text(str(server.pid))
+                time.sleep(1.3)
+            os.write(1, f"{server.pid}'''))
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--batch-timeout', '1')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(report['diagnostic']['stop_reason'], 'batch_timeout')
+        self.assertFalse(Path('/proc', (self.tools / 'handoff').read_text()).exists())
+        self.assertFalse(Path((self.tools / 'instance').read_text()).exists())
+        self.assertTrue(report['diagnostic']['instance_removed'])
+        self.assertEqual(report['cleanup'], 'pass')
+        self.assertFalse((self.tools / 'runs').exists())
 
     def test_mysql_repeat_build_timeout_reaps_compiler_before_startup(self):
         self.repeat_tools('pass')
