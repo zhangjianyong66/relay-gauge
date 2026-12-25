@@ -1,10 +1,10 @@
 # 父子工单验收清单与交付检查
 
-关单前用它列出待核对项，关单后用它查漏勾。工具只通过 `gh api` 发起 GET 请求，不改正文、状态、标签或评论，不会自动勾选或关单。
+只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。工具只通过 `gh api` 发起 GET 请求，不写入远端、不合并、不重跑 CI。
 
 ## 运行
 
-需要 Python 3.9+、支持 `gh api --paginate --slurp` 的 GitHub CLI 和父子工单读取权限。使用已登录的 `gh`，在项目根目录运行：
+需要 Python 3.9+ 和支持 `gh api --paginate --slurp` 的 GitHub CLI。检查清单还需要父子工单读取权限。使用已登录的 `gh`，在项目根目录运行：
 
 ```bash
 gh repo view --json nameWithOwner
@@ -39,6 +39,27 @@ python3 -I scripts/test_issue_check.py
 测试使用临时 `gh` 和合成数据，不读取真实账号或访问网络。包括模拟 #261 已关闭但六项未勾选的历史场景，并非当前工单状态。
 
 联合检查复用 `issue_check.check_issues(parent_number)` 和 `print_report(issues)`。前者返回父单在首位的 `list[Issue]`，无法核实时抛出 `VerificationError`。按 `repository`、`number` 关联证据；`state`、`state_reason` 是关闭依据，`checked`、`missing`、`has_checklist`、`complete`、`closed_with_gaps` 是清单依据。`body_html`、`comment_count` 用于核对人工验收和评论分页，不输出完整正文。
+
+## 独立验收合并后 CI
+
+只需当前仓库、PR、分支、提交和 Actions 的读取权限。仅提供 PR 编号，不传父单、`--phase` 或 `--closing`，也不查询工单或评论。目标分支默认为 `reg`，可用 `--branch` 指定。编号仅为示例：
+
+```bash
+python3 -I scripts/delivery_check.py --ci-only --pr 335
+python3 -I scripts/delivery_check.py --ci-only --pr 335 --wait --timeout-minutes 15 --json
+```
+
+先从当前仓库取得预期仓库名，核对 PR 目标和已合并状态。分支顶端须等于合并提交，或经比较证实包含它。按[合并与证据](#合并与证据)的共同标准核对唯一运行和四项任务；通知任务不计入。独立模式只查原 SHA，不枚举后续提交，即使后续 CI 成功也不能替代原提交的取消或失败。
+
+- 默认立即检查一次。按运行 ID 和轮次分页读取任务，每行须有非空名称和唯一的正整数任务 ID，逐项核对分支、SHA、运行 ID、轮次。先记录任务状态，再查询同一 SHA 复核运行 ID、轮次、状态和结论。仅同一运行进入新轮次时丢弃旧任务并重新核对；同轮不能用后续成功覆盖失败、取消、跳过或异常证据，已完成的运行不能回退或改判。
+- `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次；暂时性网络错误每隔 30 秒重试，全程最多额外 3 次。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，超时保留最后状态。
+- 等待进展仅在状态变化时写入标准错误。`--json` 的标准输出是一个对象：`pr`、`branch`、`merge_sha`、`contains_merge`，运行的 `run_id`、`run_attempt`、`status`、`conclusion`、`url`，四项 `jobs`，验收 `result` 和原因 `reasons`，以及 `elapsed_seconds`、`query_count`（含首次的检查轮数，不是 HTTP 请求数）、`retries`。未核实的字段为 `null`，任务 `unknown` 表示无法判断，`missing` 表示该轮未列出。不能只看运行的 `conclusion`。
+
+| 退出码 | 验收结果 | 含义 |
+| --- | --- | --- |
+| `0` | `passed` | 同一轮的运行和四项任务均已完成且成功。 |
+| `1` | `blocked` | 目标不符、未合并、分支不包含、未完成、未通过、快照变化未确认或等待超时。 |
+| `2` | `unverified` | 权限或接口异常、分支比较状态与共同祖先矛盾、分页不完整、运行重复或消失、ID 漂移、来源或任务身份错误、已完成运行缺少必需任务或任务重复。参数错误也返回 `2`，仅输出用法提示，不回显输入。 |
 
 ## PR、CI 与交付联合检查
 
@@ -78,7 +99,9 @@ python3 -I scripts/delivery_check.py 320 335 --phase after
 
 联合检查退出码：`0` 仅表示所选阶段的机械条件满足；`1` 表示有阻塞或待人工确认项；`2` 表示参数、权限、分页、数据来源等无法核实。均只读，不批准、不勾选、不合并、不关闭。报告只供本地回读，对外仅记录脱敏结论。
 
-联合检查的隔离回归：
+## 交付检查隔离回归
+
+独立与联合模式共用[交付专项](test-framework.md#测试归属声明)，通过模拟 `gh`、合成分页和可控时钟验证，不访问远端：
 
 ```bash
 python3 -I scripts/test_delivery_check.py

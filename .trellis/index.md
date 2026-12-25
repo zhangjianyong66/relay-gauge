@@ -3,7 +3,7 @@
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
 - docs/test-environment.md — 选择本机回归、浏览器验收和临时工作台调试入口，核对外部访问与在线价格授权边界。
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
-- docs/test-framework.md — 审计 quick、affected、full、disk、race、accept、serve 的覆盖重叠、必要边界与本机/CI 分工。
+- docs/test-framework.md — 核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
 - docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。
 - docs/browser-extension-import-acceptance-report.md — 查看 ECS2 隔离工作台实测结果、官网 Key 清理记录和未完成事项。
@@ -25,6 +25,7 @@
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
 - docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
+- docs/issue-check.md — 核对父子工单清单、关单前后联合检查和独立合并后 CI 验收的等待、复查与退出码。
 - docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
 - .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
 - .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。

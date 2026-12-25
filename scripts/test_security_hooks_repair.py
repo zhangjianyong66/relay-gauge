@@ -75,8 +75,10 @@ class RepairTests(HookFixture):
 
     def test_private_migration_preserves_rules_and_both_hooks_enforce_real_commits(self):
         self.private()
+        self.preflight('config=legacy', 'mode=private')
         self.repair('apply', self.preview('private'))
         self.diagnose('mode=private', 'private=ok', status=0)
+        self.preflight('mode=private', 'private=ok', status=0)
         sample = self.repo / 'example.txt'
         for violation, rule in [('MARKER.invalid', 'private-1'), ('sk-' + 'x' * 24, 'literal-api-token')]:
             for content, message in [(violation, 'safe'), ('safe', violation)]:

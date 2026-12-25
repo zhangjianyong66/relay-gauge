@@ -30,14 +30,8 @@ jobs:
           ./scripts/install-security-hooks.sh --tool-only
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Test scanner and local hooks
-        run: python3 -I scripts/test_check_sensitive.py
-
-      - name: Test delivery checks and security hooks
-        run: |
-          for test_file in scripts/test_*_check.py scripts/test_security_hooks*.py; do
-            python3 -I -B "$test_file" || exit 1
-          done
+      - name: Verify and run all Python delivery suites
+        run: ./scripts/test.sh delivery
 
       - name: Check all commits pending for main and current files
         env:

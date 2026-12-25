@@ -14,12 +14,26 @@ class VerificationError(Exception):
     """未取得可核实的完整工单数据。"""
 
 
-def read_api(endpoint, *options):
+class NetworkError(VerificationError):
+    """可暂时重试的网络错误，不保留 gh 的原始诊断。"""
+
+
+def read_api(endpoint, *options, timeout=60):
     command = ["gh", "api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json", endpoint, *options]
     try:
-        result = subprocess.run(command, capture_output=True, check=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        raise VerificationError("GitHub 查询失败，请检查 gh、网络和工单读取权限") from None
+        result = subprocess.run(command, capture_output=True, check=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise NetworkError("GitHub 网络查询超时") from None
+    except subprocess.CalledProcessError as error:
+        diagnostic = error.stderr.lower()
+        if re.search(rb"http 4\d\d\b", diagnostic):
+            raise VerificationError("GitHub 请求被拒绝，请检查目标和读取权限") from None
+        if re.search(rb"timeout|timed out|connection (reset|refused)|temporary failure|"
+                     rb"unexpected eof|network is unreachable|http (502|503|504)\b", diagnostic):
+            raise NetworkError("GitHub 网络暂时异常") from None
+        raise VerificationError("GitHub 查询失败，请检查 gh、网络和读取权限") from None
+    except OSError:
+        raise VerificationError("无法执行 gh，请检查安装和权限") from None
     try:
         return json.loads(result.stdout)
     except ValueError:
