@@ -234,6 +234,38 @@ func waitPelicanWorks(t *testing.T, entry *store, count int, status string) runV
 	}
 }
 
+func TestPelicanIdleExpiryWaitsForFirstRequestAt1500MySQL(t *testing.T) {
+	entry, _ := openRelayTestStore(t)
+	day := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	setPelicanTestClock(t, day.Add(8*time.Hour), entry)
+	autoSettingsAPI(t, entry, combinedPelicanFields)
+	var calls atomic.Int32
+	target := pelicanTestTarget(t, entry, func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writeGenerationStream(response, "<html><svg>pelican</svg></html>")
+	})
+	if _, err := entry.startDetectionRun(target); err != nil {
+		t.Fatal(err)
+	}
+	morning := waitPelicanWorks(t, entry, 1, "success")
+	for _, hour := range []time.Duration{10, 15} {
+		setPelicanTestClock(t, day.Add(hour*time.Hour), entry)
+		if err := entry.processAutoPelican(); err != nil {
+			t.Fatal(err)
+		}
+		if work := waitPelicanWorks(t, entry, 1, "success"); work.ID != morning.ID || calls.Load() != 1 {
+			t.Fatalf("%02d:00 without traffic: expected only the 08:00 generation", hour)
+		}
+	}
+	if code := pelicanBusinessRequest(entry, target, true, func() int { return 200 }); code != 200 {
+		t.Fatalf("first request at 15:00 returned %d", code)
+	}
+	expired := waitPelicanWorks(t, entry, 2, "success")
+	if calls.Load() != 2 || !slices.Equal(expired.PelicanReasons, []string{"expired"}) {
+		t.Fatal("first request at 15:00 should trigger exactly one expired generation")
+	}
+}
+
 func TestPelicanRollingValidityMySQL(t *testing.T) {
 	database := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
