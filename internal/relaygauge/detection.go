@@ -109,13 +109,30 @@ func loadFailedDetectionTargets(ctx context.Context, tx *sql.Tx, scope detection
 
 // loadDetectionTargets returns targets whose latest manual judgment matches the requested verdict.
 func loadDetectionTargets(ctx context.Context, tx *sql.Tx, scope detectionTarget, judgment string, candidates map[int64][]string) ([]detectionTarget, error) {
+	conclusions, err := loadDetectionConclusions(ctx, tx, scope, candidates != nil)
+	if err != nil {
+		return nil, err
+	}
+	targets := []detectionTarget{}
+	for _, conclusion := range conclusions {
+		if candidates != nil {
+			candidates[conclusion.GroupID] = append(candidates[conclusion.GroupID], conclusion.Model)
+		}
+		if conclusion.Judgment != nil && *conclusion.Judgment == judgment {
+			targets = append(targets, conclusion.detectionTarget)
+		}
+	}
+	return targets, nil
+}
+
+func loadDetectionConclusions(ctx context.Context, tx *sql.Tx, scope detectionTarget, includePending bool) ([]detectionConclusion, error) {
 	// All-model rankings also need to know about models with unreviewed works.
 	query := `SELECT r.id, r.station_id, g.id, r.model, r.created_at, d.judgment
 		FROM runs r JOIN run_groups rg ON rg.run_id = r.id
 		JOIN station_groups g ON g.id = rg.group_id AND g.station_id = r.station_id
 		LEFT JOIN run_detection d ON d.run_id = r.id
 		WHERE r.status = 'success'`
-	if candidates == nil {
+	if !includePending {
 		query += " AND d.judgment IS NOT NULL"
 	}
 	var args []any
@@ -143,16 +160,7 @@ func loadDetectionTargets(ctx context.Context, tx *sql.Tx, scope detectionTarget
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	targets := []detectionTarget{}
-	for _, conclusion := range detectionConclusions(works) {
-		if candidates != nil {
-			candidates[conclusion.GroupID] = append(candidates[conclusion.GroupID], conclusion.Model)
-		}
-		if conclusion.Judgment != nil && *conclusion.Judgment == judgment {
-			targets = append(targets, conclusion.detectionTarget)
-		}
-	}
-	return targets, nil
+	return detectionConclusions(works), nil
 }
 
 func encodeDetectionTargets(targets []detectionTarget) (string, error) {

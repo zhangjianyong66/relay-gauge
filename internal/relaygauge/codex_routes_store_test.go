@@ -117,9 +117,8 @@ func TestCodexRouteReviewAndAvailabilityMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	upstream, err := s.responsesUpstream(key, model)
-	if err != nil || upstream.GroupID != first {
-		t.Fatalf("forwarding after a failed review used group %d, error %v", upstream.GroupID, err)
+	if _, err := s.responsesUpstream(key, model); !errors.Is(err, responses.ErrQualityUnavailable) {
+		t.Fatalf("strict routing after a failed review returned %v", err)
 	}
 	catalog, err := s.responsesUpstream(key, "")
 	if err != nil || len(catalog.Models) != 1 || catalog.Models[0] != model {
