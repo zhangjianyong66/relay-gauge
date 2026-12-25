@@ -1123,10 +1123,24 @@
   });
   let detectionSettingsOpener;
   const autoEnabled = byId("auto-pelican-enabled");
+  const autoMode = byId("auto-pelican-mode");
   const autoInterval = byId("auto-pelican-interval");
   const autoCustom = byId("auto-pelican-custom-interval");
-  const syncAutoInterval = () => { autoCustom.hidden = autoInterval.value !== "custom"; autoCustom.required = !autoCustom.hidden; };
-  autoInterval.addEventListener("change", syncAutoInterval);
+  const autoRequestThreshold = byId("auto-pelican-request-threshold");
+  const autoRequestThresholdField = byId("auto-pelican-request-threshold-field");
+  const syncAutoMode = () => {
+    const requestMode = autoMode.value === "requests";
+    byId("auto-pelican-interval-field").hidden = requestMode;
+    autoInterval.disabled = requestMode;
+    autoCustom.hidden = requestMode || autoInterval.value !== "custom";
+    autoCustom.disabled = autoCustom.hidden;
+    autoCustom.required = !autoCustom.hidden;
+    autoRequestThreshold.disabled = !requestMode;
+    autoRequestThresholdField.hidden = !requestMode;
+    autoRequestThreshold.required = requestMode;
+  };
+  autoInterval.addEventListener("change", syncAutoMode);
+  autoMode.addEventListener("change", syncAutoMode);
   // The settings API requires the original rollback snapshot on every save.
   let legacyProxyURL;
   let savedAuto;
@@ -1142,11 +1156,13 @@
       byId("detection-total-timeout").value = settings.detection_timeouts.total_timeout_ms / 60000;
       byId("detection-idle-timeout").value = settings.detection_timeouts.idle_timeout_ms / 1000;
       autoEnabled.checked = settings.auto_pelican_enabled ?? false;
+      autoMode.value = ["time", "requests"].includes(settings.auto_pelican_mode) ? settings.auto_pelican_mode : "time";
       const intervalValue = Number(settings.auto_pelican_interval_minutes ?? 5);
       autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
       autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
-      syncAutoInterval();
-      savedAuto = { enabled: autoEnabled.checked, interval: autoInterval.value };
+      autoRequestThreshold.value = String(settings.auto_pelican_request_threshold ?? 200);
+      syncAutoMode();
+      savedAuto = { enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value, threshold: Number(autoRequestThreshold.value) };
       detectionTimeoutSave.disabled = false;
     }).catch((error) => {
       setMessage(detectionTimeoutMessage, error.message, true);
@@ -1158,13 +1174,19 @@
     event.preventDefault();
     detectionTimeoutSave.disabled = true;
     detectionTimeoutMessage.hidden = true;
-    const interval = autoInterval.value === "custom" ? Number(autoCustom.value) : Number(autoInterval.value);
-    const auto = { enabled: autoEnabled.checked, interval: String(interval) };
-    const changed = auto.enabled !== savedAuto.enabled || auto.interval !== savedAuto.interval;
+    const auto = {
+      enabled: autoEnabled.checked,
+      mode: autoMode.value,
+      interval: autoInterval.disabled ? savedAuto.interval : Number(autoInterval.value === "custom" ? autoCustom.value : autoInterval.value),
+      threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
+    };
+    const changed = auto.enabled !== savedAuto.enabled || auto.interval !== savedAuto.interval || auto.mode !== savedAuto.mode || auto.threshold !== savedAuto.threshold;
     void request("/api/workspace-settings", {
       ...(changed && {
         auto_pelican_enabled: auto.enabled,
-        auto_pelican_interval_minutes: Number(auto.interval),
+        auto_pelican_interval_minutes: auto.interval,
+        auto_pelican_mode: auto.mode,
+        auto_pelican_request_threshold: auto.threshold,
       }),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,

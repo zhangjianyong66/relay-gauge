@@ -242,9 +242,11 @@ func (s *store) start(ctx context.Context, database string) error {
 		err = s.ensureLegacyProxyNode(ctx)
 	}
 	if err == nil {
-		_, err = s.conn.ExecContext(ctx, `UPDATE auto_pelican_settings
-            SET next_check_ms = IF(enabled, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED)
-                + interval_minutes * 60000, 0) WHERE id = 1`)
+		_, err = s.conn.ExecContext(ctx, `UPDATE auto_pelican_settings a
+			JOIN auto_pelican_request_settings r ON r.id = a.id
+			SET a.next_check_ms = IF(a.enabled AND r.mode = 'time',
+				CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) + a.interval_minutes * 60000, 0)
+			WHERE a.id = 1`)
 	}
 	if err == nil {
 		err = releaseLock(ctx, s.conn, initializationLock)
@@ -645,6 +647,17 @@ func (s *store) initialize(ctx context.Context) error {
             next_check_ms BIGINT NOT NULL DEFAULT 0
         ) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO auto_pelican_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
+			id TINYINT NOT NULL PRIMARY KEY,
+			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',
+			request_threshold INT UNSIGNED NOT NULL DEFAULT 200,
+			request_count BIGINT UNSIGNED NOT NULL DEFAULT 0
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS auto_pelican_counted_requests (
+			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO auto_pelican_request_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS workspace_notifications (
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			kind VARCHAR(40) CHARACTER SET ascii NOT NULL,

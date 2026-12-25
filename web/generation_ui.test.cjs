@@ -399,6 +399,26 @@ test("workspace settings can enable automatic pelican checks every ten minutes",
   assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
 });
 
+test("workspace settings can select request-count pelican checks", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(page.node("auto-pelican-mode").value, "time");
+  assert.equal(page.node("auto-pelican-request-threshold").value, "200");
+  assert.equal(page.node("auto-pelican-request-threshold").disabled, true);
+  page.node("auto-pelican-enabled").checked = true;
+  page.node("auto-pelican-mode").value = "requests";
+  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
+  assert.equal(page.node("auto-pelican-custom-interval").disabled, true);
+  assert.equal(page.node("auto-pelican-request-threshold").required, true);
+  page.node("auto-pelican-request-threshold").value = "37";
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "requests");
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 37);
+});
+
 test("history cards open request details and use the saved model in the preview heading", async () => {
   const item = { ...run(1, primary), metrics: { input_tokens: 120, cached_tokens: 96, output_tokens: 24, characters: 9, duration_ms: 1400 } };
   const page = await generationPage([item], [primary]);

@@ -545,7 +545,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		var proxyURL string
 		var view detectionTimeoutSettingsView
 		var auto *autoPelicanSettings
-		if len(data) == 5 {
+		if len(data) == 5 || len(data) == 7 {
 			var enabled *bool
 			var minutes int
 			if json.Unmarshal(data["auto_pelican_enabled"], &enabled) != nil || enabled == nil ||
@@ -554,6 +554,13 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			auto = &autoPelicanSettings{Enabled: *enabled, IntervalMinutes: minutes}
+			if len(data) == 7 {
+				if json.Unmarshal(data["auto_pelican_mode"], &auto.Mode) != nil ||
+					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
+					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
+					return
+				}
+			}
 		}
 		if (len(data) != 3 && auto == nil) || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
 			json.Unmarshal(data["total_timeout_ms"], &view.TotalTimeoutMS) != nil ||
