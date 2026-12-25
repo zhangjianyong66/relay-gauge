@@ -31,7 +31,7 @@ func (s *store) drainAutoPelican() error {
 		var targets []pelicanDemand
 		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			var err error
-			targets, err = pendingPelicanDemands(ctx, tx, true)
+			targets, err = s.pendingPelicanDemands(ctx, tx, true)
 			return err
 		})
 		if err != nil || len(targets) == 0 {

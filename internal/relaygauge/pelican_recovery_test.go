@@ -108,6 +108,35 @@ func (scenario recoveryScenario) expect(t *testing.T, state string, remaining, d
 	}
 }
 
+func TestPelicanRecoveryDueAtClaimMySQL(t *testing.T) {
+	var attempts atomic.Int32
+	scenario := newRecoveryScenario(t, func(response http.ResponseWriter, request *http.Request) {
+		if attempts.Add(1) == 1 {
+			writeGenerationStream(response, "<html><svg>pelican</svg></html>")
+			return
+		}
+		response.WriteHeader(http.StatusBadGateway)
+	})
+	setCountThreshold(t, scenario.first, 1)
+	blockPelicanExit(t, scenario.database, scenario.first, scenario.target)
+	resume := blockPelicanExit(t, scenario.database, scenario.second, scenario.target)
+	setPelicanTestClock(t, scenario.start.Add(29*time.Minute), scenario.first, scenario.second)
+	if err := scenario.first.recordCodexRequest(countBusinessRecord("before-due", scenario.target)); err != nil {
+		t.Fatal(err)
+	}
+	scenario.expect(t, "waiting", 3, 30)
+	setPelicanTestClock(t, scenario.start.Add(30*time.Minute), scenario.second)
+	resume()
+	if err := scenario.second.drainAutoPelican(); err != nil {
+		t.Fatal(err)
+	}
+	work := waitPelicanWorks(t, scenario.first, 2, "error")
+	scenario.expect(t, "backoff", 2, 35)
+	if attempts.Load() != 2 || !slices.Equal(work.PelicanReasons, []string{"count", "recovery"}) {
+		t.Fatalf("expected one merged attempt, got %v after %d calls", work.PelicanReasons, attempts.Load())
+	}
+}
+
 func TestPelicanRecoveryHumanStepsMySQL(t *testing.T) {
 	scenario := newRecoveryScenario(t, func(response http.ResponseWriter, request *http.Request) {
 		writeGenerationStream(response, "<html><svg>pelican</svg></html>")
@@ -373,7 +402,7 @@ func TestPelicanRecoveryTechnicalStepsMySQL(t *testing.T) {
 }
 
 func TestPelicanRecoveryQueueRecheckMySQL(t *testing.T) {
-	for _, change := range []string{"switch", "freeze", "remove", "pass"} {
+	for _, change := range []string{"switch", "freeze", "remove", "pass", "local-exit"} {
 		t.Run(change, func(t *testing.T) {
 			var calls atomic.Int32
 			started, release := make(chan struct{}), make(chan struct{})
@@ -409,6 +438,26 @@ func TestPelicanRecoveryQueueRecheckMySQL(t *testing.T) {
 			}
 			queue(1)
 			switch change {
+			case "local-exit":
+				resume := blockPelicanExit(t, scenario.database, scenario.first, scenario.target)
+				blockPelicanExit(t, scenario.database, scenario.second, scenario.target)
+				close(release)
+				for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+					state, err := scenario.second.state()
+					if err != nil || time.Now().After(deadline) {
+						t.Fatalf("manual detection did not finish: %v", err)
+					}
+					if state.(benchmarkState).Runs[0].Status == "error" {
+						break
+					}
+				}
+				scenario.tick(t, 70)
+				queue(1)
+				resume()
+				scenario.tick(t, 71)
+				waitPelicanWorks(t, scenario.second, 3, "success")
+				scenario.expect(t, "review", 2, 0)
+				return
 			case "switch":
 				autoSettingsAPI(t, scenario.second, `,"auto_pelican_recovery_enabled":false`)
 				queue(0)

@@ -133,7 +133,7 @@ func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64,
 	if err != nil {
 		return false, err
 	}
-	ready, err := pendingPelicanDemands(ctx, tx, true)
+	ready, err := s.pendingPelicanDemands(ctx, tx, true)
 	if err != nil || len(ready) == 0 || ready[0].id != id {
 		return false, err
 	}
@@ -149,13 +149,19 @@ func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64,
 	if err != nil {
 		return false, err
 	}
-	if settings.RecoveryEnabled && slices.Contains(demand.Reasons, "recovery") {
+	if settings.RecoveryEnabled {
 		recoverable, err := s.recoveryDue(ctx, tx, demand.detectionTarget)
 		if err != nil {
 			return false, err
 		}
 		if recoverable {
 			due = append(due, "recovery")
+			if !slices.Contains(demand.Reasons, "recovery") {
+				if err := mergePelicanDemand(ctx, tx, demand.detectionTarget, "recovery"); err != nil {
+					return false, err
+				}
+				demand.Reasons = append(demand.Reasons, "recovery")
+			}
 		}
 	}
 	reasons := slices.DeleteFunc(demand.Reasons, func(reason string) bool {
@@ -175,15 +181,18 @@ func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64,
 	return true, nil
 }
 
-func pendingPelicanDemands(ctx context.Context, tx *sql.Tx, readyOnly bool) ([]pelicanDemand, error) {
+func (s *store) pendingPelicanDemands(ctx context.Context, tx *sql.Tx, readyOnly bool) ([]pelicanDemand, error) {
 	query := `SELECT a.id,a.station_id,a.group_id,a.model,d.reasons FROM auto_pelican_targets a
 		LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.run_id IS NULL`
 	var args []any
 	if readyOnly {
 		query += ` AND NOT EXISTS(SELECT 1 FROM generation_jobs j WHERE j.group_id=a.group_id AND j.phase='running')
 			AND NOT EXISTS(SELECT 1 FROM model_fingerprint_runs f WHERE f.group_id=a.group_id AND f.status IN ('queued','running'))
+			AND NOT EXISTS(SELECT 1 FROM station_egress_settings e
+				LEFT JOIN proxy_nodes n ON n.node_id=e.node_id AND n.id=e.current_proxy_node_id
+				WHERE e.node_id=? AND e.station_id=a.station_id AND (` + unavailableEgressSQL + `))
 			AND ` + pelicanBackoffElapsedSQL + ` AND ` + pelicanSlotAvailableSQL
-		args = append(args, workerCount)
+		args = append(args, s.nodeID, workerCount)
 	}
 	query += pelicanDemandOrderSQL
 	if readyOnly {

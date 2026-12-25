@@ -76,6 +76,59 @@ func planQueueRecovery(t *testing.T, database *sql.DB, entry *store, target dete
 	setPelicanTestClock(t, due, entry)
 }
 
+func blockPelicanExit(t *testing.T, database *sql.DB, entry *store, target detectionTarget) func() {
+	t.Helper()
+	if _, err := database.Exec(`INSERT INTO station_egress_settings
+		(node_id,station_id,mode,blocked,config_version,sequence_no,fingerprint,snapshot,due_at)
+		VALUES (?,?,'auto',1,1,0,'','{}',0)`, entry.nodeID, target.StationID); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := database.Exec(`DELETE FROM station_egress_settings WHERE node_id=? AND station_id=?`, entry.nodeID, target.StationID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPelicanQueueLocalExitMySQL(t *testing.T) {
+	var calls atomic.Int32
+	mockRecoveryGeneration(t, func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writeGenerationStream(response, "<html><svg>pelican</svg></html>")
+	})
+	first, second, database := testNodePair(t)
+	blocked := recoveryRelay(t, first, "https://blocked.fixture.example", "blocked", "gpt-5")
+	healthy := recoveryRelay(t, first, "https://healthy.fixture.example", "healthy", "gpt-5-mini")
+	setPelicanTestRoutes(t, first, blocked, healthy)
+	setCountThreshold(t, first, 1)
+	resume := blockPelicanExit(t, database, first, blocked)
+	blockPelicanExit(t, database, second, blocked)
+	for _, target := range []detectionTarget{blocked, healthy} {
+		if err := second.pelicanChannelSelected(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := second.drainAutoPelican(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := first.state()
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := state.(benchmarkState)
+	if len(view.Runs) != 1 || view.Runs[0].Model != healthy.Model || len(view.PelicanDemands) != 1 || view.PelicanDemands[0].Model != blocked.Model {
+		t.Fatal("only the locally blocked demand should still be waiting")
+	}
+	resume()
+	if err := first.drainAutoPelican(); err != nil {
+		t.Fatal(err)
+	}
+	waitPelicanWorks(t, first, 2, "success")
+	if calls.Load() != 2 {
+		t.Fatalf("expected a single takeover, got %d total attempts", calls.Load())
+	}
+}
+
 func TestPelicanQueueRecheckOnTakeoverMySQL(t *testing.T) {
 	t.Run("prepared", func(t *testing.T) {
 		t.Setenv("RELAYGAUGE_TEST_INTERPOLATE", "0")

@@ -60,6 +60,8 @@ func routeJudgments(ctx context.Context, tx *sql.Tx, model string) (map[detectio
 	return judgments, nil
 }
 
+const unavailableEgressSQL = `COALESCE(e.blocked,0) OR (COALESCE(e.current_proxy_node_id,'')<>'' AND COALESCE(n.available,0)=0)`
+
 func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, groups []int64, judgments map[detectionTarget]detectionConclusion) ([]responsesRouteGroup, error) {
 	data, err := json.Marshal(groups)
 	if err != nil {
@@ -67,7 +69,7 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT saved.group_id, COALESCE(s.id,0), COALESCE(s.name,''),
 		COALESCE(g.name,''), h.frozen_until, COALESCE(h.freeze_reason,''), o.expires_at, k.ciphertext, m.models_json,
-		COALESCE(e.blocked,0) OR (COALESCE(e.current_proxy_node_id,'')<>'' AND COALESCE(n.available,0)=0)
+		`+unavailableEgressSQL+`
 		FROM JSON_TABLE(?, '$[*]' COLUMNS (pos FOR ORDINALITY, group_id BIGINT PATH '$')) saved
 		LEFT JOIN station_groups g ON g.id=saved.group_id
 		LEFT JOIN stations s ON s.id=g.station_id

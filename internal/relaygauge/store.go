@@ -1076,7 +1076,7 @@ func (s *store) state() (any, error) {
 		if err := s.loadStationViews(ctx, tx, &state); err != nil {
 			return err
 		}
-		state.PelicanDemands, err = pendingPelicanDemands(ctx, tx, false)
+		state.PelicanDemands, err = s.pendingPelicanDemands(ctx, tx, false)
 		if err != nil {
 			return err
 		}
