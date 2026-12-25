@@ -28,6 +28,7 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 		{name: "no retry", failures: 1, wantCalls: 1, wantStatus: "error"},
 		{name: "recover", retries: 3, failures: 2, wantCalls: 3, wantStatus: "success", waitFirst: true},
 		{name: "exhausted", retries: 2, failures: 3, wantCalls: 3, wantStatus: "error"},
+		{name: "maximum", retries: 10, failures: 11, wantCalls: 11, wantStatus: "error"},
 		{name: "timeout", retries: 1, failures: 2, wantCalls: 2, wantStatus: "timeout"},
 		{name: "disabled during attempt", retries: 2, failures: 1, wantCalls: 1, wantStatus: "error", waitFirst: true, disable: true},
 		{name: "disabled and reopened during attempt", retries: 2, failures: 1, wantCalls: 1, wantStatus: "error", waitFirst: true, disable: true, reopen: true},
@@ -362,6 +363,8 @@ func TestAutoPelicanSharedEntriesClaimOneCheckMySQL(t *testing.T) {
 	}
 	record("shared-auto-1", now.Add(-time.Second))
 	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
+	setPelicanBackoffTime(t, first, now)
+	setPelicanBackoffTime(t, second, now)
 	errors := make(chan error, 2)
 	go func() { errors <- first.processAutoPelican(now) }()
 	go func() { errors <- second.processAutoPelican(now) }()
@@ -390,17 +393,20 @@ func TestAutoPelicanSharedEntriesClaimOneCheckMySQL(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("runs %+v", runs)
+				t.Fatalf("got %d runs, want %d failed runs", len(runs), want)
 			}
 		}
 	}
 	wait(1)
-	record("shared-auto-2", now.Add(5*time.Minute-time.Second))
-	if err := second.processAutoPelican(now.Add(5 * time.Minute)); err != nil {
+	next := now.Add(5*time.Minute + time.Second)
+	record("shared-auto-2", next.Add(-time.Second))
+	setPelicanBackoffTime(t, first, next)
+	setPelicanBackoffTime(t, second, next)
+	if err := second.processAutoPelican(next); err != nil {
 		t.Fatal(err)
 	}
 	wait(2)
-	if calls.Load() != 2 {
+	if calls.Load() != 8 {
 		t.Fatalf("calls %d", calls.Load())
 	}
 }

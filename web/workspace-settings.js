@@ -1233,7 +1233,7 @@
       autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
       autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
       autoRequestThreshold.value = String(settings.auto_pelican_request_threshold ?? 200);
-      autoRetryCount.value = String(settings.auto_pelican_retry_count ?? 0);
+      autoRetryCount.value = String(settings.auto_pelican_retry_count ?? 3);
       syncAutoMode();
       savedAuto = {
         enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value,
