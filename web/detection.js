@@ -75,11 +75,12 @@
     const questions = Array.isArray(result?.questions) ? result.questions : [];
     const success = questions.filter(question => question.completed).length;
     const sent = questions.filter(question => question.sent).length;
-    const unknown = run.error?.includes("是否发出未知");
+    const unknown = result?.send_unknown || /是否已?发出未知/.test(run.error);
     if (run.status === "queued") {
       fingerprintResult.append(element("p", "", "正在等待旁证执行槽…"));
     } else if (run.status === "running") {
-      const progress = questions.length < 3 ? "正在采样第 " + (questions.length + 1) + "/3 题" : "正在处理采样结果";
+      const current = questions.at(-1)?.status === "in_flight" ? questions.length : questions.length + 1;
+      const progress = current <= 3 ? "正在采样第 " + current + "/3 题" : "正在处理采样结果";
       fingerprintResult.append(element("p", "", progress));
     } else if (run.status === "success") {
       renderRanking(result);
@@ -137,17 +138,18 @@
 
   function fingerprintQuestionFacts(question, index, model) {
     const facts = element("div", "preview-fingerprint-question");
-    const status = { completed: "成功", empty_answer: "缺答或无有效整数", insufficient_numbers: "数字不足",
+    const unsent = question.sent === false && !["in_flight", "send_unknown"].includes(question.status);
+    const status = { completed: "成功", in_flight: "采样中", send_unknown: "发送情况未知", refused: "上游拒答", empty_answer: "缺答或无有效整数", insufficient_numbers: "数字不足",
       response_model_mismatch: "响应模型不一致", cancelled: "已取消", timeout: "超时", request_failed: "请求失败" };
     const differs = question.returned_model && question.returned_model !== model;
     const cost = question.estimate_usd == null ? "未知" : question.estimate_usd + " USD";
     const parsed = question.completed || ["insufficient_numbers", "empty_answer"].includes(question.status) || question.parsed > 0;
     facts.append(
-      element("strong", "", "第 " + (question.number || index + 1) + " 题 · " + (question.sent === false ? "未发送 · " : "") + (status[question.status] || question.error || (question.completed ? "成功" : "未完成"))),
+      element("strong", "", "第 " + (question.number || index + 1) + " 题 · " + (unsent ? "未发送 · " : "") + (status[question.status] || question.error || (question.completed ? "成功" : "未完成"))),
       element("p", "", "响应模型：" + (question.returned_model || "未返回") + (differs ? "（与请求名不同，不能据此判定换模）" : "")),
       element("p", "", "解析 " + (parsed ? question.parsed ?? "未知" : "未解析") + " · 最低 " + (question.minimum_count || "未知") + " · 期望 " + (question.expected_count || "未知") + " · 耗时 " + (question.sent === false ? "—" : (question.duration_ms ?? "未知") + " ms")),
       element("p", "", "Token：输入 " + (question.input_tokens ?? "未知") + " · 缓存 " + (question.cached_tokens ?? "未知") + " · 输出 " + (question.output_tokens ?? "未知") + " · 总计 " + (question.total_tokens ?? "未知")),
-      element("p", "", "估算费用：" + (question.sent === false ? "未发送" : cost)),
+      element("p", "", "估算费用：" + (unsent ? "未发送" : cost)),
     );
     return facts;
   }

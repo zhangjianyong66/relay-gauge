@@ -566,6 +566,35 @@ func (s *store) authorizeFingerprintSend(runContext context.Context, task finger
 	})
 }
 
+func interruptFingerprintRuns(ctx context.Context, tx *sql.Tx, instance string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='受理实例已停止，采样请求尚未发出。',
+		finished_at=CURRENT_TIMESTAMP(3) WHERE accepted_instance=? AND status='queued'`, instance); err != nil {
+		return err
+	}
+	var id int64
+	var data []byte
+	err := tx.QueryRowContext(ctx, `SELECT id,result_json FROM model_fingerprint_runs WHERE accepted_instance=? AND status='running' FOR UPDATE`, instance).Scan(&id, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var result fingerprintResult
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &result); err != nil {
+			return err
+		}
+	}
+	result.interrupt()
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error=?,result_json=?,finished_at=CURRENT_TIMESTAMP(3) WHERE id=? AND status='running'`, fingerprintInterrupted, payload, id)
+	return err
+}
+
 func (s *store) executeFingerprint(task fingerprintTask) {
 	ctx := task.ctx
 	task.authorize = func(runContext context.Context, number int) error {
@@ -592,7 +621,7 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 		data = nil
 	}
 	if s.ctx.Err() != nil {
-		reason = "受理实例已停止，请求是否已发出未知；不会重放。"
+		reason = fingerprintInterrupted
 	}
 	for s.finishFingerprintRun(task.ID, reason, data) != nil {
 		select {
@@ -702,6 +731,9 @@ func (s *store) saveFingerprintReport(id int64, finishReason *string, data []byt
 			report.Ranking, report.Calibration, report.RequestedRank, report.RequestedMatch = nil, "", 0, ""
 		}
 		report.Questions = questions
+		if reason == fingerprintInterrupted {
+			report.interrupt()
+		}
 		report.estimate(price)
 		payload, err := json.Marshal(report)
 		if err != nil {

@@ -59,6 +59,7 @@ type fingerprintCandidate struct {
 }
 
 type fingerprintResult struct {
+	SendUnknown    bool                   `json:"send_unknown,omitempty"`
 	Questions      []fingerprintQuestion  `json:"questions"`
 	EstimateUSD    *string                `json:"estimate_usd"`
 	Ranking        []fingerprintCandidate `json:"ranking,omitempty"`
@@ -100,6 +101,18 @@ func (result *fingerprintResult) applyScore(pack fingerprintPackage, scored fing
 	return nil
 }
 
+const fingerprintInterrupted = "受理实例已停止，请求是否已发出未知；不会重放。"
+
+func (result *fingerprintResult) interrupt() {
+	result.SendUnknown = true
+	result.EstimateUSD = nil
+	for index := range result.Questions {
+		if result.Questions[index].Status == "in_flight" {
+			result.Questions[index].Status = "send_unknown"
+		}
+	}
+}
+
 func (result *fingerprintResult) estimate(price fingerprintPrice) {
 	snapshot := fingerprintCostSnapshot(price)
 	total := new(big.Rat)
@@ -128,7 +141,7 @@ func (result *fingerprintResult) estimate(price fingerprintPrice) {
 			known = true
 		}
 	}
-	if total != nil && known {
+	if total != nil && known && !result.SendUnknown {
 		amount := formatRequestCost(total)
 		result.EstimateUSD = &amount
 	}

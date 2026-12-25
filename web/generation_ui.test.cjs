@@ -1841,6 +1841,21 @@ test("旁证失败仍显示两次路线、请求设置、逐题事实及未知�
   assert.doesNotMatch(text, /alpha|%|第 1 名/);
 });
 
+test("旁证中断按结构化标记及两种旧描述显示未知发送与合计", async () => {
+  for (const reason of ["受理实例已停止", "请求是否发出未知", "请求是否已发出未知"]) {
+    const record = savedFingerprint();
+    record.status = "error";
+    record.error = reason;
+    record.result.send_unknown = reason === "受理实例已停止";
+    record.result.estimate_usd = "0.001";
+    record.result.questions = [{ sent: true, completed: true, estimate_usd: "0.001" }, { sent: false, status: "send_unknown" }];
+    const page = await fingerprintPreview([record]);
+    const text = page.node("preview-fingerprint-result").textContent;
+    assert.match(text, /请求次数未知.*估算费用合计：未知.*0.001 USD.*第 2 题 · 发送情况未知/);
+    assert.doesNotMatch(text, /未发送/);
+  }
+});
+
 test("旁证历史分别显示不同首位，回看旧包不替换最新运行操作", async () => {
   const first = savedFingerprint();
   const second = savedFingerprint(53);

@@ -287,7 +287,7 @@ func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testin
 	if err := db.QueryRowContext(t.Context(), "SELECT error FROM model_fingerprint_runs WHERE id=?", id).Scan(&message); err != nil {
 		t.Fatal(err)
 	}
-	if message != "受理实例已停止，请求是否发出未知。" || calls.Load() != 1 {
+	if message != "受理实例已停止，请求是否已发出未知；不会重放。" || calls.Load() != 1 {
 		t.Fatalf("stopped run was replayed or misclassified: %q, runner calls %d", message, calls.Load())
 	}
 }

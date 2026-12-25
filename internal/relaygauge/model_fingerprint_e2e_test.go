@@ -331,27 +331,41 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 	checkFingerprintBoundaries(t, upstream, first, second, work)
 	checkFingerprintQueue(t, upstream, first, second, work, sameGroup, other)
 	beforeInterrupt := upstream.calls.Load()
-	started := make(chan struct{})
-	upstream.steps <- fingerprintReply{question: 1, started: started}
-	interrupted := first.submitRun(t, work, 40, 202)
-	waitFingerprintRequest(t, started)
-	if err := first.process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	<-first.done
-	checkFingerprintLog(t, first)
-	stopped, partial := second.wait(t, work, interrupted, "error")
-	if valueOrEmpty(stopped.Error) != "受理实例已停止，请求是否发出未知。" || len(partial.Ranking) != 0 || partial.EstimateUSD != nil {
-		t.Fatal("interruption was not recorded as uncertain")
-	}
-	first = startFingerprintEntry(t, dirs[0], catalog, server.URL)
-	if first.submitRun(t, work, 40, 202) != interrupted {
-		t.Fatal("replayed an uncertain submission on restart")
+	for _, question := range []int{2, 1} {
+		started := make(chan struct{})
+		if question == 2 {
+			upstream.steps <- fingerprintReply{question: 1, count: 296, model: "gpt-5-mini"}
+		}
+		upstream.steps <- fingerprintReply{question: question, started: started}
+		interrupted := first.submitRun(t, work, 39+question, 202)
+		waitFingerprintRequest(t, started)
+		if err := first.process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		<-first.done
+		checkFingerprintLog(t, first)
+		stopped, partial := second.wait(t, work, interrupted, "error")
+		var facts struct {
+			SendUnknown bool `json:"send_unknown"`
+		}
+		if json.Unmarshal(stopped.Result, &facts) != nil || !facts.SendUnknown || len(partial.Questions) != question || partial.Questions[question-1].Status != "send_unknown" || len(partial.Ranking) != 0 || partial.EstimateUSD != nil {
+			t.Fatalf("question %d: interruption was not recorded as uncertain", question)
+		}
+		if question == 2 && valueOrEmpty(partial.Questions[0].EstimateUSD) != "0.00066" {
+			t.Fatal("interruption lost first question cost")
+		}
+		first = startFingerprintEntry(t, dirs[0], catalog, server.URL)
+		if first.submitRun(t, work, 39+question, 202) != interrupted {
+			t.Fatal("replayed an uncertain submission on restart")
+		}
+		for _, entry := range []fingerprintEntry{first, second} {
+			entry.api(t, fingerprintControlAPI, map[string]string{"action": "activate", "version": calibrated.Version}, 200, nil)
+		}
 	}
 	first.api(t, fingerprintControlAPI, map[string]string{"action": "revoke", "version": rankingOnly.Version}, 200, nil)
 	second.api(t, fingerprintControlAPI, map[string]string{"action": "activate", "version": rankingOnly.Version}, 400, nil)
 	second.api(t, fingerprintControlAPI, map[string]string{"action": "disable"}, 200, nil)
-	first.submitRun(t, work, 41, 400)
+	first.submitRun(t, work, 43, 400)
 	second.submitRun(t, work, 42, 400)
 	if err := os.Chmod(rankingOnly.Directory, 0700); err != nil {
 		t.Fatal(err)
@@ -392,7 +406,7 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		entry.stop()
 		checkFingerprintLog(t, entry)
 	}
-	if upstream.calls.Load()-beforeInterrupt != 1 {
+	if upstream.calls.Load()-beforeInterrupt != 3 {
 		t.Fatal("interrupted run replayed or disabled entry contacted upstream")
 	}
 }
