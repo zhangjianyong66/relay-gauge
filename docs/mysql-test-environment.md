@@ -9,7 +9,8 @@
 | 模式 | 检查范围 | 数据库 |
 | --- | --- | --- |
 | `quick` | 前端与扩展 Node 测试、无需数据库和外部验收条件的 Go 用例，允许 Go 复用结果缓存 | 不启动 MySQL |
-| `affected` | 按改动选择 Node、Go 包或专项；浏览器相关改动自动追加整套 `accept` | 按需启动私有临时实例 |
+| `affected` | 按改动选择 Node、Go 包或 Python/Go 专项；浏览器相关改动自动追加整套 `accept` | 按需启动私有临时实例 |
+| `delivery` | 全部 [Python 交付保障专项](test-environment.md#python-交付保障专项) | 不启动 MySQL |
 | `billing` | Go 费用、价格、估算、账单、报价、排名、缓存与请求详情专项 | 私有临时实例 |
 | `relay` | Go 站点接入、导入、同步、浏览器协议、路由与排名专项 | 私有临时实例 |
 | `route` | Codex 模型路由、渠道健康、Responses 和 Chat Completions 故障切换专项 | 私有临时实例 |

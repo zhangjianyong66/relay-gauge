@@ -8,6 +8,21 @@
 
 ## 敏感信息检查
 
+### 每次提交前独立预检
+
+每次准备提交（包括合并提交），先在**本次提交的工作树根目录**、与提交相同的环境中运行：
+
+```bash
+python3 -I scripts/commit_preflight.py
+```
+
+预检核对当前目录、项目入口和 Git 工作树归属（含关联工作树的反向引用），再复用[只读诊断](#只读诊断当前工作树)检查实际生效的两个钩子、工具和规则。它不依赖钩子触发，不安装、修复或改写配置。开发初期可以主动运行；阅读和日常测试不要求当前工作树已安装钩子。
+
+- **退出 0**：只证明当前工作树此刻的检查通过。不保存结果，不跨提交或工作树复用。继续核对文件、暂存差异和提交说明，运行 `./scripts/check-sensitive.sh staged`。提交时仍由 `pre-commit` 扫描暂存内容、`commit-msg` 扫描说明；推送前仍须检查[提交范围](#扫描范围)。预检不拦截任意直接执行的 `git commit`。
+- **非零或未完成**：暂停提交。退出 1 按下方诊断状态核对配置、组件和规则；退出 2 先核对工作树根目录、Git 登记、配置和诊断入口，排除 `GIT_DIR`、`GIT_COMMON_DIR`、`GIT_WORK_TREE`、`GIT_CONFIG` 临时覆盖。不要自动安装、修复或降级。核实原模式并经授权处理后，重新运行预检；不要公开私有配置、路径或原始日志。
+
+### 安装安全钩子
+
 本地钩子仅在明确安装的工作树生效，不修改全局配置。使用 Git、Bash、Python 3.9+ 和 Gitleaks 8.30.1。安装脚本在缺少 CLI 时使用 curl 和 tar 下载官方发布包，核对固定 SHA-256 后安装到 `~/.local/bin`，支持 Linux 和 macOS 的 x64/arm64。已有不同版本、钩子或配置冲突时停止，不覆盖。
 
 ```bash
@@ -21,7 +36,7 @@
 
 ### 只读诊断当前工作树
 
-在**每个工作树根目录**、与提交相同的环境中运行 `python3 -I scripts/security_hooks.py`。它核对 Git 实际解析的钩子位置、配置来源与安装脚本格式，逐一检查 `pre-commit`（暂存内容）、`commit-msg`（提交说明）、执行权限和扫描入口。不执行钩子、不改配置、不安装工具、不扫描工作区内容；仅在临时目录用合成样本验证公共规则，按扫描器原有要求校验已启用的私有规则。输出不含路径和规则原文。
+在**每个工作树根目录**、与提交相同的环境中运行 `python3 -I scripts/security_hooks.py`。它核对 Git 实际解析的钩子位置、配置来源与安装脚本格式，逐一检查 `pre-commit`（暂存内容）、`commit-msg`（提交说明）、执行权限和扫描入口。启动钩子需要原始 `PATH` 能找到 Bash，且 `HOME` 非空；仅扫描入口启动后才追加 `$HOME/.local/bin` 查找工具。不执行钩子、不改配置、不安装工具、不扫描工作区内容；仅在临时目录用合成样本验证公共规则，按扫描器原有要求校验已启用的私有规则。输出不含路径和规则原文。
 
 - 退出 **0**：`owner=managed config=active` 且各项检查通过。`mode=public` 对应 `private=disabled`；需要私有检查时必须看到 `mode=private` 和 `private=ok`。
 - 退出 **1**：未安装、异常或无法确认。`not-installed` 表示未发现安装记录，确认无既有配置后按需安装。`missing-reference`、`missing-file`、`missing-hookspath` 分别表示缺少登记、目标文件或生效路径；`broken-reference` 表示引用不匹配。`legacy` 或 `legacy-*` 提示改名前的引用或键。先核对原设置和备份，模式不明时不要按公共模式重装。
@@ -50,6 +65,7 @@
 | 命令 | 范围 |
 | --- | --- |
 | `./scripts/check-sensitive.sh staged` | 直接读取暂存区新增和变更的完整文件，不读取未暂存版本 |
+| `./scripts/check-sensitive.sh message <说明文件>` | 由 `commit-msg` 检查本次提交说明 |
 | `./scripts/check-sensitive.sh working` | 检查当前受控文件及未忽略的新文件，含已跟踪的个人记录 |
 | `./scripts/check-sensitive.sh range <base> <head>` | 扫描 `base..head` 每次提交涉及的新文件版本和说明，包括后来删除的内容；首次提交用 40 个零作为 base，要求完整历史 |
 | `./scripts/check-sensitive.sh snapshot <目录>` | 检查目录中所有普通文件，含隐藏文件；拒绝 Git 元数据和符号链接 |

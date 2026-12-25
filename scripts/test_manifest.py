@@ -81,10 +81,47 @@ OPTIONAL_TESTS = {
 }
 
 FULL_RUNNER_PATHS = frozenset({
+    "scripts/run_python_suite.py",
     "scripts/db_traffic.py",
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",
     "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py", "scripts/check_mysql_faults.py",
 })
+
+GITHUB_INPUTS = {"scripts/issue_check.py", "scripts/gh_fixture.py"}
+NON_DELIVERY_SCRIPTS = {
+    "scripts/codex-catalog.py", "scripts/seed-codex-overview-fixture.py",
+    "scripts/accept-browser.py", "scripts/accept-route.py",
+}
+SCANNER_INPUTS = {
+    "scripts/check_sensitive.py", "scripts/check-sensitive.sh", "scripts/install-security-hooks.sh",
+    "scripts/reviewed-lines.json", ".gitleaks.toml", ".githooks/pre-commit", ".githooks/commit-msg",
+}
+HOOK_INPUTS = SCANNER_INPUTS | {"scripts/security_hooks.py", "scripts/commit_preflight.py"}
+GITLEAKS_SUITES = {
+    "scripts/test_check_sensitive.py": SCANNER_INPUTS | {".gitignore"},
+    "scripts/test_security_hooks.py": HOOK_INPUTS,
+    "scripts/test_security_hooks_repair.py": HOOK_INPUTS | {
+        "scripts/repair_security_hooks.py", "scripts/test_security_hooks.py"},
+}
+PYTHON_SUITES = {
+    "scripts/test_issue_check.py": GITHUB_INPUTS,
+    "scripts/test_delivery_check.py": GITHUB_INPUTS | {"scripts/delivery_check.py"},
+    **GITLEAKS_SUITES,
+}
+
+
+def verify_python_suites():
+    discovered = {path.as_posix() for path in Path("scripts").rglob("test_*.py") if path.is_file()}
+    discovered -= FULL_RUNNER_PATHS | NON_DELIVERY_SCRIPTS
+    missing = discovered - PYTHON_SUITES.keys()
+    stale = PYTHON_SUITES.keys() - discovered
+    if missing or stale:
+        errors = ["Python 专项清单不一致，请在 scripts/test_manifest.py 补齐归属与依赖映射。"]
+        if missing:
+            errors.append("未登记：" + ", ".join(sorted(missing)))
+        if stale:
+            errors.append("登记失效：" + ", ".join(sorted(stale)))
+        raise RuntimeError("\n".join(errors))
 
 
 def classify_go_path(path):

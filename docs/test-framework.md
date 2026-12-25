@@ -14,7 +14,8 @@
 | --- | --- | --- | --- |
 | `db-traffic` | [数据库流量基线](db-traffic.md)，独占实例核对应用收发、语句计数、工作量与排空 | 临时 MySQL、双节点 Go handler 与模拟上游，不启动浏览器 | 计量校准随 `full` 执行；长窗配对独立运行，不用功能回归推算降幅 |
 | `quick` | 编排器安全/选测自测、全部 Node 用例、全部 Go 包的快速测试；用于尽早发现语法、单元逻辑和常规回归 | 不启动 MySQL；不启动浏览器；Go 测试允许缓存，未配置的 DB/外部条件用例会跳过 | Node 与普通 Go 测试和 `full` 重叠，但不覆盖真实 MySQL 集成，不可代替 `full`；不属于推荐日常主入口，适合需要快速全局反馈时补跑 |
-| `affected` | 每次先跑编排器自测；优先按同名 Node/Go 测试文件精确选测，无同名测试时回退到既有领域专项或整包；脚本改动还做解释器/语法检查 | 仅当所选用例需要时创建隔离 MySQL；命中浏览器相关路径时追加整套 `accept`；不继承 `full` 专用的真实 CLI、历史二进制等变量；不访问真实站点或模型 | 与 `quick` / `full` 可能重叠，但范围由本次变更决定，属于日常本机默认入口；改测试编排器、`test.sh`、清单时自动升级到全仓 Node/Go 回归 |
+| `affected` | 先跑编排器自测；按依赖选测 Python 专项，检查改动脚本语法；优先按同名 Node/Go 测试文件精确选测，无同名测试时回退到既有领域专项或整包 | 仅当所选用例需要时创建隔离 MySQL；命中浏览器相关路径时追加整套 `accept`；不继承 `full` 专用的真实 CLI、历史二进制等变量；不访问真实站点或模型 | 日常本机默认入口；改测试编排器、`test.sh`、清单时自动升级到全仓 Node/Go 回归、浏览器验收和全部 Python 专项 |
+| `delivery` | 编排器自测和全部 Python 交付保障专项 | 不需要 MySQL 或浏览器；[工具要求与报告](test-environment.md#python-交付保障专项) | CI 的 `Security checks` 使用；`quick`、`full`、`accept` 不重复跑这些专项 |
 | `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于合并前高风险确认 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界；此重复是必要的覆盖扩展。它不替代独立的浏览器验收 |
 | `disk` | 与 `full` 相同的全量 Node/Go 回归，验证磁盘临时 MySQL 上的持久化语义并可作介质对照 | 独占私有磁盘临时 MySQL；不含浏览器；条件跳过与 `full` 相同 | 测试集合与 `full` 重复，变化的是存储介质。只在需验证落盘或做可比介质测量时运行，不作为每次合并前的额外必跑项 |
 | `race` | `internal/relaygauge` 整包 Go 测试启用 Race Detector，针对并发访问和竞态 | 独占临时 MySQL（优先 tmpfs，必要时回退私有磁盘）；不启动浏览器；外部条件仍按类别跳过 | 与 `full` 中的 relaygauge 用例重叠，但 Race Detector 提供不同信号；不能替代其他 Go 包、Node、浏览器或完整 `full` |
@@ -45,7 +46,7 @@
 入口按以下顺序工作。
 
 1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。
-2. 运行编排器回归及选中的 Node 测试。常规回归环境不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
+2. 运行编排器回归，再按范围检查脚本语法、执行 Python 专项和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
 3. 按需创建并核验私有临时 MySQL。`full`、`disk` 和全仓 `affected` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
 4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
@@ -117,6 +118,11 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 
 ### 测试归属声明
 
+`affected`（含预览）和 `delivery` 在选测前独立枚举 `scripts/` 下的 `test_*.py`，排除明确归类的编排器自测、清单、生命周期脚本和非交付辅助模块。将其余文件与 [`scripts/test_manifest.py`](../scripts/test_manifest.py) 的 `PYTHON_SUITES` 双向核对；未登记、删除或改名后登记失效都会列出文件并阻塞。新增专项要登记测试路径、源文件、共享夹具和间接依赖；需要 Gitleaks 的专项写入 `GITLEAKS_SUITES`，由总清单统一收录。
+
+- 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如诊断测试提供的夹具也供修复测试使用。
+- 工单检查和共享 `gh` 夹具影响工单与联合交付；扫描器、公共规则、例外清单和双钩子影响扫描、诊断与修复。无法归类的 `scripts/` 或 `.githooks/` 文件和 CI 工作流改动回退到全部专项。明确无关的辅助脚本保留语法检查及既有浏览器选测，不触发交付专项。
+
 Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../scripts/test_manifest.py)。浏览器选测由 [`affected_selection`](../scripts/run_tests.py) 单独判断，覆盖页面、扩展、工作台公共入口、验收脚本、首页夹具、模拟上游和线路探测等改动。`affected` 扩大到全仓范围时也追加整套 `accept`，直接运行 `full` 则不追加。路径与用例改名时同步核对两处规则和编排器回归。
 
 ### 跳过项契约
@@ -130,7 +136,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 - **功能 PR → `reg`**：不触发 PR 测试，不要求等 CI 通过才能合并。合并或直接推送更新 `reg` 后触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。失败保留红色结果，不阻塞后续功能合入 `reg`。
 - **`reg` → `main`**：PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
-`Security checks` 先运行[公共扫描与本地钩子](deployment.md#敏感信息检查)自测，再用 `python3 -I -B` 逐个运行 `scripts/test_*_check.py` 和 `scripts/test_security_hooks*.py`，任一失败即停止。已纳入交付检查 `test_delivery_check.py` 和钩子修复 `test_security_hooks_repair.py`。工单与交付检查共用模拟 `gh`，钩子诊断和修复使用临时 Git 仓库，无需联网或登录，也不修改检出仓库的 Git 配置。
+`Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
 
 随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
 

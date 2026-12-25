@@ -152,11 +152,11 @@ def script_status(path, expected):
     return 'ok'
 
 
-def tool_status():
-    if not shutil.which('gitleaks'):
+def tool_status(env=None):
+    if not shutil.which('gitleaks', path=env.get('PATH') if env is not None else None):
         return 'missing'
     try:
-        version = subprocess.check_output(['gitleaks', 'version'], stderr=subprocess.DEVNULL, timeout=10)
+        version = subprocess.check_output(['gitleaks', 'version'], env=env, stderr=subprocess.DEVNULL, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return 'unavailable'
     return 'ok' if version.strip() == b'8.30.1' else 'wrong-version'
@@ -215,8 +215,8 @@ def load_scanner():
     return runpy.run_path(str(SCANNER))
 
 
-def check_components():
-    runtime = all(shutil.which(name) for name in ('/usr/bin/env', 'bash', 'dirname', 'python3'))
+def check_components(hook_startup):
+    runtime = hook_startup and all(shutil.which(name) for name in ('dirname', 'python3'))
     yield 'runtime', 'ok' if runtime else 'missing'
     for hook, expected in HOOKS.items():
         path = Path(git('rev-parse', '--git-path', f'hooks/{hook}'))
@@ -237,9 +237,12 @@ def diagnose():
     """Run from the worktree root. Treat any exception as an incomplete diagnosis."""
     config = inspect_config()
     path = os.environ['PATH']
+    home = os.environ.get('HOME')
+    hook_startup = bool(home and path and shutil.which('/usr/bin/env') and shutil.which('bash'))
     try:
-        os.environ['PATH'] = path + os.pathsep + str(Path.home() / '.local/bin')
-        return Diagnosis(config, dict(check_components()))
+        if home:
+            os.environ['PATH'] = path + os.pathsep + home + '/.local/bin'
+        return Diagnosis(config, dict(check_components(hook_startup)))
     finally:
         os.environ['PATH'] = path
 
@@ -252,7 +255,7 @@ def main():
     for component, status in report.components.items():
         print(f'{component}={status}')
     if not report.healthy:
-        print('暂停提交；核对生效目录、执行权限、钩子内容、Bash、Python 3 和 Gitleaks 8.30.1，不要覆盖用户文件。')
+        print('暂停提交；核对生效目录、执行权限、钩子内容、HOME、原始 PATH 中的 Bash、Python 3 和 Gitleaks 8.30.1，不要覆盖用户文件。')
         print('核对公共规则及例外清单；私有规则须在仓库外、本人所有、权限 0600、格式有效，禁止降级。')
     return int(not report.healthy)
 

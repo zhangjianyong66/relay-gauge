@@ -13,7 +13,8 @@
 | 目的 | 命令 | 浏览器范围 |
 | --- | --- | --- |
 | 日常开发 | `./scripts/test.sh affected` | 优先运行改动对应的同名 Node/Go 测试；无唯一对应测试时回退到领域测试。命中页面、扩展或其他浏览器验收相关改动时，仍自动运行整套 `accept` |
-| 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果，不启动服务或浏览器 |
+| 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果和原因，不启动服务或浏览器 |
+| 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
 | [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic` | 双节点、模拟上游、独占测试库；默认同版交替配对，`--smoke` 只检查流程 |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
@@ -25,6 +26,12 @@
 普通需求本机以 `affected` 为默认；选测通过且覆盖改动风险时，通常无需再运行 `full`。测试编排或基础设施、跨领域大改、数据库或并发核心逻辑，以及选测范围无法确认时，本机再运行 `full`。推送到 `reg` 后由 [CI](test-framework.md#持续集成) 异步执行完整 Node、Go、MySQL 回归和浏览器验收；失败时按失败项本机复现。合入 `main` 前须包含最新基线并通过当前提交的必需检查。
 
 `disk` 和 `race` 是按风险选择的补充入口，不是每次合并前都要附加的重复步骤；各入口覆盖、重叠与不能删减的边界见[测试矩阵审计](test-framework.md#测试矩阵与覆盖审计)。需要在本机同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
+
+## Python 交付保障专项
+
+`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、工单与联合交付专项不需要 Gitleaks。只有实际运行安全专项时，才要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
+
+给 `affected` 或 `delivery` 加 `--report <新 JSON 文件>`，从 `selection.python_tests` 查看计划，从 `stages` 按测试文件名查看 `status` 和 `duration_seconds`。专项加载时提前退出（即使退出码为 0）、无用例或有跳过也算失败。首个失败使入口非零退出；计划中没有对应阶段的专项尚未执行。
 
 ## 浏览器自动验收
 
