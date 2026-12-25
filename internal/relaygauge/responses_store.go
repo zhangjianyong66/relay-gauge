@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -633,6 +634,7 @@ func nullableTime(value sql.NullTime) any {
 func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, error) {
 	var upstream responses.Upstream
 	var outcome error
+	var pausedRunID int64
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		// The authentication, route and group credentials come from one snapshot.
 		// The open stream retains them after the database transaction ends.
@@ -668,7 +670,7 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		if err != nil {
 			return err
 		}
-		var judgments map[detectionTarget]string
+		var judgments map[detectionTarget]detectionConclusion
 		if quality.Policy != qualityNotify {
 			judgments, err = routeJudgments(ctx, tx, model)
 			if err != nil {
@@ -685,6 +687,11 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			outcome = responses.ErrUnavailable
 			if status == "paused" {
 				outcome = responses.ErrQualityUnavailable
+				for _, candidate := range candidates {
+					if candidate.Status == "available" && candidate.Judgment == "fail" {
+						pausedRunID = max(pausedRunID, candidate.judgedRunID)
+					}
+				}
 				return nil
 			}
 			for _, candidate := range candidates {
@@ -812,6 +819,13 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.APIKey = ""
 		upstream.Transport = nil
 		return upstream, err
+	}
+	if pausedRunID != 0 {
+		if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			return notifyQualityPaused(ctx, tx, pausedRunID)
+		}); err != nil {
+			slog.Warn("codex.quality_notification_failed", "error_type", fmt.Sprintf("%T", err))
+		}
 	}
 	return upstream, outcome
 }

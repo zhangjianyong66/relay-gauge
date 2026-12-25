@@ -202,6 +202,46 @@ func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
 	checkStatus("fail", true)
 }
 
+func TestCodexRouteQualityPauseNotificationMySQL(t *testing.T) {
+	admin, relay, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, admin, "primary", qualityModel)
+	saveCodexRoutePassingWork(t, admin, db, group, qualityModel)
+	if err := admin.saveCodexModelChannels(qualityModel, []int64{group}); err != nil {
+		t.Fatal(err)
+	}
+	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T01:00:00Z")
+	if err := admin.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-09T01:00:00Z")
+	handler := newHandler(admin, false)
+	session := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	alerts := func() []notification {
+		t.Helper()
+		response := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/notifications?view=exceptions", nil), session)
+		var page notificationPage
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &page) != nil {
+			t.Fatalf("exceptions: HTTP %d", response.Code)
+		}
+		return page.Items
+	}
+	preview := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/codex/routes", nil), session)
+	if preview.Code != 200 || len(alerts()) != 0 {
+		t.Fatal("preview should not issue pause notifications")
+	}
+	for _, entry := range []*store{relay, admin} {
+		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
+		for range 2 {
+			if response := post(); response.Code != 503 || !strings.Contains(response.Body.String(), "relay_quality_unavailable") {
+				t.Fatal("expected quality pause")
+			}
+		}
+		if items := alerts(); len(items) != 1 || items[0].Event != "quality_paused" || items[0].Run.ID != work {
+			t.Fatal("expected one shared pause notification linking the judged work")
+		}
+	}
+}
+
 func TestCodexRouteQualityPolicyMySQL(t *testing.T) {
 	first, second, db := testNodePair(t)
 	if got := qualityAdmin(t, first, "", 200); got != "strict" {

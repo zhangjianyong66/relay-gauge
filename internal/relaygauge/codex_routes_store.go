@@ -24,6 +24,7 @@ type responsesRouteGroup struct {
 	GroupName    string `json:"group_name"`
 	Status       string `json:"status"`
 	Judgment     string `json:"judgment,omitempty"`
+	judgedRunID  int64
 	FreezeReason string `json:"freeze_reason,omitempty"`
 	FrozenUntil  string `json:"frozen_until,omitempty"`
 }

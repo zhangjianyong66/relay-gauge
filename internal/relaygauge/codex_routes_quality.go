@@ -41,21 +41,19 @@ func readCodexQuality(ctx context.Context, tx *sql.Tx) (codexQualitySettings, er
 	return settings, err
 }
 
-func routeJudgments(ctx context.Context, tx *sql.Tx, model string) (map[detectionTarget]string, error) {
+func routeJudgments(ctx context.Context, tx *sql.Tx, model string) (map[detectionTarget]detectionConclusion, error) {
 	conclusions, err := loadDetectionConclusions(ctx, tx, detectionTarget{Model: model}, false)
 	if err != nil {
 		return nil, err
 	}
-	judgments := make(map[detectionTarget]string, len(conclusions))
+	judgments := make(map[detectionTarget]detectionConclusion, len(conclusions))
 	for _, conclusion := range conclusions {
-		if conclusion.Judgment != nil {
-			judgments[conclusion.detectionTarget] = *conclusion.Judgment
-		}
+		judgments[conclusion.detectionTarget] = conclusion
 	}
 	return judgments, nil
 }
 
-func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, groups []int64, judgments map[detectionTarget]string) ([]responsesRouteGroup, error) {
+func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, groups []int64, judgments map[detectionTarget]detectionConclusion) ([]responsesRouteGroup, error) {
 	data, err := json.Marshal(groups)
 	if err != nil {
 		return nil, err
@@ -88,7 +86,11 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 			&frozen, &channel.FreezeReason, &sealed, &cached, &blocked); err != nil {
 			return nil, err
 		}
-		channel.Judgment = judgments[detectionTarget{channel.StationID, channel.GroupID, model}]
+		conclusion := judgments[detectionTarget{channel.StationID, channel.GroupID, model}]
+		if conclusion.Judgment != nil && conclusion.JudgedRunID != nil {
+			channel.Judgment = *conclusion.Judgment
+			channel.judgedRunID = *conclusion.JudgedRunID
+		}
 		if frozen.Valid && frozen.Time.After(now) {
 			channel.Status = "frozen"
 			channel.FrozenUntil = frozen.Time.UTC().Format(time.RFC3339Nano)
