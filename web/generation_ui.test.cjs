@@ -214,15 +214,17 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   let fingerprintRuns = [];
   const requests = [];
   let runs = initialRuns;
+  let demands = [];
   let conclusions = [];
   let nextRead;
   let now = Date.now();
-  function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups) {
+  function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups, updatedDemands = []) {
     runs = updatedRuns;
+    demands = updatedDemands;
     conclusions = updatedConclusions;
     groups = updatedGroups;
   }
-  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions });
+  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions, pelican_demands: demands });
 
   const context = vm.createContext({
     createOfficialPrices: () => ({ open() {}, leave() {} }),
@@ -1458,6 +1460,19 @@ test("a conflicting submission reports rejection and shows the active run from t
   assert.equal(track.children.length, 1);
   assert.equal(track.firstElementChild.querySelector(".run-status").textContent, "生成中");
   assert.equal(generate.disabled, true);
+});
+
+test("waiting pelican demand shows merged reasons without blocking manual generation", async () => {
+  const page = await generationPage();
+  const demand = { station_id: station.id, group_id: primary.id, model: primary.model, reasons: ["time", "requests"] };
+  await page.refresh([], [], [primary], [demand]);
+  assert.equal(page.progress.hidden, false);
+  assert.equal(page.progressSummary.textContent, "1 个组合待测");
+  assert.equal(page.jobList.children.length, 1);
+  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*固定时间.*请求次数/);
+  assert.equal(page.openRow(primary).querySelector(".history-generate").disabled, false);
+  await page.refresh([]);
+  assert.equal(page.progress.hidden, true);
 });
 
 test("separate workbench sessions follow the same queued run through completion", async () => {
