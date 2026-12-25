@@ -54,3 +54,19 @@ Go 用例位于 `internal/relaygauge`，表中省略 `Test` 前缀和适用的 `
 首轮 `full` 和整包 `race` 各有同一项失败：`TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL` 断开模拟站点会话后立即尝试取锁，返回未就绪，未报数据竞争。该测试与站点锁代码不在本次改动内，未改断言；原用例独立复跑普通 12/12、带 `-race` 20/20 通过。保留间歇性风险，未确认根因。
 
 此前参数插值和出口提示问题以 `CodexRouteQualityInterpolatedOverview`、`PelicanQueueRecheckOnTakeover/interpolated` 和 `SiteEgressNoRoute` 复核。本轮复现质量暂停通知误入检测记录，修正为定位「模型与接入」对应行后，实测从暂停到放行、提前结束、查看耗尽结果及确认重启均通过。
+
+## 整体审查修复专项
+
+以下为 `67a6f63` 之后的定向验证，不计入前述历史数字。涉及数据库的用例使用隔离 MySQL，分别运行预处理和参数插值模式；双入口共享临时库，模型请求、飞书接收端及扩展通知均使用模拟对象。
+
+| 审查项 | 负对照与修复后结果 | 代表用例 |
+| --- | --- | --- |
+| Spec 3、4、5 | 原先出口不可用会阻断调度，恢复扫描前开跑失败仍剩 3 次。修复后健康组合先跑，受阻需求保留待接管；普通与到期恢复合并开跑一次，失败剩 2 次。 | `PelicanQueueLocalExit`、`PelicanRecoveryQueueRecheck/local-exit`、`PelicanRecoveryDueAtClaim` |
+| Spec 2、7、8；Standards 1、2、6 | 复现桌面双发、跳过未提交编号、旧分页在评审后仍发出。修复后双入口合计认领一次，较小编号提交后按序取回，已评审作品不再催办。 | `BrowserNotificationsSharedClaim`、`BrowserNotificationsCommitGap`、`FeishuStalePage`、扩展前台游标测试 |
+| Spec 9 | 原先只订阅次要原因会漏发。过期和请求量同时命中、仅订阅请求量时，桌面和机器人在首轮与补提醒各收到一条，编号对应。 | `PelicanMergedSubscriptions` |
+| Spec 1 | 无通知记录的历史作品原先不在待评审列表。升级后仅补最新待评审作品，不补推桌面通知，保留已有记录。 | `PelicanUpgradeHistoryOnly`、`PelicanUpgrade` |
+| Spec 6 | 不同出口原先使同一暂停出现两条异常。修复后不同入口及连续不过关共用一次提醒，过关后新作品不过关可再次提醒。 | `CodexRouteQualitySharedPause`、`CodexRouteQualityOverride` |
+| Standards 3、4、5 | 注入设置缺失、通知写入受限，复现快照误报和告警缺少请求关联。修复后事件关联到原请求、无原始错误文本，模拟业务 400 与质量暂停 503 不变；选路复用验证结果后渠道切换和凭据回归通过。 | `CodexRequestSecondaryFailures`、`CodexModelRouteWritesAndAvailability`、`CodexOrderedChannelsSkipFrozenPrimary` |
+| Standards 7、8 | 设置校验重构前后均通过省略、空值、未知字段和范围检查。复现等待列表与订阅文案不一致后，统一工作台用词，并以同一事件清单核对扩展和飞书。 | `AutoPelicanSettingsAPIValidation`、`PelicanValiditySettings`、`PelicanReviewSettings`、`FeishuSubscriptionEvents` |
+
+`node --test web/generation_ui.test.cjs web/codex_routes_ui.test.cjs browser-extension/desktop.test.cjs` 通过 85 项。关键修复合并后再次按两种数据库模式定向复测通过，临时 MySQL 实例、库和账号清单复核通过。以上不代表真实外部送达或最终整套回归；修复后的 `affected`（含 `accept`）、`full`、整包及定向 `race` 由集成阶段另行验证。
