@@ -454,15 +454,11 @@ func (s *store) cancelFingerprintRun(workID, runID int64) error {
 		return errStoreUnavailable
 	}
 	var status string
-	var currentError sql.NullString
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT status,error FROM model_fingerprint_runs WHERE id=? AND source_work_id=? FOR UPDATE`, runID, workID).Scan(&status, &currentError); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return validationError("模型指纹运行不存在。")
-			}
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM model_fingerprint_runs WHERE id=? AND source_work_id=? FOR UPDATE`, runID, workID).Scan(&status); err != nil {
 			return err
 		}
 		switch status {
@@ -472,13 +468,8 @@ func (s *store) cancelFingerprintRun(workID, runID int64) error {
 		case "running":
 			_, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests (run_id) VALUES (?)`, runID)
 			return err
-		case "error":
-			if currentError.Valid && currentError.String == "模型指纹运行已取消。" {
-				return nil
-			}
-			return validationError("模型指纹运行已结束，无法取消。")
-		case "success":
-			return validationError("模型指纹运行已结束，无法取消。")
+		case "error", "success":
+			return nil
 		default:
 			return validationError("模型指纹运行状态无效。")
 		}
@@ -506,6 +497,7 @@ func (s *store) dispatchNextFingerprint() {
 	var cancelling []int64
 	var queuedOwned []int64
 	var task fingerprintTask
+	var deadline time.Time
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -591,14 +583,17 @@ func (s *store) dispatchNextFingerprint() {
 		if !mine || owner != s.instanceID {
 			return nil
 		}
+		started := time.Now()
 		update, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='running',started_at=CURRENT_TIMESTAMP(3)
-			WHERE id=? AND status='queued' AND accepted_instance=?`, id, s.instanceID)
+			WHERE id=? AND status='queued' AND accepted_instance=?
+			AND TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) < queue_timeout_ms*1000`, id, s.instanceID)
 		if err != nil {
 			return err
 		}
 		count, err := update.RowsAffected()
 		if count == 1 {
 			task = pending
+			deadline = started.Add(task.Total)
 		}
 		return err
 	})
@@ -626,13 +621,13 @@ func (s *store) dispatchNextFingerprint() {
 		return
 	}
 	delete(s.fingerprintPending, task.ID)
-	task.ctx, task.cancel = context.WithCancel(s.ctx)
+	task.ctx, task.cancel = context.WithDeadline(s.ctx, deadline)
 	s.fingerprintCancels[task.ID] = task.cancel
 	s.group.Go(func() { s.executeFingerprint(task) })
 }
 
 func (s *store) executeFingerprint(task fingerprintTask) {
-	ctx, cancel := context.WithTimeout(task.ctx, task.Total)
+	ctx := task.ctx
 	task.progress = func(result fingerprintResult) {
 		data, err := json.Marshal(result)
 		if err == nil {
@@ -643,10 +638,7 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	cancel()
-	if task.cancel != nil {
-		task.cancel()
-	}
+	task.cancel()
 	s.queueMu.Lock()
 	delete(s.fingerprintCancels, task.ID)
 	s.queueMu.Unlock()
@@ -657,7 +649,7 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 		data = nil
 	}
 	if s.ctx.Err() != nil {
-		return
+		reason = "受理实例已停止，请求是否已发出未知；不会重放。"
 	}
 	for s.finishFingerprintRun(task.ID, reason, data) != nil {
 		select {
@@ -670,44 +662,121 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 }
 
 func (s *store) updateFingerprintProgress(id int64, data []byte) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=?
-			WHERE id=? AND status='running' AND accepted_instance=?`, data, id, s.instanceID)
-		return err
-	})
+	return s.saveFingerprintReport(id, nil, data)
 }
 
 func (s *store) finishFingerprintRun(id int64, reason string, data []byte) error {
-	status := "success"
-	if reason != "" {
-		status = "error"
+	return s.saveFingerprintReport(id, &reason, data)
+}
+
+func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOnly bool) []fingerprintQuestion {
+	for index, question := range incoming {
+		number := question.Number
+		if number == 0 {
+			number = index + 1
+		}
+		if number < 1 || number > len(fingerprintChallenges) || number > len(previous)+1 {
+			continue
+		}
+		if number > len(previous) {
+			if !usageOnly {
+				previous = append(previous, question)
+			}
+			continue
+		}
+		stored := &previous[number-1]
+		if !usageOnly && !stored.Completed && question.Sent {
+			stored.Status, stored.Completed, stored.Sent = question.Status, question.Completed, true
+			stored.Parsed, stored.Scoring, stored.DurationMS = question.Parsed, question.Scoring, question.DurationMS
+			stored.ReturnedModel, stored.ResponseModelMissing, stored.ResponseModelDiffers = question.ReturnedModel, question.ResponseModelMissing, question.ResponseModelDiffers
+			stored.Error, stored.FailureKind = question.Error, question.FailureKind
+		}
+		if !stored.Sent {
+			continue
+		}
+		if stored.InputTokens == nil {
+			stored.InputTokens = question.InputTokens
+		}
+		if stored.CachedTokens == nil {
+			stored.CachedTokens = question.CachedTokens
+		}
+		if stored.OutputTokens == nil {
+			stored.OutputTokens = question.OutputTokens
+		}
+		if stored.TotalTokens == nil {
+			stored.TotalTokens = question.TotalTokens
+		}
+	}
+	return previous
+}
+
+func (s *store) saveFingerprintReport(id int64, finishReason *string, data []byte) error {
+	var report fingerprintResult
+	if len(data) != 0 {
+		if err := json.Unmarshal(data, &report); err != nil {
+			return err
+		}
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
 		var current string
-		if err := tx.QueryRowContext(ctx, `SELECT status FROM model_fingerprint_runs WHERE id=? AND accepted_instance=? FOR UPDATE`, id, s.instanceID).Scan(&current); err != nil {
+		var previousJSON, priceJSON []byte
+		var cancelled, expired bool
+		if err := tx.QueryRowContext(ctx, `SELECT r.status, r.result_json, r.price_json, c.run_id IS NOT NULL,
+			TIMESTAMPDIFF(MICROSECOND,r.started_at,COALESCE(c.created_at,CURRENT_TIMESTAMP(3))) >= r.total_timeout_ms*1000
+			FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
+			WHERE r.id=? AND r.accepted_instance=? AND r.started_at IS NOT NULL FOR UPDATE`, id, s.instanceID).
+			Scan(&current, &previousJSON, &priceJSON, &cancelled, &expired); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
 			return err
 		}
-		if current != "running" {
+		if current == "success" || len(report.Questions) == 0 && (current != "running" || finishReason == nil) {
 			return nil
 		}
-		var cancellationRequested bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests WHERE run_id=?)`, id).Scan(&cancellationRequested); err != nil {
+		var previous fingerprintResult
+		if len(previousJSON) > 0 {
+			if err := json.Unmarshal(previousJSON, &previous); err != nil {
+				return err
+			}
+		}
+		var price fingerprintPrice
+		if err := json.Unmarshal(priceJSON, &price); err != nil {
 			return err
 		}
-		if cancellationRequested {
-			status, reason = "error", "模型指纹运行已取消。"
+		status, reason := "success", ""
+		if finishReason != nil {
+			reason = *finishReason
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,finished_at=CURRENT_TIMESTAMP(3)
-			WHERE id=? AND status=? AND accepted_instance=?`, status, reason, data, id, current, s.instanceID)
+		if expired {
+			reason = "模型指纹运行超时。"
+		} else if cancelled {
+			reason = "模型指纹运行已取消。"
+		}
+		if reason != "" {
+			status = "error"
+		}
+		questions := mergeFingerprintQuestions(previous.Questions, report.Questions, current != "running")
+		if current != "running" {
+			report = previous
+		} else if finishReason == nil || reason != "" {
+			report.Ranking, report.Calibration, report.RequestedRank, report.RequestedMatch = nil, "", 0, ""
+		}
+		report.Questions = questions
+		report.estimate(price)
+		payload, err := json.Marshal(report)
+		if err != nil {
+			return err
+		}
+		if current != "running" || finishReason == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=? WHERE id=? AND status=? AND accepted_instance=?`, payload, id, current, s.instanceID)
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,finished_at=CURRENT_TIMESTAMP(3)
+			WHERE id=? AND status=? AND accepted_instance=?`, status, reason, payload, id, current, s.instanceID)
 		if err != nil {
 			return err
 		}
