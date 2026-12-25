@@ -461,11 +461,17 @@
       </section>
       <section class="settings-section" aria-labelledby="auto-pelican-title">
         <div class="settings-section-heading">
-          <div><h3 id="auto-pelican-title">自动鹈鹕测试</h3><p>按最近一个间隔内成功的 Codex CLI 请求，为每个站点、分组和模型组合生成一张测试图，可能产生费用。</p></div>
+          <div><h3 id="auto-pelican-title">自动鹈鹕测试</h3><p>按固定时间或成功的 Codex CLI 请求次数，为每个站点、分组和模型组合生成一张测试图，可能产生费用。</p></div>
         </div>
         <div class="settings-timeout-fields">
           <label class="auto-pelican-toggle"><input id="auto-pelican-enabled" type="checkbox">全局启用</label>
-          <label for="auto-pelican-interval">检查间隔
+          <label for="auto-pelican-mode">触发模式
+            <select id="auto-pelican-mode">
+              <option value="time">固定时间</option>
+              <option value="requests">请求次数</option>
+            </select>
+          </label>
+          <label for="auto-pelican-interval" id="auto-pelican-interval-field">检查间隔
             <select id="auto-pelican-interval">
               <option value="5">5 分钟</option>
               <option value="10">10 分钟</option>
@@ -477,8 +483,15 @@
             </select>
             <input id="auto-pelican-custom-interval" type="number" min="5" max="1440" step="1" placeholder="5–1440 分钟" hidden>
           </label>
+          <label for="auto-pelican-request-threshold" id="auto-pelican-request-threshold-field" hidden>请求次数阈值
+            <span class="settings-input-unit"><input id="auto-pelican-request-threshold" type="number" min="1" max="4294967295" step="1" placeholder="正整数"><span>次</span></span>
+          </label>
+          <label for="auto-pelican-retry-count">失败后最多重试
+            <span class="settings-input-unit"><input id="auto-pelican-retry-count" type="number" min="0" max="10" step="1" required><span>次</span></span>
+          </label>
         </div>
-        <small class="field-note">自定义范围为 5–1440 分钟。开启、调整间隔或服务重启后，等待一个完整间隔再检查。关闭后取消排队中的自动任务，正在生成的任务继续完成。</small>
+        <small class="field-note">固定时间可自定义 5–1440 分钟，开启、调整间隔或重启后等待一个完整间隔。请求次数按成功的 Codex CLI 请求累计，切换模式或修改阈值后重新累计。</small>
+        <small class="field-note">两种模式下，失败或超时后最多重试 0–10 次，默认 0 次（不重试）。关闭后取消排队任务，当前尝试可完成，但不再重试。</small>
       </section>
       <p class="action-message" id="detection-timeout-message" role="status" hidden></p>
       <div class="modal-actions">

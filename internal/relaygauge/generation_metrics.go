@@ -69,6 +69,14 @@ func (s *store) writeProgress(id int64, metrics openai.Metrics) error {
 	})
 }
 
+func clearGenerationProgress(ctx context.Context, tx *sql.Tx, id int64) error {
+	_, err := tx.ExecContext(ctx, `DELETE metrics, tokens, upstream FROM run_generation_metrics metrics
+		LEFT JOIN run_generation_usage tokens ON tokens.run_id = metrics.run_id
+		LEFT JOIN run_generation_upstream_ids upstream ON upstream.run_id = metrics.run_id
+		WHERE metrics.run_id = ?`, id)
+	return err
+}
+
 func saveGenerationMetrics(ctx context.Context, tx *sql.Tx, id int64, m openai.Metrics) error {
 	if m.UpstreamRequestID != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO run_generation_upstream_ids(run_id,request_id) VALUES(?,?) ON DUPLICATE KEY UPDATE request_id=VALUES(request_id)`, id, m.UpstreamRequestID); err != nil {
