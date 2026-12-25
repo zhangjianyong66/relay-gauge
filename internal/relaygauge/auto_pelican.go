@@ -9,6 +9,7 @@ import (
 type autoPelicanSettings struct {
 	Enabled          bool   `json:"auto_pelican_enabled"`
 	IntervalMinutes  int    `json:"auto_pelican_interval_minutes"`
+	ValidityMinutes  int    `json:"auto_pelican_validity_minutes"`
 	NextCheckMS      int64  `json:"auto_pelican_next_check_ms"`
 	Mode             string `json:"auto_pelican_mode"`
 	RequestThreshold uint32 `json:"auto_pelican_request_threshold"`
@@ -21,11 +22,12 @@ type autoPelicanSettings struct {
 const (
 	autoPelicanModeTime      = "time"
 	autoPelicanModeRequests  = "requests"
+	autoPelicanModeCombined  = "combined"
 	maxAutoPelicanRetryCount = 10
 )
 
 func (settings autoPelicanSettings) validTrigger() bool {
-	return (settings.Mode == autoPelicanModeTime || settings.Mode == autoPelicanModeRequests) && settings.RequestThreshold > 0
+	return (settings.Mode == autoPelicanModeTime || settings.Mode == autoPelicanModeRequests || settings.Mode == autoPelicanModeCombined) && settings.RequestThreshold > 0
 }
 
 func (settings autoPelicanSettings) intervalMS() int64 {
@@ -35,11 +37,12 @@ func (settings autoPelicanSettings) intervalMS() int64 {
 func lockAutoPelican(ctx context.Context, tx *sql.Tx) (autoPelicanSettings, error) {
 	var settings autoPelicanSettings
 	err := tx.QueryRowContext(ctx, `SELECT a.enabled, a.interval_minutes, a.next_check_ms,
-  r.mode, r.request_threshold, r.retry_count, r.request_count, g.generation
+  r.mode, r.request_threshold, r.retry_count, r.request_count, g.generation, p.validity_minutes
   FROM auto_pelican_settings a JOIN auto_pelican_request_settings r ON r.id = 1
 	  JOIN auto_pelican_generations g ON g.id = 1
+	  JOIN pelican_trigger_settings p ON p.id = 1
   WHERE a.id = 1 FOR UPDATE`).Scan(&settings.Enabled, &settings.IntervalMinutes, &settings.NextCheckMS,
-		&settings.Mode, &settings.RequestThreshold, &settings.RetryCount, &settings.requestCount, &settings.Generation)
+		&settings.Mode, &settings.RequestThreshold, &settings.RetryCount, &settings.requestCount, &settings.Generation, &settings.ValidityMinutes)
 	return settings, err
 }
 
@@ -51,7 +54,9 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	if err != nil {
 		return err
 	}
-	if settings.retryCountSet && settings.IntervalMinutes == 0 {
+	if settings.Mode == autoPelicanModeCombined && settings.IntervalMinutes == 0 {
+		settings.IntervalMinutes = previous.IntervalMinutes
+	} else if (settings.retryCountSet || settings.ValidityMinutes != 0) && settings.IntervalMinutes == 0 {
 		settings.Enabled = previous.Enabled
 		settings.IntervalMinutes = previous.IntervalMinutes
 	}
@@ -71,13 +76,22 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	if !settings.validTrigger() {
 		return validationError("请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
 	}
+	if settings.ValidityMinutes != 0 && settings.ValidityMinutes != previous.ValidityMinutes {
+		if settings.ValidityMinutes < 5 || settings.ValidityMinutes > 1440 {
+			return validationError("检测有效期必须为 5–1440 分钟。")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE pelican_trigger_settings SET validity_minutes=? WHERE id=1`, settings.ValidityMinutes); err != nil {
+			return err
+		}
+	}
 	modeChanged := previous.Enabled != settings.Enabled || previous.Mode != settings.Mode
 	resetTimer := modeChanged || previous.IntervalMinutes != settings.IntervalMinutes
 	resetRequests := modeChanged || previous.RequestThreshold != settings.RequestThreshold
 	if !resetTimer && !resetRequests && previous.RetryCount == settings.RetryCount {
 		return nil
 	}
-	if previous.Enabled && !settings.Enabled {
+	switchRules := (previous.Mode == autoPelicanModeCombined) != (settings.Mode == autoPelicanModeCombined)
+	if previous.Enabled && (!settings.Enabled || switchRules) {
 		if err := cancelQueuedAutoPelican(ctx, tx); err != nil {
 			return err
 		}

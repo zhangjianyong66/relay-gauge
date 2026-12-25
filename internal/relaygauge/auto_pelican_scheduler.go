@@ -14,7 +14,7 @@ func (s *store) processAutoPelican(now time.Time) error {
 			return err
 		}
 		settings, err := lockAutoPelican(ctx, tx)
-		if err != nil || !settings.Enabled {
+		if err != nil || !settings.Enabled || settings.Mode == autoPelicanModeCombined {
 			return err
 		}
 		var targets []detectionTarget

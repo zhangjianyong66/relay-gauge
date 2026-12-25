@@ -455,6 +455,34 @@ test("workspace settings can enable automatic pelican checks every ten minutes",
   assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
 });
 
+test("combined checks show rolling validity without sending a legacy timer", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  const validity = page.node("auto-pelican-validity");
+  assert.equal(validity.disabled, true);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_mode = "combined";
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(page.node("auto-pelican-mode-field").hidden, true);
+  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
+  assert.equal(validity.value, "120");
+  assert.equal(validity.required, true);
+  validity.value = "60";
+  page.node("auto-pelican-enabled").checked = true;
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_validity_minutes, 60);
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "combined");
+  assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_validity_minutes = 60;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(validity.value, "60");
+});
+
 test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();

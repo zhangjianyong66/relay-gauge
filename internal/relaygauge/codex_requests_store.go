@@ -144,6 +144,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		}
 		return err
 	})
+	if err == nil && record.CodexCLI && record.Status == "running" && record.StationID > 0 && record.GroupID > 0 && isGPTModel(record.Model) {
+		return s.pelicanChannelSelected(detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model})
+	}
 	if err == nil && !record.FinishedAt.IsZero() {
 		s.wakeCodexBilling()
 		if autoDue {

@@ -1,8 +1,10 @@
 # 自动批量生成鹈鹕测试图
 
-## 下一版触发策略（2026-12-25 已确认，共享调度已接入，触发策略未切换）
+## 下一版触发策略（2026-12-25 已确认，共享调度和首次／过期触发已接入，尚未默认切换）
 
 优先尽早发现降智，同时减少不必要的生成费用。九项决策见[规划按站点、分组和模型独立触发自动鹈鹕测试](https://github.com/zhangjianyong66/relay-gauge/issues/337)。
+
+独立验证入口：`/api/workspace-settings` 在原有超时和代理字段之外传 `auto_pelican_enabled=true`、`auto_pelican_mode="combined"`、`auto_pelican_request_threshold=200`。此模式不运行旧定时检查或全局计数。`auto_pelican_validity_minutes` 可单独修改；旧间隔不作为有效期。真实转发在选定渠道的在途快照处调用 `pelicanChannelSelected`，与生成终态共用调度锁；`pelican_progress.last_success_ms` 在手动或自动成功落库时用数据库时钟更新，与入队、开跑、评审无关。旧历史回填留给迁移，验证见 `internal/relaygauge/pelican_validity_test.go`。
 
 - 按中转站、分组、模型组合独立累计和触发。[检测有效期](https://github.com/zhangjianyong66/relay-gauge/issues/339#issuecomment-8061169893)默认 2 小时，可配置，从该组合最近一次手动或自动成功生成作品时起算。跨日不重置，业务请求、生成失败、超时或人工评审均不刷新有效期。
 - 符合条件的业务请求选定渠道时，若从未成功生成作品，或距最近一次成功生成已达到有效期，立即并行提交检测，不等请求成功或请求量达标。无新请求时到期不空测；业务请求失败也可能产生检测费用。
