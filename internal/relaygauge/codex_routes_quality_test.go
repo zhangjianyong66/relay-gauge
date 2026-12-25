@@ -63,6 +63,34 @@ func useQualityUpstream(handler *benchmarkHandler, observed func(string)) {
 	}))
 }
 
+func TestCodexRouteQualityInterpolatedOverviewMySQL(t *testing.T) {
+	t.Setenv("RELAYGAUGE_TEST_INTERPOLATE", "1")
+	admin, db := openRelayTestStore(t)
+	backup := saveCodexFixtureGroup(t, admin, "backup", qualityModel)
+	primary := saveCodexFixtureGroup(t, admin, "primary", qualityModel)
+	order := []int64{primary, backup}
+	for _, group := range order {
+		saveCodexRoutePassingWork(t, admin, db, group, qualityModel)
+	}
+	if err := admin.saveCodexModelChannels(qualityModel, order); err != nil {
+		t.Fatal(err)
+	}
+	handler := newHandler(admin, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	response := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/codex/routes", nil), cookie)
+	var view struct {
+		Routes []responsesRoute `json:"routes"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || len(view.Routes) != 1 {
+		t.Fatalf("expected one saved route with interpolation, HTTP %d, routes %d", response.Code, len(view.Routes))
+	}
+	route := view.Routes[0]
+	if route.Model != qualityModel || route.QualityStatus != "pass" || route.SelectedGroupID != primary ||
+		len(route.Channels) != 2 || route.Channels[0].GroupID != primary || route.Channels[1].GroupID != backup {
+		t.Fatalf("expected saved channel order and first passing group, got %+v", route)
+	}
+}
+
 func TestCodexRouteQualityMySQL(t *testing.T) {
 	admin, relay, db := testNodePair(t)
 	primary := saveCodexFixtureGroup(t, admin, "primary", qualityModel)

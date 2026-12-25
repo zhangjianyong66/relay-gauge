@@ -78,7 +78,7 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 		LEFT JOIN station_group_models m ON m.group_id=b.group_id AND BINARY m.base_url=BINARY s.base_url
 		LEFT JOIN station_egress_settings e ON e.node_id=? AND e.station_id=s.id
 		LEFT JOIN proxy_nodes n ON n.node_id=e.node_id AND n.id=e.current_proxy_node_id
-		ORDER BY saved.pos`, data, model, model, s.nodeID)
+		ORDER BY saved.pos`, string(data), model, model, s.nodeID)
 	if err != nil {
 		return nil, err
 	}
