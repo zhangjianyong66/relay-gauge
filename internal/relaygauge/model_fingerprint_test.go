@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
@@ -34,6 +37,13 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	input := fmt.Sprintf(`{"work_id":%d,"submission_id":"%s"}`, work, submission)
 	handler := newHandler(owner, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	statusResponse := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/model-fingerprint/status", nil), cookie)
+	var fingerprintStatus struct {
+		Enabled bool `json:"enabled"`
+	}
+	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || fingerprintStatus.Enabled {
+		t.Fatalf("fingerprint did not default to disabled: %d %s", statusResponse.Code, statusResponse.Body.String())
+	}
 	get := func() *http.Request {
 		return httptest.NewRequest(http.MethodGet, fmt.Sprintf("%s?work_id=%d", path, work), nil)
 	}
@@ -77,6 +87,10 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	post(input, http.StatusBadRequest)
 	owner.fingerprintPackage = testFingerprintPackage()
 	owner.fingerprintPackage.Calibrated = true
+	statusResponse = callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/model-fingerprint/status", nil), cookie)
+	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || !fingerprintStatus.Enabled {
+		t.Fatalf("enabled fingerprint status missing: %d %s", statusResponse.Code, statusResponse.Body.String())
+	}
 	for _, extra := range []string{`"group_id":1`, `"base_url":"https://invalid.example"`, `"model":"gpt-5"`} {
 		post(strings.TrimSuffix(input, "}")+","+extra+"}", http.StatusBadRequest)
 	}
@@ -93,6 +107,13 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	owner.fingerprintPackage.Version = "fixture-v2"
 	exec(`UPDATE station_groups SET multiplier=3 WHERE id=?`, group)
 	close(release)
+	waitFingerprintStatus(t, db, id, "success")
+	peerHandler := newHandler(peer, false)
+	peerCookie := &http.Cookie{Name: sessionCookie, Value: peerHandler.createSession()}
+	finishedCancel := callWeb(peerHandler, newWebJSON(fmt.Sprintf("/api/model-fingerprint/runs/%d/cancel", id), fmt.Sprintf(`{"work_id":%d}`, work)), peerCookie)
+	if finishedCancel.Code != http.StatusAccepted {
+		t.Fatalf("terminal cancellation request returned %d", finishedCancel.Code)
+	}
 	waitFingerprintStatus(t, db, id, "success")
 	second := post(strings.Replace(input, "0001\"", "0002\"", 1), http.StatusAccepted)
 	waitFingerprintStatus(t, db, second, "error")
@@ -129,5 +150,144 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	var count int
 	if err := db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM codex_relay_requests)+(SELECT COUNT(*) FROM run_detection)+(SELECT COUNT(*) FROM model_fingerprint_runs WHERE status IN ('queued','running'))`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("unexpected effects or active runs: %d, %v", count, err)
+	}
+}
+
+func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "cancel", BaseURL: "https://cancel.example.test", Groups: []GroupInput{
+		{Name: "original", Model: "gpt-5", APIKey: "fixture-key", Multiplier: 1},
+		{Name: "queued", Model: "gpt-5", APIKey: "fixture-key", Multiplier: 1},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "original")
+	queuedWork := insertReviewableWork(t, db, station.ID, station.Groups[1].ID, "original")
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRunner := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseRunner)
+	owner.fingerprintPackage = testFingerprintPackage()
+	owner.fingerprintRunner = func(ctx context.Context, _ fingerprintTask) (fingerprintResult, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return testFingerprintResult(), nil
+	}
+	peer.fingerprintPackage = testFingerprintPackage()
+	peer.fingerprintRunner = func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		t.Fatal("a peer accepted a run while the group remained occupied")
+		return fingerprintResult{}, nil
+	}
+	id, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710004")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedID, err := owner.startFingerprintRun(queuedWork, "fe5a5aa6-9047-4b22-9c30-c340d5710006")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, queuedID, "queued")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fingerprint runner did not start")
+	}
+
+	handler := newHandler(peer, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	cancelPath := fmt.Sprintf("/api/model-fingerprint/runs/%d/cancel", id)
+	response := callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work)), nil)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated cancellation returned %d", response.Code)
+	}
+	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work+1)), cookie)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("foreign work cancellation returned %d", response.Code)
+	}
+	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work)), cookie)
+	queuedPath := fmt.Sprintf("/api/model-fingerprint/runs/%d/cancel", queuedID)
+	queuedResponse := callWeb(handler, newWebJSON(queuedPath, fmt.Sprintf(`{"work_id":%d}`, queuedWork)), cookie)
+	if queuedResponse.Code != http.StatusAccepted {
+		t.Fatalf("queued cancellation returned %d", queuedResponse.Code)
+	}
+	waitFingerprintStatus(t, db, queuedID, "error")
+	var queuedError string
+	if err := db.QueryRowContext(t.Context(), "SELECT error FROM model_fingerprint_runs WHERE id=?", queuedID).Scan(&queuedError); err != nil || queuedError != "模型指纹运行已取消。" {
+		t.Fatalf("queued cancellation reason = %q, %v", queuedError, err)
+	}
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("cross-entry cancellation returned %d: %s", response.Code, response.Body.String())
+	}
+	var history []fingerprintRunView
+	historyResponse := callWeb(handler, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/model-fingerprint/runs?work_id=%d", work), nil), cookie)
+	if historyResponse.Code != http.StatusOK || json.Unmarshal(historyResponse.Body.Bytes(), &history) != nil || len(history) != 1 || !history[0].CancelRequested {
+		t.Fatalf("cancellation state missing from history: %d %s", historyResponse.Code, historyResponse.Body.String())
+	}
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accepted instance did not stop the runner")
+	}
+	if _, err := peer.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710005"); err != errGroupRunActive {
+		t.Fatalf("group slot was released before runner stopped: %v", err)
+	}
+	releaseRunner()
+	waitFingerprintStatus(t, db, id, "error")
+	var status, message string
+	var result []byte
+	if err := db.QueryRowContext(t.Context(), "SELECT status,error,result_json FROM model_fingerprint_runs WHERE id=?", id).Scan(&status, &message, &result); err != nil {
+		t.Fatal(err)
+	}
+	if status != "error" || message != "模型指纹运行已取消。" || len(result) == 0 || strings.Contains(string(result), "ranking") {
+		t.Fatalf("terminal cancellation changed: %s %q %s", status, message, result)
+	}
+}
+
+func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "interrupt", BaseURL: "https://interrupt.example.test", Groups: []GroupInput{
+		{Name: "original", Model: "gpt-5", APIKey: "fixture-key", Multiplier: 1},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "original")
+	started := make(chan struct{})
+	var calls atomic.Int32
+	owner.fingerprintPackage = testFingerprintPackage()
+	owner.fingerprintRunner = func(ctx context.Context, _ fingerprintTask) (fingerprintResult, error) {
+		calls.Add(1)
+		close(started)
+		<-ctx.Done()
+		return fingerprintResult{}, ctx.Err()
+	}
+	id, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710007")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fingerprint runner did not start")
+	}
+	owner.loseLeaseLocked("lock_not_owned", nil, 1)
+	if err := peer.reapStoppedInstances(); err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, id, "error")
+	peer.dispatchNextFingerprint()
+	var message string
+	if err := db.QueryRowContext(t.Context(), "SELECT error FROM model_fingerprint_runs WHERE id=?", id).Scan(&message); err != nil {
+		t.Fatal(err)
+	}
+	if message != "受理实例已停止，请求是否发出未知。" || calls.Load() != 1 {
+		t.Fatalf("stopped run was replayed or misclassified: %q, runner calls %d", message, calls.Load())
 	}
 }

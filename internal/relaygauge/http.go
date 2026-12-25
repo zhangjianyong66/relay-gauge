@@ -262,6 +262,13 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		}
 		runs, err := fingerprints.fingerprintRunsForWork(workID)
 		writeStoreResult(w, http.StatusOK, runs, err)
+	case "/api/model-fingerprint/status":
+		fingerprints, ok := h.store.(interface{ fingerprintAvailable() bool })
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": fingerprints.fingerprintAvailable()})
 	case "/api/relays/browser/sites":
 		if h.relay == nil {
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
@@ -730,6 +737,36 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		ids, err := h.store.startRuns(stations)
 		writeStoreResult(w, http.StatusAccepted, map[string][]int64{"ids": ids}, err)
 	default:
+		fingerprintPath, hasFingerprintPrefix := strings.CutPrefix(path, "/api/model-fingerprint/runs/")
+		runID, hasCancelSuffix := strings.CutSuffix(fingerprintPath, "/cancel")
+		if hasFingerprintPrefix && hasCancelSuffix && runID != "" && strings.Trim(runID, "0123456789") == "" {
+			var input struct {
+				WorkID int64 `json:"work_id"`
+			}
+			if len(data) != 1 || json.Unmarshal(data["work_id"], &input.WorkID) != nil || input.WorkID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			id, err := strconv.ParseInt(runID, 10, 64)
+			if err != nil || id <= 0 {
+				writeError(w, http.StatusBadRequest, "运行编号无效。")
+				return
+			}
+			fingerprints, ok := h.store.(interface {
+				cancelFingerprintRun(int64, int64) error
+			})
+			if !ok {
+				writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+				return
+			}
+			err = fingerprints.cancelFingerprintRun(input.WorkID, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "作品或模型指纹运行不存在。")
+				return
+			}
+			writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+			return
+		}
 		runPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
 		id, hasSuffix := strings.CutSuffix(runPath, "/judgment")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {

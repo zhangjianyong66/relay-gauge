@@ -46,7 +46,7 @@
   function fingerprintStatusLabel(run) {
     if (!run) return "未运行";
     if (run.status === "queued") return "排队中";
-    if (run.status === "running") return "采样中";
+    if (run.status === "running") return run.cancel_requested ? "正在取消" : "采样中";
     if (run.status === "success") return "已完成";
     return "未得到排名";
   }
@@ -140,7 +140,9 @@
     fingerprintStatus.textContent = fingerprintStatusLabel(run);
     fingerprintStart.textContent = run?.status === "error" ? "再次发起旁证" : "发起旁证";
     fingerprintStart.disabled = run?.status === "queued" || run?.status === "running";
-    fingerprintCancel.hidden = true;
+    const active = run?.status === "queued" || run?.status === "running";
+    fingerprintCancel.hidden = !active;
+    fingerprintCancel.disabled = Boolean(run?.cancel_requested);
     fingerprintHistory.replaceChildren();
     for (const item of fingerprintRuns.get(current.id) || []) {
       const button = element("button", "button button-quiet button-small", `第 ${item.id} 次 · ${fingerprintStatusLabel(item)}`);
@@ -186,6 +188,21 @@
     } catch (error) {
       fingerprintStart.disabled = false;
       setFingerprintMessage(error.message, true);
+    }
+  }
+
+  async function cancelFingerprint() {
+    const workID = currentReview?.run?.id;
+    const latest = fingerprintRuns.get(workID)?.at(-1);
+    if (!workID || !latest || fingerprintCancel.disabled) return;
+    fingerprintCancel.disabled = true;
+    setFingerprintMessage("正在请求取消…");
+    try {
+      await request(`/api/model-fingerprint/runs/${latest.id}/cancel`, { work_id: workID });
+      await loadFingerprintRuns();
+    } catch (error) {
+      setFingerprintMessage(error.message, true);
+      fingerprintCancel.disabled = false;
     }
   }
 
@@ -283,6 +300,7 @@
   navigationButtons.previous.addEventListener("click", () => navigateReview(-1));
   navigationButtons.next.addEventListener("click", () => navigateReview(1));
   fingerprintStart.addEventListener("click", () => void startFingerprint());
+  fingerprintCancel.addEventListener("click", () => void cancelFingerprint());
   byId("detection-prompt").addEventListener("click", () => byId("prompt-dialog").showModal());
   detectionView = {
     render: renderReview,

@@ -209,6 +209,9 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   const workspaceSaves = [];
   let saveError;
   const reviews = [];
+  const fingerprintSubmissions = [];
+  const fingerprintCancellations = [];
+  let fingerprintRuns = [];
   const requests = [];
   let runs = initialRuns;
   let conclusions = [];
@@ -229,6 +232,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
       setItem(key, value) { pageStorage.set(key, String(value)); },
     },
     Date: class extends Date { static now() { return now; } },
+    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000001" },
     requestAnimationFrame(callback) { callback(); },
     setTimeout: window.setTimeout, clearTimeout: window.clearTimeout,
     setInterval: window.setInterval, clearInterval: window.clearInterval,
@@ -275,6 +279,27 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": return Response.json({ routes: {}, groups: [] });
         default: {
+          if (path === "/api/model-fingerprint/status") return Response.json({ enabled: true });
+          if (path.startsWith("/api/model-fingerprint/runs?work_id=")) {
+            const workID = Number(path.split("=")[1]);
+            return Response.json(fingerprintRuns.filter(run => run.work_id === workID));
+          }
+          if (path === "/api/model-fingerprint/runs") {
+            const body = JSON.parse(options.body);
+            fingerprintSubmissions.push(body);
+            fingerprintRuns = [...fingerprintRuns, {
+              id: 100, work_id: body.work_id, status: "running", created_at: new Date(now).toISOString(),
+              result: { questions: [] },
+            }];
+            return Response.json({ id: 100 }, { status: 202 });
+          }
+          const fingerprintCancel = /^\/api\/model-fingerprint\/runs\/(\d+)\/cancel$/.exec(path);
+          if (fingerprintCancel) {
+            const body = JSON.parse(options.body);
+            fingerprintCancellations.push({ id: Number(fingerprintCancel[1]), ...body });
+            fingerprintRuns = fingerprintRuns.map(run => run.id === Number(fingerprintCancel[1]) ? { ...run, cancel_requested: true } : run);
+            return Response.json({ id: Number(fingerprintCancel[1]) }, { status: 202 });
+          }
           const detail = /^\/api\/runs\/(\d+)\/details$/.exec(path);
           if (detail) return Response.json(runs.find(run => run.id === Number(detail[1])) || {});
           const review = /^\/api\/runs\/(\d+)\/judgment$/.exec(path);
@@ -309,6 +334,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     },
     setNow(time) { now = time; },
     reviews,
+    fingerprintSubmissions,
+    fingerprintCancellations,
     requests,
     pageStorage,
     node: document.getElementById,
@@ -382,6 +409,33 @@ test("workbench settings hide the legacy proxy and preserve its value when savin
   assert.deepEqual(page.workspaceSaves, [{
     proxy_url: "http://127.0.0.1:7890", total_timeout_ms: 900000, idle_timeout_ms: 120000,
   }]);
+});
+
+test("作品预览可发起并取消活动模型指纹运行", async () => {
+  const current = run(4, primary);
+  const page = await generationPage([current], [primary]);
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(4).preview.click();
+  await settle();
+  const panel = page.node("preview-fingerprint");
+  const details = page.node("preview-fingerprint-details");
+  assert.equal(panel.hidden, false);
+  assert.equal(details.open, false);
+  details.open = true;
+  page.node("preview-fingerprint-start").click();
+  await settle();
+  assert.deepEqual(page.fingerprintSubmissions, [{
+    work_id: 4, submission_id: "00000000-0000-4000-8000-000000000001",
+  }]);
+  assert.match(page.node("preview-fingerprint-status").textContent, /采样中/);
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, false);
+  page.node("preview-fingerprint-cancel").click();
+  await settle();
+  assert.deepEqual(page.fingerprintCancellations, [{ id: 100, work_id: 4 }]);
+  assert.match(page.node("preview-fingerprint-status").textContent, /正在取消/);
+  page.node("preview-dialog").close();
 });
 
 test("workspace settings can enable automatic pelican checks every ten minutes", async () => {

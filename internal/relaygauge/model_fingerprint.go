@@ -53,25 +53,26 @@ type fingerprintTask struct {
 }
 
 type fingerprintRunView struct {
-	PackageVersion string          `json:"package_version"`
-	SourceRoute    json.RawMessage `json:"source_route"`
-	SamplingRoute  json.RawMessage `json:"sampling_route"`
-	Parameters     json.RawMessage `json:"parameters"`
-	Price          json.RawMessage `json:"price"`
-	Result         json.RawMessage `json:"result"`
-	QueueMS        int64           `json:"queue_timeout_ms"`
-	TotalMS        int64           `json:"total_timeout_ms"`
-	IdleMS         int64           `json:"idle_timeout_ms"`
-	ID             int64           `json:"id"`
-	WorkID         int64           `json:"work_id"`
-	StationID      int64           `json:"station_id"`
-	GroupID        int64           `json:"group_id"`
-	Model          string          `json:"model"`
-	Status         string          `json:"status"`
-	Error          *string         `json:"error"`
-	CreatedAt      time.Time       `json:"created_at"`
-	StartedAt      *time.Time      `json:"started_at"`
-	FinishedAt     *time.Time      `json:"finished_at"`
+	PackageVersion  string          `json:"package_version"`
+	SourceRoute     json.RawMessage `json:"source_route"`
+	SamplingRoute   json.RawMessage `json:"sampling_route"`
+	Parameters      json.RawMessage `json:"parameters"`
+	Price           json.RawMessage `json:"price"`
+	Result          json.RawMessage `json:"result"`
+	QueueMS         int64           `json:"queue_timeout_ms"`
+	TotalMS         int64           `json:"total_timeout_ms"`
+	IdleMS          int64           `json:"idle_timeout_ms"`
+	ID              int64           `json:"id"`
+	WorkID          int64           `json:"work_id"`
+	StationID       int64           `json:"station_id"`
+	GroupID         int64           `json:"group_id"`
+	Model           string          `json:"model"`
+	Status          string          `json:"status"`
+	Error           *string         `json:"error"`
+	CreatedAt       time.Time       `json:"created_at"`
+	StartedAt       *time.Time      `json:"started_at"`
+	FinishedAt      *time.Time      `json:"finished_at"`
+	CancelRequested bool            `json:"cancel_requested"`
 }
 
 type fingerprintRouteSnapshot struct {
@@ -92,6 +93,10 @@ type fingerprintParameters struct {
 }
 
 var errFingerprintDisabled = validationError("模型指纹旁证尚未启用。")
+
+func (s *store) fingerprintAvailable() bool {
+	return s.fingerprintRunner != nil && fingerprintVersion.MatchString(s.fingerprintPackage.Version) && len(s.fingerprintPackage.Candidates) != 0
+}
 
 func validFingerprintSubmissionID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
@@ -267,7 +272,8 @@ func (s *store) fingerprintRunsForWork(workID int64) ([]fingerprintRunView, erro
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id,source_work_id,station_id,group_id,model,status,error,created_at,started_at,finished_at,
 			package_version,source_egress_json,sampling_egress_json,parameters_json,price_json,COALESCE(result_json,'null'),
-			queue_timeout_ms,total_timeout_ms,idle_timeout_ms
+			queue_timeout_ms,total_timeout_ms,idle_timeout_ms,
+			EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests c WHERE c.run_id=model_fingerprint_runs.id)
 			FROM model_fingerprint_runs WHERE source_work_id=? ORDER BY id`, workID)
 		if err != nil {
 			return err
@@ -277,7 +283,8 @@ func (s *store) fingerprintRunsForWork(workID int64) ([]fingerprintRunView, erro
 			var run fingerprintRunView
 			if err := rows.Scan(&run.ID, &run.WorkID, &run.StationID, &run.GroupID, &run.Model, &run.Status,
 				&run.Error, &run.CreatedAt, &run.StartedAt, &run.FinishedAt, &run.PackageVersion, &run.SourceRoute,
-				&run.SamplingRoute, &run.Parameters, &run.Price, &run.Result, &run.QueueMS, &run.TotalMS, &run.IdleMS); err != nil {
+				&run.SamplingRoute, &run.Parameters, &run.Price, &run.Result, &run.QueueMS, &run.TotalMS, &run.IdleMS,
+				&run.CancelRequested); err != nil {
 				return err
 			}
 			if run.Status == "error" && run.Error != nil && *run.Error == "模型指纹运行已取消。" {
