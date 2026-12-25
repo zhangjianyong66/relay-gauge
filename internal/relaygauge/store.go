@@ -686,6 +686,12 @@ func (s *store) initialize(ctx context.Context) error {
             next_check_ms BIGINT NOT NULL DEFAULT 0
         ) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO auto_pelican_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS pelican_trigger_settings (
+			id TINYINT NOT NULL PRIMARY KEY,
+			validity_minutes INT NOT NULL DEFAULT 120
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO pelican_trigger_settings (id) VALUES (1)`,
+		pelicanProgressSchema,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
 			id TINYINT NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',

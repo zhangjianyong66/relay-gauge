@@ -587,15 +587,22 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		expectedFields := 3
 		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
-		if hasSchedule || hasRetry {
+		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
+		if hasSchedule || hasRetry || hasValidity {
 			auto = &autoPelicanSettings{}
 		}
+		if hasValidity {
+			expectedFields++
+			if json.Unmarshal(validityRaw, &auto.ValidityMinutes) != nil || auto.ValidityMinutes < 5 || auto.ValidityMinutes > 1440 {
+				writeError(w, http.StatusBadRequest, "检测有效期必须为 5–1440 分钟。")
+				return
+			}
+		}
 		if hasSchedule {
-			expectedFields += 2
+			expectedFields++
 			var enabled *bool
-			if json.Unmarshal(enabledRaw, &enabled) != nil || enabled == nil ||
-				json.Unmarshal(data["auto_pelican_interval_minutes"], &auto.IntervalMinutes) != nil || auto.IntervalMinutes < 5 || auto.IntervalMinutes > 1440 {
-				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关和 5–1440 分钟的检查间隔。")
+			if json.Unmarshal(enabledRaw, &enabled) != nil || enabled == nil {
+				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关。")
 				return
 			}
 			auto.Enabled = *enabled
@@ -604,6 +611,13 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 				if json.Unmarshal(mode, &auto.Mode) != nil ||
 					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
 					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
+					return
+				}
+			}
+			if interval, ok := data["auto_pelican_interval_minutes"]; ok || auto.Mode != autoPelicanModeCombined {
+				expectedFields++
+				if json.Unmarshal(interval, &auto.IntervalMinutes) != nil || auto.IntervalMinutes < 5 || auto.IntervalMinutes > 1440 {
+					writeError(w, http.StatusBadRequest, "请指定 5–1440 分钟的检查间隔。")
 					return
 				}
 			}

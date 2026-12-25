@@ -1125,15 +1125,23 @@
   const autoEnabled = byId("auto-pelican-enabled");
   const autoMode = byId("auto-pelican-mode");
   const autoInterval = byId("auto-pelican-interval");
+  const autoValidity = byId("auto-pelican-validity");
   const autoCustom = byId("auto-pelican-custom-interval");
   const autoRequestThreshold = byId("auto-pelican-request-threshold");
   const autoRetryCount = byId("auto-pelican-retry-count");
   const autoRequestThresholdField = byId("auto-pelican-request-threshold-field");
   const syncAutoMode = () => {
     const requestMode = autoMode.value === "requests";
-    byId("auto-pelican-interval-field").hidden = requestMode;
-    autoInterval.disabled = requestMode;
-    autoCustom.hidden = requestMode || autoInterval.value !== "custom";
+    const combined = autoMode.value === "combined";
+    byId("auto-pelican-mode-field").hidden = combined;
+    byId("auto-pelican-legacy-note").hidden = combined;
+    byId("auto-pelican-validity-note").hidden = !combined;
+    byId("auto-pelican-validity-field").hidden = !combined;
+    autoValidity.disabled = !combined;
+    autoValidity.required = combined;
+    byId("auto-pelican-interval-field").hidden = requestMode || combined;
+    autoInterval.disabled = requestMode || combined;
+    autoCustom.hidden = autoInterval.disabled || autoInterval.value !== "custom";
     autoCustom.disabled = autoCustom.hidden;
     autoCustom.required = !autoCustom.hidden;
     autoRequestThreshold.disabled = !requestMode;
@@ -1157,7 +1165,8 @@
       byId("detection-total-timeout").value = settings.detection_timeouts.total_timeout_ms / 60000;
       byId("detection-idle-timeout").value = settings.detection_timeouts.idle_timeout_ms / 1000;
       autoEnabled.checked = settings.auto_pelican_enabled ?? false;
-      autoMode.value = ["time", "requests"].includes(settings.auto_pelican_mode) ? settings.auto_pelican_mode : "time";
+      autoMode.value = ["time", "requests", "combined"].includes(settings.auto_pelican_mode) ? settings.auto_pelican_mode : "time";
+      autoValidity.value = String(settings.auto_pelican_validity_minutes ?? 120);
       const intervalValue = Number(settings.auto_pelican_interval_minutes ?? 5);
       autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
       autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
@@ -1166,6 +1175,7 @@
       syncAutoMode();
       savedAuto = {
         enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value,
+        validity: Number(autoValidity.value),
         threshold: Number(autoRequestThreshold.value), retryCount: Number(autoRetryCount.value),
       };
       detectionTimeoutSave.disabled = false;
@@ -1182,6 +1192,7 @@
     const auto = {
       enabled: autoEnabled.checked,
       mode: autoMode.value,
+      validity: Number(autoValidity.value),
       interval: autoInterval.disabled ? savedAuto.interval : Number(autoInterval.value === "custom" ? autoCustom.value : autoInterval.value),
       threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
       retryCount: Number(autoRetryCount.value),
@@ -1190,10 +1201,11 @@
     void request("/api/workspace-settings", {
       ...(triggerChanged && {
         auto_pelican_enabled: auto.enabled,
-        auto_pelican_interval_minutes: auto.interval,
+        ...(auto.mode !== "combined" && { auto_pelican_interval_minutes: auto.interval }),
         auto_pelican_mode: auto.mode,
         auto_pelican_request_threshold: auto.threshold,
       }),
+      ...(auto.validity !== savedAuto.validity && { auto_pelican_validity_minutes: auto.validity }),
       ...(auto.retryCount !== savedAuto.retryCount && { auto_pelican_retry_count: auto.retryCount }),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,
