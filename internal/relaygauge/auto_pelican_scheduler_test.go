@@ -19,14 +19,19 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 		failures   int32
 		wantCalls  int32
 		wantStatus string
+		waitFirst  bool
+		manual     bool
+		disable    bool
+		reopen     bool
 	}{
-		{"first success", 0, 0, 1, "success"},
-		{"no retry", 0, 1, 1, "error"},
-		{"recover", 3, 2, 3, "success"},
-		{"exhausted", 2, 3, 3, "error"},
-		{"timeout", 1, 2, 2, "timeout"},
-		{"disabled during attempt", 2, 1, 1, "error"},
-		{"manual", 2, 1, 1, "error"},
+		{name: "first success", wantCalls: 1, wantStatus: "success"},
+		{name: "no retry", failures: 1, wantCalls: 1, wantStatus: "error"},
+		{name: "recover", retries: 3, failures: 2, wantCalls: 3, wantStatus: "success", waitFirst: true},
+		{name: "exhausted", retries: 2, failures: 3, wantCalls: 3, wantStatus: "error"},
+		{name: "timeout", retries: 1, failures: 2, wantCalls: 2, wantStatus: "timeout"},
+		{name: "disabled during attempt", retries: 2, failures: 1, wantCalls: 1, wantStatus: "error", waitFirst: true, disable: true},
+		{name: "disabled and reopened during attempt", retries: 2, failures: 1, wantCalls: 1, wantStatus: "error", waitFirst: true, disable: true, reopen: true},
+		{name: "manual", retries: 2, failures: 1, wantCalls: 1, wantStatus: "error", manual: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			s, _ := openRelayTestStore(t)
@@ -36,7 +41,7 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				attempt := calls.Add(1)
 				if attempt <= scenario.failures {
-					if attempt == 1 && (scenario.name == "recover" || scenario.name == "disabled during attempt") {
+					if attempt == 1 && scenario.waitFirst {
 						w.Header().Set("X-Request-Id", "fixture-interrupted")
 						w.Header().Set("Content-Type", "text/event-stream")
 						fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
@@ -70,7 +75,7 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			autoSettingsAPI(t, s, fmt.Sprintf(`,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":%d`, scenario.retries))
-			if scenario.name == "manual" {
+			if scenario.manual {
 				if _, err := s.startDetectionRun(detectionTarget{station.ID, station.Groups[0].ID, station.Model}); err != nil {
 					t.Fatal(err)
 				}
@@ -78,15 +83,18 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			var previousStart int64
-			if scenario.name == "disabled during attempt" || scenario.name == "recover" {
+			if scenario.waitFirst {
 				select {
 				case <-started:
 				case <-time.After(5 * time.Second):
 					t.Fatal("first attempt did not start")
 				}
-				if scenario.name == "disabled during attempt" {
+				if scenario.disable {
 					autoSettingsAPI(t, s, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
-				} else {
+					if scenario.reopen {
+						autoSettingsAPI(t, s, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
+					}
+				} else if scenario.waitFirst {
 					for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 						state, err := s.state()
 						if err != nil {
@@ -119,7 +127,9 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 					}
 					page, err := s.notifications(0, 0)
 					if err != nil || len(page.Items) != 1 || page.Items[0].Run.ID != runs[0].ID || page.Items[0].Run.Status != scenario.wantStatus {
-						t.Fatalf("expected one matching final notification: %v", err)
+						if err != nil || len(page.Items) != 1 || page.Items[0].Run.ID != runs[0].ID || page.Items[0].Run.Status != scenario.wantStatus {
+							t.Fatal("expected one notification matching the final run status")
+						}
 					}
 					return
 				}

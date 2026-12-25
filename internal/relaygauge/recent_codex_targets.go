@@ -22,7 +22,7 @@ func countedCodexTargets(ctx context.Context, tx *sql.Tx, threshold uint32) ([]d
 		FROM (SELECT request_id FROM auto_pelican_counted_requests ORDER BY id LIMIT ?) batch
 		JOIN codex_relay_requests r ON r.id = batch.request_id
 		JOIN codex_relay_request_stations s ON s.request_id = r.id
-		WHERE r.status = 'success' AND r.group_id IS NOT NULL
+		WHERE r.group_id IS NOT NULL
 		ORDER BY s.station_id, r.group_id, model_key`, threshold))
 }
 

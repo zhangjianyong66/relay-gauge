@@ -413,8 +413,7 @@ test("workspace settings save retry-only changes and share the limit across peli
   retries.value = "3";
   const updated = await save();
   assert.equal(updated.auto_pelican_retry_count, 3);
-  assert.equal(updated.auto_pelican_mode, "time");
-  assert.equal(updated.auto_pelican_interval_minutes, 5);
+  assert.deepEqual(Object.keys(updated).sort(), ["auto_pelican_retry_count", "idle_timeout_ms", "proxy_url", "total_timeout_ms"]);
   assert.equal((await save()).auto_pelican_retry_count, undefined);
   page.node("detection-timeout-close").click();
   page.workspaceSettings.auto_pelican_retry_count = 10;
@@ -423,11 +422,14 @@ test("workspace settings save retry-only changes and share the limit across peli
   assert.equal(retries.value, "10");
   page.node("auto-pelican-mode").value = "requests";
   page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
-  assert.equal((await save()).auto_pelican_retry_count, 10);
+  const trigger = await save();
+  assert.equal(trigger.auto_pelican_mode, "requests");
+  assert.equal(trigger.auto_pelican_retry_count, undefined);
+  page.workspaceSettings.auto_pelican_request_threshold = 37;
   retries.value = "0";
   const disabled = await save();
   assert.equal(disabled.auto_pelican_retry_count, 0);
-  assert.equal(disabled.auto_pelican_request_threshold, 200);
+  assert.equal(disabled.auto_pelican_request_threshold, undefined);
 });
 
 test("workspace settings can select request-count pelican checks", async () => {
@@ -444,10 +446,12 @@ test("workspace settings can select request-count pelican checks", async () => {
   assert.equal(page.node("auto-pelican-custom-interval").disabled, true);
   assert.equal(page.node("auto-pelican-request-threshold").required, true);
   page.node("auto-pelican-request-threshold").value = "37";
+  page.node("auto-pelican-retry-count").value = "2";
   page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await settle();
   assert.equal(page.workspaceSaves[0].auto_pelican_mode, "requests");
   assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 37);
+  assert.equal(page.workspaceSaves[0].auto_pelican_retry_count, 2);
 });
 
 test("history cards open request details and use the saved model in the preview heading", async () => {

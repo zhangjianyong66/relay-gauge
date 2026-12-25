@@ -134,6 +134,7 @@ type runTask struct {
 	totalTimeout    time.Duration
 	idleTimeout     time.Duration
 	autoRetries     int
+	autoGeneration  uint64
 }
 
 type store struct {
@@ -698,6 +699,11 @@ func (s *store) initialize(ctx context.Context) error {
 			group_name TEXT NOT NULL,
 			multiplier DECIMAL(18,8) NOT NULL DEFAULT 1
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS auto_pelican_generations (
+			id TINYINT NOT NULL PRIMARY KEY,
+			generation BIGINT UNSIGNED NOT NULL DEFAULT 0
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO auto_pelican_generations (id) VALUES (1)`,
 		// Keep the runs status enum compatible with installations using the existing database grants.
 		`CREATE TABLE IF NOT EXISTS run_request_details (
             run_id BIGINT NOT NULL PRIMARY KEY, automatic BOOLEAN NOT NULL DEFAULT FALSE,

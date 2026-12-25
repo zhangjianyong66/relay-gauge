@@ -16,7 +16,11 @@ func TestAutoPelicanSettingsAPIValidation(t *testing.T) {
 	h := newHandler(nil, false)
 	h.store = &stubHTTPStore{}
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
-	for _, fields := range []string{
+	for index, fields := range []string{
+		`"auto_pelican_retry_count":null`,
+		`"auto_pelican_retry_count":1,"extra":true`,
+		`"auto_pelican_retry_count":1,"auto_pelican_enabled":false`,
+		`"auto_pelican_mode":"requests","auto_pelican_request_threshold":2`,
 		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":4`,
 		`"auto_pelican_enabled":null,"auto_pelican_interval_minutes":1441`,
 		`"auto_pelican_enabled":true`,
@@ -37,23 +41,58 @@ func TestAutoPelicanSettingsAPIValidation(t *testing.T) {
 	} {
 		resp := callWeb(h, newWebJSON("/api/workspace-settings", `{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,`+fields+`}`), cookie)
 		if resp.Code != 400 {
-			t.Errorf("input %s returned %d", fields, resp.Code)
+			t.Errorf("invalid settings case %d returned %d", index, resp.Code)
 		}
 	}
 	for _, interval := range []int{5, 10, 15, 30, 60, 120, 1440} {
 		body := fmt.Sprintf(`{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":%d}`, interval)
 		resp := callWeb(h, newWebJSON("/api/workspace-settings", body), cookie)
 		if resp.Code != 200 {
-			t.Errorf("valid %d-minute settings returned %d: %s", interval, resp.Code, resp.Body)
+			t.Errorf("valid %d-minute settings returned %d", interval, resp.Code)
 		}
 	}
 	for _, mode := range []string{"time", "requests"} {
 		body := fmt.Sprintf(`{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":%q,"auto_pelican_request_threshold":200,"auto_pelican_retry_count":10}`, mode)
 		resp := callWeb(h, newWebJSON("/api/workspace-settings", body), cookie)
 		if resp.Code != 200 {
-			t.Errorf("valid %s mode returned %d: %s", mode, resp.Code, resp.Body)
+			t.Errorf("valid %s mode returned %d", mode, resp.Code)
 		}
 	}
+}
+
+func TestAutoPelicanRequestThresholdResetsButRetryOnlyPreservesProgressMySQL(t *testing.T) {
+	entry, peer, _ := testNodePair(t)
+	fixture := newRequestRetryFixture(t, entry, 4, 0, map[string]int{"gpt-5": 1, "gpt-5-mini": 1})
+	station := fixture.station(t, "settings")
+	fixture.record(t, station, "gpt-5-nano")
+	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":2`)
+	fixture.record(t, station, "gpt-5")
+	updated := autoSettingsAPI(t, peer, `,"auto_pelican_retry_count":2`)
+	if updated["auto_pelican_enabled"] != true || updated["auto_pelican_interval_minutes"] != 5.0 || updated["auto_pelican_mode"] != "requests" ||
+		updated["auto_pelican_request_threshold"] != 2.0 || updated["auto_pelican_retry_count"] != 2.0 {
+		t.Fatal("retry-only save did not preserve the other entry's trigger settings")
+	}
+	if err := entry.processAutoPelican(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	waitRequestRetryResults(t, entry, nil)
+	fixture.record(t, station, "gpt-5-mini")
+	waitRequestRetryResults(t, entry, map[string]string{"gpt-5": "success", "gpt-5-mini": "success"})
+}
+
+func TestAutoPelicanRequestBatchKeepsSuccessAfterFailedReplayMySQL(t *testing.T) {
+	entry, _ := openRelayTestStore(t)
+	fixture := newRequestRetryFixture(t, entry, 2, 0, map[string]int{"gpt-5": 1, "gpt-5-mini": 1})
+	station := fixture.station(t, "replay")
+	now := time.Now().UTC()
+	for _, status := range []string{"success", "error"} {
+		if err := entry.recordCodexRequest(responses.RequestRecord{ID: "replayed", CodexCLI: true, StationID: station.ID,
+			GroupID: station.Groups[0].ID, Model: "gpt-5", Status: status, StartedAt: now.Add(-time.Second), FinishedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture.record(t, station, "gpt-5-mini")
+	waitRequestRetryResults(t, entry, map[string]string{"gpt-5": "success", "gpt-5-mini": "success"})
 }
 
 func TestAutoPelicanRequestModePersistsAndTriggersAtThresholdMySQL(t *testing.T) {
@@ -100,7 +139,7 @@ func TestAutoPelicanRequestModePersistsAndTriggersAtThresholdMySQL(t *testing.T)
 	peer := open("peer")
 	current := autoSettingsAPI(t, peer, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
 	if current["auto_pelican_mode"] != "requests" || current["auto_pelican_request_threshold"] != 3.0 || current["auto_pelican_next_check_ms"] != 0.0 {
-		t.Fatalf("unexpected settings after restart and legacy save: %v", current)
+		t.Fatalf("after restart and legacy save: mode=%v threshold=%v due=%v", current["auto_pelican_mode"], current["auto_pelican_request_threshold"], current["auto_pelican_next_check_ms"])
 	}
 	record(peer, "one", "success", "gpt-5", true)
 	record(peer, "non-cli", "success", "gpt-5", false)
@@ -154,7 +193,7 @@ func autoSettingsAPI(t *testing.T, store *store, fields string) map[string]any {
 	request := newWebJSON("/api/workspace-settings", `{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000`+fields+`}`)
 	response := callWeb(handler, request, cookie)
 	if response.Code != 200 {
-		t.Fatalf("settings response %d: %s", response.Code, response.Body)
+		t.Fatalf("settings response status %d", response.Code)
 	}
 	var result map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
@@ -170,7 +209,7 @@ func TestAutoPelicanSettingsSharedAndRescheduledMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if initial.Enabled || initial.IntervalMinutes != 5 || initial.NextCheckMS != 0 || initial.Mode != "time" || initial.RequestThreshold != 200 || initial.RetryCount != 0 {
-		t.Fatalf("defaults: %+v", initial)
+		t.Fatalf("defaults: enabled=%t interval=%d due=%d mode=%s threshold=%d retries=%d", initial.Enabled, initial.IntervalMinutes, initial.NextCheckMS, initial.Mode, initial.RequestThreshold, initial.RetryCount)
 	}
 	before := time.Now()
 	enabled := autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10`)
@@ -179,13 +218,17 @@ func TestAutoPelicanSettingsSharedAndRescheduledMySQL(t *testing.T) {
 		t.Fatalf("unexpected due %d", due)
 	}
 	time.Sleep(10 * time.Millisecond)
+	threshold := autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10,"auto_pelican_mode":"time","auto_pelican_request_threshold":7`)
+	if threshold["auto_pelican_request_threshold"] != 7.0 || threshold["auto_pelican_next_check_ms"] != float64(due) {
+		t.Fatal("inactive request threshold was not saved or changed the time-mode deadline")
+	}
 	updated := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10,"auto_pelican_retry_count":3`)
 	if updated["auto_pelican_retry_count"] != 3.0 || updated["auto_pelican_next_check_ms"] != float64(due) {
 		t.Fatal("retry-only change reset the check interval or failed to persist")
 	}
 	unchanged := autoSettingsAPI(t, first, "")
 	if unchanged["auto_pelican_enabled"] != true || unchanged["auto_pelican_interval_minutes"] != 10.0 || unchanged["auto_pelican_next_check_ms"] != float64(due) || unchanged["auto_pelican_retry_count"] != 3.0 {
-		t.Fatalf("legacy save changed global state: %v", unchanged)
+		t.Fatal("legacy save changed automatic settings")
 	}
 	before = time.Now()
 	changed := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
@@ -198,7 +241,7 @@ func TestAutoPelicanSettingsSharedAndRescheduledMySQL(t *testing.T) {
 	}
 	disabled := autoSettingsAPI(t, first, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
 	if disabled["auto_pelican_next_check_ms"] != 0.0 {
-		t.Fatalf("disabled: %v", disabled)
+		t.Fatalf("disabled due=%v", disabled["auto_pelican_next_check_ms"])
 	}
 }
 
@@ -226,6 +269,6 @@ func TestAutoPelicanRestartWaitsFullIntervalMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !current.Enabled || current.RetryCount != 2 || current.NextCheckMS <= previous || current.NextCheckMS < before.Add(5*time.Minute).UnixMilli()-1 {
-		t.Fatalf("restart settings: %+v, old due %d", current, previous)
+		t.Fatalf("restart: enabled=%t retries=%d due=%d old due=%d", current.Enabled, current.RetryCount, current.NextCheckMS, previous)
 	}
 }

@@ -51,6 +51,12 @@ func (s *store) processAutoPelican(now time.Time) error {
 		if err != nil {
 			return err
 		}
+		if len(targets) > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE target FROM auto_pelican_targets target
+			WHERE target.run_id IS NULL AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), target.instance_id)) = 1`, instanceLockPrefix); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE t FROM auto_pelican_targets t JOIN runs r ON r.id=t.run_id WHERE r.status <> 'running'`); err != nil {
 			return err
 		}

@@ -1186,15 +1186,15 @@
       threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
       retryCount: Number(autoRetryCount.value),
     };
-    const changed = Object.keys(auto).some((key) => auto[key] !== savedAuto[key]);
+    const triggerChanged = ["enabled", "interval", "mode", "threshold"].some((key) => auto[key] !== savedAuto[key]);
     void request("/api/workspace-settings", {
-      ...(changed && {
+      ...(triggerChanged && {
         auto_pelican_enabled: auto.enabled,
         auto_pelican_interval_minutes: auto.interval,
         auto_pelican_mode: auto.mode,
         auto_pelican_request_threshold: auto.threshold,
-        auto_pelican_retry_count: auto.retryCount,
       }),
+      ...(auto.retryCount !== savedAuto.retryCount && { auto_pelican_retry_count: auto.retryCount }),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,
       idle_timeout_ms: Number(byId("detection-idle-timeout").value) * 1000,

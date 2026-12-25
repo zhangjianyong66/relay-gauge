@@ -656,6 +656,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	runIDs := make([]int64, 0, len(uniqueTargets))
 	timeouts := defaultDetectionTimeoutSettings
 	var autoRetries int
+	var autoGeneration uint64
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -674,6 +675,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				return nil
 			}
 			autoRetries = settings.RetryCount
+			autoGeneration = settings.Generation
 		}
 		conditions := make([]string, 0, len(uniqueTargets))
 		arguments := make([]any, 0, len(uniqueTargets)*2)
@@ -845,7 +847,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				id: runID, stationID: group.stationID, groupID: group.groupID, baseURL: group.baseURL, model: group.model,
 				apiKey: apiKey, relay: group.relay, requestIDHeader: billingRequestIDHeader(group.provider),
 				route: snap, owner: s,
-				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle, autoRetries: autoRetries,
+				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle, autoRetries: autoRetries, autoGeneration: autoGeneration,
 			})
 		}
 		return nil

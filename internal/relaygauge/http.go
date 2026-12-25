@@ -545,37 +545,40 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		var proxyURL string
 		var view detectionTimeoutSettingsView
 		var auto *autoPelicanSettings
-		fieldCount := len(data)
+		expectedFields := 3
+		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
-		if hasRetry {
-			fieldCount--
+		if hasSchedule || hasRetry {
+			auto = &autoPelicanSettings{}
 		}
-		if fieldCount == 5 || fieldCount == 7 {
+		if hasSchedule {
+			expectedFields += 2
 			var enabled *bool
-			var minutes int
-			if json.Unmarshal(data["auto_pelican_enabled"], &enabled) != nil || enabled == nil ||
-				json.Unmarshal(data["auto_pelican_interval_minutes"], &minutes) != nil || (minutes < 5 || minutes > 1440) {
+			if json.Unmarshal(enabledRaw, &enabled) != nil || enabled == nil ||
+				json.Unmarshal(data["auto_pelican_interval_minutes"], &auto.IntervalMinutes) != nil || auto.IntervalMinutes < 5 || auto.IntervalMinutes > 1440 {
 				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关和 5–1440 分钟的检查间隔。")
 				return
 			}
-			auto = &autoPelicanSettings{Enabled: *enabled, IntervalMinutes: minutes}
-			if fieldCount == 7 {
-				if json.Unmarshal(data["auto_pelican_mode"], &auto.Mode) != nil ||
+			auto.Enabled = *enabled
+			if mode, ok := data["auto_pelican_mode"]; ok {
+				expectedFields += 2
+				if json.Unmarshal(mode, &auto.Mode) != nil ||
 					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
 					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
 					return
 				}
 			}
-			if hasRetry {
-				var retries *int
-				if json.Unmarshal(retryRaw, &retries) != nil || retries == nil || *retries < 0 || *retries > maxAutoPelicanRetryCount {
-					writeError(w, http.StatusBadRequest, "自动鹈鹕测试失败重试次数必须为 0–10 次。")
-					return
-				}
-				auto.RetryCount, auto.retryCountSet = *retries, true
-			}
 		}
-		if (len(data) != 3 && auto == nil) || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
+		if hasRetry {
+			expectedFields++
+			var retries *int
+			if json.Unmarshal(retryRaw, &retries) != nil || retries == nil || *retries < 0 || *retries > maxAutoPelicanRetryCount {
+				writeError(w, http.StatusBadRequest, "自动鹈鹕测试失败重试次数必须为 0–10 次。")
+				return
+			}
+			auto.RetryCount, auto.retryCountSet = *retries, true
+		}
+		if len(data) != expectedFields || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
 			json.Unmarshal(data["total_timeout_ms"], &view.TotalTimeoutMS) != nil ||
 			json.Unmarshal(data["idle_timeout_ms"], &view.IdleTimeoutMS) != nil {
 			writeError(w, http.StatusBadRequest, "工作台设置格式有误。")
