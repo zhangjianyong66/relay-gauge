@@ -695,6 +695,12 @@ func (s *store) initialize(ctx context.Context) error {
 			cooldown_minutes INT NOT NULL DEFAULT 15
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO pelican_trigger_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS pelican_review_settings (
+			id TINYINT NOT NULL PRIMARY KEY,
+			pass_slowdown BOOLEAN NOT NULL DEFAULT TRUE,
+			pending_limit BOOLEAN NOT NULL DEFAULT TRUE
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO pelican_review_settings (id) VALUES (1)`,
 		pelicanProgressSchema,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
 			id TINYINT NOT NULL PRIMARY KEY,

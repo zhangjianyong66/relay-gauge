@@ -53,7 +53,11 @@ func pelicanTriggerReasons(ctx context.Context, tx *sql.Tx, target detectionTarg
 	} else if nowMS-progress.LastSuccessMS >= int64(settings.ValidityMinutes)*time.Minute.Milliseconds() {
 		reasons = append(reasons, "expired")
 	}
-	if pelicanCountDue(settings, progress, nowMS) {
+	countDue, err := pelicanCountDue(ctx, tx, target, settings, progress, nowMS)
+	if err != nil {
+		return nil, err
+	}
+	if countDue {
 		reasons = append(reasons, "count")
 	}
 	return reasons, nil

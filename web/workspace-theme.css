@@ -861,7 +861,7 @@ th {
   align-items: center;
 }
 
-#detection-timeout-dialog #auto-pelican-enabled {
+#detection-timeout-dialog .auto-pelican-toggle input[type="checkbox"] {
   width: 18px;
   min-height: 18px;
   padding: 0;

@@ -1227,6 +1227,8 @@
   const autoInterval = byId("auto-pelican-interval");
   const autoValidity = byId("auto-pelican-validity");
   const autoCooldown = byId("auto-pelican-cooldown");
+  const autoPassSlowdown = byId("auto-pelican-pass-slowdown");
+  const autoPendingLimit = byId("auto-pelican-pending-limit");
   const syncCooldownLimit = () => { autoCooldown.max = autoValidity.value; };
   autoValidity.addEventListener("input", syncCooldownLimit);
   const autoCustom = byId("auto-pelican-custom-interval");
@@ -1243,6 +1245,7 @@
     autoValidity.disabled = !combined;
     autoValidity.required = combined;
     byId("auto-pelican-cooldown-field").hidden = !combined;
+    byId("auto-pelican-review-fields").hidden = !combined;
     autoCooldown.disabled = !combined;
     autoCooldown.required = combined;
     syncCooldownLimit();
@@ -1275,6 +1278,8 @@
       autoMode.value = ["time", "requests", "combined"].includes(settings.auto_pelican_mode) ? settings.auto_pelican_mode : "time";
       autoValidity.value = String(settings.auto_pelican_validity_minutes ?? 120);
       autoCooldown.value = String(settings.auto_pelican_cooldown_minutes ?? 15);
+      autoPassSlowdown.checked = settings.auto_pelican_pass_slowdown ?? true;
+      autoPendingLimit.checked = settings.auto_pelican_pending_limit ?? true;
       const intervalValue = Number(settings.auto_pelican_interval_minutes ?? 5);
       autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
       autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
@@ -1285,6 +1290,7 @@
         enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value,
         validity: Number(autoValidity.value),
         cooldown: Number(autoCooldown.value),
+        passSlowdown: autoPassSlowdown.checked, pendingLimit: autoPendingLimit.checked,
         threshold: Number(autoRequestThreshold.value), retryCount: Number(autoRetryCount.value),
       };
       detectionTimeoutSave.disabled = false;
@@ -1303,6 +1309,7 @@
       mode: autoMode.value,
       validity: Number(autoValidity.value),
       cooldown: Number(autoCooldown.value),
+      passSlowdown: autoPassSlowdown.checked, pendingLimit: autoPendingLimit.checked,
       interval: autoInterval.disabled ? savedAuto.interval : Number(autoInterval.value === "custom" ? autoCustom.value : autoInterval.value),
       threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
       retryCount: Number(autoRetryCount.value),
@@ -1317,6 +1324,8 @@
       }),
       ...(auto.validity !== savedAuto.validity && { auto_pelican_validity_minutes: auto.validity }),
       ...(auto.cooldown !== savedAuto.cooldown && { auto_pelican_cooldown_minutes: auto.cooldown }),
+      ...(auto.passSlowdown !== savedAuto.passSlowdown && { auto_pelican_pass_slowdown: auto.passSlowdown }),
+      ...(auto.pendingLimit !== savedAuto.pendingLimit && { auto_pelican_pending_limit: auto.pendingLimit }),
       ...(auto.retryCount !== savedAuto.retryCount && { auto_pelican_retry_count: auto.retryCount }),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,

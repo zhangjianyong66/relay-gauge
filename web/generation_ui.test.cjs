@@ -512,6 +512,44 @@ test("combined checks share a base threshold and cap cooldown at the current val
   assert.equal(cooldown.value, "5");
 });
 
+test("combined checks save and restore each review switch independently", async () => {
+  const page = await generationPage();
+  const slowdown = page.node("auto-pelican-pass-slowdown");
+  const limit = page.node("auto-pelican-pending-limit");
+  const open = async () => {
+    page.node("detection-timeout-open").click();
+    await settle();
+  };
+  const save = async () => {
+    page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await settle();
+    return page.workspaceSaves.at(-1);
+  };
+  await open();
+  assert.equal(page.node("auto-pelican-review-fields").hidden, true);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_mode = "combined";
+  await open();
+  assert.equal(page.node("auto-pelican-review-fields").hidden, false);
+  assert.equal(slowdown.checked, true);
+  assert.equal(limit.checked, true);
+  slowdown.checked = false;
+  const first = await save();
+  assert.equal(first.auto_pelican_pass_slowdown, false);
+  assert.equal(first.auto_pelican_pending_limit, undefined);
+  assert.equal(first.auto_pelican_enabled, undefined);
+  limit.checked = false;
+  const second = await save();
+  assert.equal(second.auto_pelican_pending_limit, false);
+  assert.equal(second.auto_pelican_pass_slowdown, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_pass_slowdown = true;
+  page.workspaceSettings.auto_pelican_pending_limit = false;
+  await open();
+  assert.equal(slowdown.checked, true);
+  assert.equal(limit.checked, false);
+});
+
 test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();

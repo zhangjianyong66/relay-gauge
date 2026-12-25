@@ -618,8 +618,28 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
 		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
 		cooldownRaw, hasCooldown := data["auto_pelican_cooldown_minutes"]
-		if hasSchedule || hasRetry || hasValidity || hasCooldown {
+		slowdownRaw, hasSlowdown := data["auto_pelican_pass_slowdown"]
+		limitRaw, hasLimit := data["auto_pelican_pending_limit"]
+		if hasSchedule || hasRetry || hasValidity || hasCooldown || hasSlowdown || hasLimit {
 			auto = &autoPelicanSettings{}
+		}
+		if hasSlowdown {
+			expectedFields++
+			var slowdown *bool
+			if json.Unmarshal(slowdownRaw, &slowdown) != nil || slowdown == nil {
+				writeError(w, http.StatusBadRequest, "请指定连续过关降频开关。")
+				return
+			}
+			auto.PassSlowdown, auto.passSlowdownSet = *slowdown, true
+		}
+		if hasLimit {
+			expectedFields++
+			var limit *bool
+			if json.Unmarshal(limitRaw, &limit) != nil || limit == nil {
+				writeError(w, http.StatusBadRequest, "请指定待评审限制开关。")
+				return
+			}
+			auto.PendingLimit, auto.pendingLimitSet = *limit, true
 		}
 		if hasValidity {
 			expectedFields++
