@@ -33,10 +33,11 @@ const (
 )
 
 var (
-	ErrServiceStopping = errors.New("中转服务停止，请求已中断。")
-	ErrUnauthorized    = errors.New("RelayGauge 客户端 Key 无效。")
-	ErrUnavailable     = errors.New("当前中转分组不可用或不支持该模型。")
-	ErrUnconfigured    = errors.New("模型未配置中转分组。")
+	ErrServiceStopping    = errors.New("中转服务停止，请求已中断。")
+	ErrUnauthorized       = errors.New("RelayGauge 客户端 Key 无效。")
+	ErrUnavailable        = errors.New("当前中转分组不可用或不支持该模型。")
+	ErrQualityUnavailable = errors.New("无过关渠道，严格模式已暂停转发。请联系管理员在「模型与接入」复测或修改路由。")
+	ErrUnconfigured       = errors.New("模型未配置中转分组。")
 )
 
 type Upstream struct {
@@ -814,6 +815,8 @@ func relayFailureReason(err error) string {
 		return ErrUnauthorized.Error()
 	case errors.Is(err, ErrUnconfigured):
 		return "模型未配置中转分组。"
+	case errors.Is(err, ErrQualityUnavailable):
+		return ErrQualityUnavailable.Error()
 	case errors.Is(err, ErrUnavailable):
 		return "配置的中转分组不可用或不支持该模型。"
 	default:
@@ -823,14 +826,16 @@ func relayFailureReason(err error) string {
 
 func writeRelayLookupError(w http.ResponseWriter, err error, model string) {
 	switch {
+	case errors.Is(err, ErrUnavailable):
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "模型 "+model+" 配置的中转分组不可用或不支持该模型。")
 	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
 		relayError(w, 503, "egress_unavailable", err.Error())
 	case errors.Is(err, ErrUnauthorized):
 		rejectResponsesKey(w)
 	case errors.Is(err, ErrUnconfigured):
 		relayError(w, http.StatusServiceUnavailable, "model_not_configured", "模型 "+model+" 尚未配置上游渠道和分组。")
-	case errors.Is(err, ErrUnavailable):
-		relayError(w, http.StatusServiceUnavailable, "model_route_unavailable", "模型 "+model+" 配置的中转分组不可用或不支持该模型。")
+	case errors.Is(err, ErrQualityUnavailable):
+		relayError(w, http.StatusServiceUnavailable, "relay_quality_unavailable", "模型 "+model+" "+ErrQualityUnavailable.Error())
 	default:
 		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "读取中转分组失败。")
 	}

@@ -214,15 +214,17 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   let fingerprintRuns = [];
   const requests = [];
   let runs = initialRuns;
+  let demands = [];
   let conclusions = [];
   let nextRead;
   let now = Date.now();
-  function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups) {
+  function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups, updatedDemands = []) {
     runs = updatedRuns;
+    demands = updatedDemands;
     conclusions = updatedConclusions;
     groups = updatedGroups;
   }
-  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions });
+  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions, pelican_demands: demands });
 
   const context = vm.createContext({
     createOfficialPrices: () => ({ open() {}, leave() {} }),
@@ -1460,6 +1462,19 @@ test("a conflicting submission reports rejection and shows the active run from t
   assert.equal(generate.disabled, true);
 });
 
+test("waiting pelican demand shows merged reasons without blocking manual generation", async () => {
+  const page = await generationPage();
+  const demand = { station_id: station.id, group_id: primary.id, model: primary.model, reasons: ["time", "requests"] };
+  await page.refresh([], [], [primary], [demand]);
+  assert.equal(page.progress.hidden, false);
+  assert.equal(page.progressSummary.textContent, "1 个组合待测");
+  assert.equal(page.jobList.children.length, 1);
+  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*固定时间.*请求次数/);
+  assert.equal(page.openRow(primary).querySelector(".history-generate").disabled, false);
+  await page.refresh([]);
+  assert.equal(page.progress.hidden, true);
+});
+
 test("separate workbench sessions follow the same queued run through completion", async () => {
   const pages = await Promise.all([generationPage(), generationPage()]);
   const tracks = pages.map(page => page.openRow(primary).querySelector(".history-track"));
@@ -1764,6 +1779,43 @@ test("保存判断失败时不切换预览作品", async () => {
   assert.deepEqual(page.reviews, []);
   assert.equal(page.node("single-preview").src, "/api/runs/1/preview");
   assert.match(page.node("preview-review-message").textContent, /判断保存失败/);
+});
+
+test("通知设置独立加载与保存补提醒，拒绝越界间隔，关闭时保留分钟数", async () => {
+  const { context, node } = await generationPage();
+  const saves = [];
+  context.fetch = async (path, options) => {
+    assert.equal(path, "/api/notifications/reminder");
+    if (options.body) saves.push(JSON.parse(options.body));
+    return Response.json(saves.at(-1) ?? { enabled: true, interval_minutes: 15 });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "review-reminders.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  const enabled = node("review-reminder-enabled");
+  const interval = node("review-reminder-interval");
+  const submit = () => node("review-reminder-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  assert.equal(enabled.checked, true);
+  assert.equal(interval.value, "15");
+  for (const value of ["", "0", "1.5", "1441"]) {
+    interval.value = value;
+    submit();
+    assert.match(node("review-reminder-status").textContent, /1–1440/);
+  }
+  interval.value = "1440";
+  submit();
+  await settle();
+  enabled.checked = false;
+  enabled.dispatchEvent(new Event("change"));
+  assert.equal(interval.disabled, true);
+  submit();
+  await settle();
+  assert.deepEqual(saves, [{ enabled: true, interval_minutes: 1440 }, { enabled: false, interval_minutes: 1440 }]);
+  node("notification-settings").click();
+  await settle();
+  assert.equal(enabled.checked, false);
+  assert.equal(interval.value, "1440");
+  assert.equal(interval.disabled, true);
 });
 
 test("站内通知只弹出新增消息，点击打开对应作品，全部已读限定在列表最新编号", async () => {

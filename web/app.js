@@ -44,6 +44,7 @@ const historyGroups = new Map();
 const pendingGenerations = new Map();
 
 let runs = [];
+let pelicanDemands = [];
 let activeGenerationGroups = new Set();
 let stations = [];
 let detectionConclusions = new Map();
@@ -132,6 +133,11 @@ function runGroupName(run) {
 
 function runTitle(run) {
   return `${run.station_name} · ${runGroupName(run)}`;
+}
+
+function pelicanReasonLabel(reasons) {
+  const labels = { time: "固定时间", requests: "请求次数", first: "首次使用", expired: "有效期已过", count: "数量达标", recovery: "恢复检测" };
+  return (reasons ?? []).map(reason => labels[reason] ?? reason).join("、");
 }
 
 function parseMultiplier(value) {
@@ -1360,9 +1366,14 @@ function renderHistory() {
   }
   const summary = byId("history-progress-summary");
   const progressLabels = [...active.values()].map((run) => `${runTitle(run)} · ${run.model} · ${statusNames[run.status] || run.status}`);
+  for (const demand of pelicanDemands) {
+    const group = directory.get(historyGroupKey(demand));
+    const title = group ? runTitle(group) : `分组 #${demand.group_id}`;
+    progressLabels.push([title, demand.model, "待测", pelicanReasonLabel(demand.reasons)].filter(Boolean).join(" · "));
+  }
   const queued = [...active.values()].filter((run) => ["accepted", "submitting", "queued"].includes(run.status)).length;
   const running = [...active.values()].filter((run) => run.status === "running").length;
-  summary.textContent = [queued && `${queued} 个任务排队中`, running && `${running} 个任务生成中`].filter(Boolean).join(" · ");
+  summary.textContent = [pelicanDemands.length && `${pelicanDemands.length} 个组合待测`, queued && `${queued} 个任务排队中`, running && `${running} 个任务生成中`].filter(Boolean).join(" · ");
   byId("detection-job-list").replaceChildren(...progressLabels.map((label) => element("li", "", label)));
   progress.hidden = progressLabels.length === 0;
   detectionView?.render();
@@ -1548,6 +1559,7 @@ async function showRunDetails(run) {
     ["上游请求 ID", run.upstream_request_id || "未采集"],
     ["时间", dateLabel(run.created_at)], ["状态", statusNames[run.status] || run.status],
     ["触发方式", run.automatic === true ? "自动鹈鹕测试" : run.automatic === false ? "手动检测" : "未采集"],
+    ...(run.pelican_reasons?.length ? [["触发原因", pelicanReasonLabel(run.pelican_reasons)]] : []),
     ["分组标称倍率", run.group_multiplier == null ? "未采集" : `${run.group_multiplier}×`],
     ["处理节点", run.node_name || "未采集"], ["出站方式", run.egress_mode === "proxy" ? `代理 · ${run.proxy_name || "节点"}` : run.egress_mode === "direct" ? "直连" : "未采集"],
     ["首字耗时", durationLabel(detailMetrics.first_text_ms)], ["总耗时", durationLabel(detailMetrics.duration_ms)],
@@ -2005,6 +2017,8 @@ function applyStationFilters() {
 
 function renderState(data, generationStateChanged) {
   const nextRuns = data.runs.slice().sort(compareRunsNewestFirst);
+  const nextDemands = data.pelican_demands ?? [];
+  const demandsChanged = JSON.stringify(pelicanDemands) !== JSON.stringify(nextDemands);
   const stationsChanged = !hasLoaded || JSON.stringify(stations) !== JSON.stringify(data.stations);
   const nextConclusions = (data.detection_conclusions ?? []).map((item) => [historyRowKey(item.station_id, item.group_id, item.model), item]);
   const conclusionsChanged = JSON.stringify([...detectionConclusions]) !== JSON.stringify(nextConclusions);
@@ -2021,8 +2035,9 @@ function renderState(data, generationStateChanged) {
     renderStationList();
   }
   hasLoaded = true;
-  if (stationsChanged || generationStateChanged || conclusionsChanged || JSON.stringify(runs) !== JSON.stringify(nextRuns)) {
+  if (stationsChanged || generationStateChanged || conclusionsChanged || demandsChanged || JSON.stringify(runs) !== JSON.stringify(nextRuns)) {
     runs = nextRuns;
+    pelicanDemands = nextDemands;
     detectionConclusions = nextConclusionMap;
     activeGenerationGroups = new Set(runs.filter((run) => activeRunStatuses.has(run.status)).map((run) => run.group_id));
     renderHistory();

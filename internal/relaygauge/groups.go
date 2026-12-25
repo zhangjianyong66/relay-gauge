@@ -666,13 +666,9 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			if err != nil {
 				return err
 			}
-			var eligible bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets
-				WHERE id = ? AND run_id IS NULL)`, automaticID).Scan(&eligible); err != nil {
+			eligible, err := eligiblePelicanDemand(ctx, tx, automaticID)
+			if err != nil || !settings.Enabled || !eligible {
 				return err
-			}
-			if !settings.Enabled || !eligible {
-				return nil
 			}
 			autoRetries = settings.RetryCount
 			autoGeneration = settings.Generation
@@ -746,16 +742,6 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			}
 			if fingerprintActive {
 				return errGroupRunActive
-			}
-			if automaticID == 0 {
-				var automaticQueued bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets
-					WHERE group_id=? AND run_id IS NULL)`, target.groupID).Scan(&automaticQueued); err != nil {
-					return err
-				}
-				if automaticQueued {
-					return errGroupRunActive
-				}
 			}
 		}
 		var existingID int64
@@ -838,7 +824,13 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				return err
 			}
 			if automaticID != 0 {
-				if _, err := tx.ExecContext(ctx, "UPDATE auto_pelican_targets SET run_id = ? WHERE id = ?", runID, automaticID); err != nil {
+				if _, err := tx.ExecContext(ctx, "UPDATE auto_pelican_targets SET run_id = ?, instance_id = ? WHERE id = ?", runID, s.instanceID, automaticID); err != nil {
+					return err
+				}
+				if err := startPelicanRun(ctx, tx, runID); err != nil {
+					return err
+				}
+				if err := setPelicanNotificationTrigger(ctx, tx, runID); err != nil {
 					return err
 				}
 			}
@@ -856,8 +848,14 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 		return nil, err
 	}
 	for _, task := range tasks {
+		if automaticID != 0 {
+			s.group.Go(func() { s.completeRun(task) })
+			continue
+		}
 		s.pendingTasks[task.id] = task
 	}
-	s.wakeScheduler()
+	if automaticID == 0 {
+		s.wakeScheduler()
+	}
 	return runIDs, nil
 }
