@@ -51,12 +51,6 @@ func (s *store) processAutoPelican(now time.Time) error {
 		if err != nil {
 			return err
 		}
-		if len(targets) > 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE target FROM auto_pelican_targets target
-			WHERE target.run_id IS NULL AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), target.instance_id)) = 1`, instanceLockPrefix); err != nil {
-				return err
-			}
-		}
 		if _, err := tx.ExecContext(ctx, `DELETE t FROM auto_pelican_targets t JOIN runs r ON r.id=t.run_id WHERE r.status <> 'running'`); err != nil {
 			return err
 		}
@@ -64,24 +58,7 @@ func (s *store) processAutoPelican(now time.Time) error {
 			if !isGPTModel(target.Model) {
 				continue
 			}
-			var fingerprintActive bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_runs
-				WHERE group_id = ? AND status IN ('queued','running'))`, target.GroupID).Scan(&fingerprintActive); err != nil {
-				return err
-			}
-			if fingerprintActive {
-				continue
-			}
-			var manual bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_groups g JOIN runs r ON r.id=g.run_id
-     WHERE g.group_id=? AND r.status='running' AND NOT EXISTS(SELECT 1 FROM auto_pelican_targets a WHERE a.run_id=r.id))`, target.GroupID).Scan(&manual); err != nil {
-				return err
-			}
-			if manual {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO auto_pelican_targets(station_id,group_id,model,instance_id)
-    SELECT ?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM auto_pelican_targets WHERE station_id=? AND group_id=? AND BINARY model=BINARY ?)`, target.StationID, target.GroupID, target.Model, s.instanceID, target.StationID, target.GroupID, target.Model); err != nil {
+			if err := mergePelicanDemand(ctx, tx, target, settings.Mode); err != nil {
 				return err
 			}
 		}
@@ -97,25 +74,11 @@ func (s *store) processAutoPelican(now time.Time) error {
 }
 
 func (s *store) drainAutoPelican() error {
-	type queuedTarget struct {
-		id int64
-		detectionTarget
-	}
-	var targets []queuedTarget
+	var targets []pelicanDemand
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id,station_id,group_id,model FROM auto_pelican_targets WHERE run_id IS NULL AND instance_id=? ORDER BY id`, s.instanceID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var target queuedTarget
-			if err := rows.Scan(&target.id, &target.StationID, &target.GroupID, &target.Model); err != nil {
-				return err
-			}
-			targets = append(targets, target)
-		}
-		return rows.Err()
+		var err error
+		targets, err = pendingPelicanDemands(ctx, tx, true)
+		return err
 	})
 	if err != nil {
 		return err
@@ -128,7 +91,11 @@ func (s *store) drainAutoPelican() error {
 		var invalid validationError
 		if errors.As(err, &invalid) || errors.Is(err, errRelayGroupUnavailable) {
 			if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, "DELETE FROM auto_pelican_targets WHERE id=? AND run_id IS NULL", target.id)
+				if err := lockGenerationScheduler(ctx, tx); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `DELETE a,d FROM auto_pelican_targets a
+					LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.id=? AND a.run_id IS NULL`, target.id)
 				return err
 			}); err != nil {
 				return err
@@ -155,6 +122,7 @@ func cancelQueuedAutoPelican(ctx context.Context, tx *sql.Tx) error {
   WHERE j.phase='queued' AND r.status='running'`); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE a FROM auto_pelican_targets a LEFT JOIN generation_jobs j ON j.run_id=a.run_id WHERE a.run_id IS NULL OR j.phase='finished'`)
+	_, err := tx.ExecContext(ctx, `DELETE a,d FROM auto_pelican_targets a LEFT JOIN generation_jobs j ON j.run_id=a.run_id
+		LEFT JOIN pelican_demand_details d ON d.target_id=a.id AND d.run_id IS NULL WHERE a.run_id IS NULL OR j.phase='finished'`)
 	return err
 }

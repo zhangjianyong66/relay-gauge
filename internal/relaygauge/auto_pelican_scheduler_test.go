@@ -283,8 +283,8 @@ func TestAutoPelicanWaitsForSlotsAndCancelsQueuedMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(state.(benchmarkState).Runs) != 6 {
-		t.Fatalf("busy manual groups were not skipped: %+v", state)
+	if len(state.(benchmarkState).Runs) != 4 || len(state.(benchmarkState).PelicanDemands) != 6 {
+		t.Fatal("expected four manual runs and all six demands waiting")
 	}
 	select {
 	case model := <-started:
@@ -319,7 +319,7 @@ func TestAutoPelicanWaitsForSlotsAndCancelsQueuedMySQL(t *testing.T) {
 				failed++
 			}
 		}
-		if done == 5 && failed == 1 {
+		if done == 5 && failed == 0 && len(state.(benchmarkState).PelicanDemands) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -327,7 +327,7 @@ func TestAutoPelicanWaitsForSlotsAndCancelsQueuedMySQL(t *testing.T) {
 		}
 	}
 	summary, err := s.notificationSummary()
-	if err != nil || summary.Unread != 6 {
+	if err != nil || summary.Unread != 5 {
 		t.Fatalf("terminal notifications %+v, %v", summary, err)
 	}
 	select {

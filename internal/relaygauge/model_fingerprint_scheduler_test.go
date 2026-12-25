@@ -115,7 +115,7 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 	if _, err := first.startGroupRuns([]RunTarget{{StationID: station.ID, GroupID: station.Groups[0].ID}}); err != errGroupRunActive {
 		t.Fatalf("manual generation conflict = %v, want %v", err, errGroupRunActive)
 	}
-	checkAutomaticScanSkipsFingerprint(t, first, db, station.ID, station.Groups[0].ID)
+	checkAutomaticScanWaitsForFingerprint(t, first, db, station.ID, station.Groups[0].ID)
 	expiring, err := second.startFingerprintRun(otherWorkID, "fe5a5aa6-9047-4b22-9c30-c340d5710005")
 	if err != nil {
 		t.Fatal(err)
@@ -333,13 +333,16 @@ func TestGenerationFingerprintIndependentSlotsMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, id, "success")
-	var running, queued int
-	if err := db.QueryRowContext(t.Context(), `SELECT SUM(phase='running'),SUM(phase='queued') FROM generation_jobs`).Scan(&running, &queued); err != nil || running != workerCount || queued != 1 {
-		t.Fatalf("generation slots changed: running=%d queued=%d err=%v", running, queued, err)
+	state, err := peer.state()
+	if err != nil || len(state.(benchmarkState).PelicanDemands) != 1 || len(started) != 0 {
+		t.Fatalf("full generation slots should preserve one demand: %v", err)
+	}
+	if _, err := peer.startDetectionRun(detectionTarget{auto.StationID, auto.GroupID, "gpt-5-mini"}); err != nil {
+		t.Fatalf("pending demand prevented manual detection: %v", err)
 	}
 }
 
-func checkAutomaticScanSkipsFingerprint(t *testing.T, owner *store, db *sql.DB, stationID, groupID int64) {
+func checkAutomaticScanWaitsForFingerprint(t *testing.T, owner *store, db *sql.DB, stationID, groupID int64) {
 	t.Helper()
 	finishedAt := time.Now().UTC().Add(time.Minute)
 	if _, err := db.ExecContext(t.Context(), `INSERT INTO codex_relay_requests
@@ -359,13 +362,15 @@ func checkAutomaticScanSkipsFingerprint(t *testing.T, owner *store, db *sql.DB, 
 	if err := owner.processAutoPelican(finishedAt.Add(4*time.Minute + 30*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	var queued int
-	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM auto_pelican_targets WHERE station_id=? AND group_id=?`, stationID, groupID).Scan(&queued); err != nil {
+	state, err := owner.state()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if queued != 0 {
-		t.Fatalf("auto scanner queued an occupied fingerprint group %d", groupID)
+	demands := state.(benchmarkState).PelicanDemands
+	if len(demands) != 1 || demands[0].GroupID != groupID {
+		t.Fatal("expected one waiting demand during fingerprint sampling")
 	}
+	autoSettingsAPI(t, owner, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
 }
 
 func insertReviewableWork(t *testing.T, db *sql.DB, stationID, groupID int64, egress string) int64 {
