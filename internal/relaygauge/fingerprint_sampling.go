@@ -17,7 +17,6 @@ const (
 	fingerprintQuestionLimit   = 128 << 10
 	fingerprintOutputLimit     = 4096
 	fingerprintTotalLimit      = 5 * time.Minute
-	fingerprintQuestionTimeout = 60 * time.Second
 )
 
 type fingerprintChallenge struct {
@@ -94,7 +93,12 @@ func sampleFingerprint(ctx context.Context, target fingerprintSampleTarget, reco
 }
 
 func requestFingerprintChallenge(ctx context.Context, target fingerprintSampleTarget, challenge fingerprintChallenge) (openai.Completion, error) {
+	idle := target.QuestionTimeout
+	if idle <= 0 {
+		idle = fingerprintIdleTimeout
+	}
 	return openai.StreamWithOptions(ctx, target.BaseURL, target.Model, target.APIKey, challenge.Prompt, target.Transport, openai.RequestOptions{
+		IdleTimeout:     idle,
 		ReasoningEffort: "low", MaxOutputTokens: fingerprintOutputLimit, MaxResponseBytes: fingerprintQuestionLimit, DisableTools: true,
 	})
 }
@@ -104,10 +108,6 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 	totalTimeout := target.TotalTimeout
 	if totalTimeout <= 0 {
 		totalTimeout = fingerprintTotalLimit
-	}
-	questionTimeout := target.QuestionTimeout
-	if questionTimeout <= 0 {
-		questionTimeout = fingerprintQuestionTimeout
 	}
 	runContext, cancelRun := context.WithTimeout(ctx, totalTimeout)
 	defer cancelRun()
@@ -147,11 +147,8 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 			result.Status = record.Status
 			break
 		}
-		questionContext, cancelQuestion := context.WithTimeout(runContext, questionTimeout)
 		record.Sent = true
-		completion, err := request(questionContext, target, challenge)
-		requestContextErr := questionContext.Err()
-		cancelQuestion()
+		completion, err := request(runContext, target, challenge)
 		copyFingerprintMetrics(&record, completion.Metrics)
 		if completion.ResponseModel != "" {
 			model := completion.ResponseModel
@@ -161,20 +158,10 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 		} else {
 			record.ResponseModelMissing = true
 		}
-		if record.InputTokens != nil && record.OutputTokens != nil {
-			if record.CachedTokens == nil {
-				record.Currency = target.Cost.Currency
-				record.CostReason = "cache_usage_missing"
-			} else {
-				estimate := estimateCodexRequestCost(target.Cost, record.InputTokens, record.OutputTokens)
-				record.Cost, record.Currency, record.CostReason = estimate.EstimateAmount, estimate.Currency, estimate.Reason
-			}
-		} else {
-			record.Currency = target.Cost.Currency
-			record.CostReason = "usage_missing"
-		}
+		estimate := estimateFingerprintCost(record.CostBasis, record.InputTokens, record.CachedTokens, record.OutputTokens)
+		record.Cost, record.Currency, record.CostReason = estimate.EstimateAmount, estimate.Currency, estimate.Reason
 		if err != nil {
-			record.Status = fingerprintFailureStatus(requestContextErr, err, completion.Metrics.FailureKind)
+			record.Status = fingerprintFailureStatus(runContext.Err(), completion.Metrics.FailureKind)
 			record.FailureKind = safeFingerprintFailureKind(completion.Metrics.FailureKind)
 			record.Error = safeFingerprintError(record.Status, record.FailureKind)
 			appendFingerprintRecord(&result, recorder, record)
@@ -213,6 +200,14 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 		appendFingerprintRecord(&result, recorder, record)
 	}
 	return result
+}
+
+func estimateFingerprintCost(snapshot codexRequestCostSnapshot, input, cached, output *int64) codexRequestCostEstimate {
+	if input != nil && output != nil && cached == nil {
+		return codexRequestCostEstimate{Currency: snapshot.Currency, Reason: "cache_usage_missing"}
+	}
+	snapshot.CachedTokens = cached
+	return estimateCodexRequestCost(snapshot, input, output)
 }
 
 func appendFingerprintRecord(result *fingerprintSampleResult, recorder fingerprintQuestionRecorder, record fingerprintQuestionRecord) {
@@ -260,12 +255,14 @@ func fingerprintContextStatus(err error) (string, string) {
 	return "timeout", "采样时限已到。"
 }
 
-func fingerprintFailureStatus(ctxErr, err error, failureKind string) string {
+func fingerprintFailureStatus(ctxErr error, failureKind string) string {
 	if ctxErr != nil {
 		status, _ := fingerprintContextStatus(ctxErr)
 		return status
 	}
 	switch failureKind {
+	case "timeout", "idle_timeout":
+		return "timeout"
 	case "incomplete", "interrupted":
 		return "response_incomplete"
 	case "invalid_stream":
@@ -276,10 +273,6 @@ func fingerprintFailureStatus(ctxErr, err error, failureKind string) string {
 		return "unsupported_protocol"
 	case "too_large":
 		return "response_too_large"
-	}
-	_ = err
-	if err == nil {
-		return "request_failed"
 	}
 	return "request_failed"
 }

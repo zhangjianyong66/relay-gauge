@@ -54,28 +54,7 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 		}
 		result := fingerprintResult{CandidateCount: len(task.Package.Candidates), PackageVersion: task.Package.Version, Questions: make([]fingerprintQuestion, 0, len(fingerprintChallenges))}
 		recordQuestion := func(question fingerprintQuestionRecord) {
-			result.Questions = append(result.Questions, fingerprintQuestion{
-				Number:               question.Sequence,
-				ExpectedCount:        question.ExpectedCount,
-				MinimumCount:         question.MinimumCount,
-				Sent:                 question.Sent,
-				Completed:            question.Status == "completed",
-				Status:               question.Status,
-				ReturnedModel:        valueOrEmpty(question.ResponseModel),
-				ResponseModelMissing: question.ResponseModelMissing,
-				ResponseModelDiffers: question.ResponseModelDiffers,
-				Parsed:               question.ParsedNumbers,
-				Scoring:              question.ScoringNumbers,
-				DurationMS:           valueOrZero(question.DurationMS),
-				InputTokens:          question.InputTokens,
-				CachedTokens:         question.CachedTokens,
-				TotalTokens:          question.TotalTokens,
-				OutputTokens:         question.OutputTokens,
-				Currency:             question.Currency,
-				CostReason:           question.CostReason,
-				FailureKind:          question.FailureKind,
-				Error:                question.Error,
-			})
+			result.Questions = append(result.Questions, question.question())
 			if task.progress != nil {
 				task.progress(result)
 			}
@@ -162,6 +141,32 @@ func (s *store) validateFingerprintTask(task fingerprintTask) error {
 	})
 }
 
+func (question fingerprintQuestionRecord) question() fingerprintQuestion {
+	return fingerprintQuestion{
+		Number:               question.Sequence,
+		ExpectedCount:        question.ExpectedCount,
+		MinimumCount:         question.MinimumCount,
+		Sent:                 question.Sent,
+		Completed:            question.Status == "completed",
+		Status:               question.Status,
+		ReturnedModel:        valueOrEmpty(question.ResponseModel),
+		ResponseModelMissing: question.ResponseModelMissing,
+		ResponseModelDiffers: question.ResponseModelDiffers,
+		Parsed:               question.ParsedNumbers,
+		Scoring:              question.ScoringNumbers,
+		DurationMS:           valueOrZero(question.DurationMS),
+		InputTokens:          question.InputTokens,
+		CachedTokens:         question.CachedTokens,
+		TotalTokens:          question.TotalTokens,
+		OutputTokens:         question.OutputTokens,
+		EstimateUSD:          question.Cost,
+		Currency:             question.Currency,
+		CostReason:           question.CostReason,
+		FailureKind:          question.FailureKind,
+		Error:                question.Error,
+	}
+}
+
 type fingerprintQuestionRecorderFunc func(fingerprintQuestionRecord)
 
 func (recorder fingerprintQuestionRecorderFunc) RecordFingerprintQuestion(record fingerprintQuestionRecord) {
@@ -174,6 +179,7 @@ func fingerprintCostSnapshot(price fingerprintPrice) codexRequestCostSnapshot {
 		snapshot = price.Rate.snapshot()
 	}
 	snapshot.GroupMultiplier = price.Multiplier
+	snapshot.QuoteUpdatedAt = price.QuoteUpdatedAt
 	return snapshot
 }
 

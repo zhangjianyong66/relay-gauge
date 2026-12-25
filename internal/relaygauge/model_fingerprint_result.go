@@ -60,28 +60,30 @@ type fingerprintResult struct {
 }
 
 func (result *fingerprintResult) estimate(price fingerprintPrice) {
-	var snapshot codexRequestCostSnapshot
-	if price.Rate != nil {
-		snapshot = price.Rate.snapshot()
-	}
-	snapshot.GroupMultiplier = price.Multiplier
+	snapshot := fingerprintCostSnapshot(price)
 	total := new(big.Rat)
 	known := false
 	result.EstimateUSD = nil
 	for index := range result.Questions {
 		question := &result.Questions[index]
 		question.Number = index + 1
-		question.EstimateUSD, question.CostReason = nil, ""
 		if !question.Sent {
+			question.EstimateUSD, question.CostReason = nil, ""
 			continue
 		}
-		snapshot.CachedTokens = question.CachedTokens
-		cost := estimateCodexRequestCost(snapshot, question.InputTokens, question.OutputTokens)
-		question.EstimateUSD, question.CostReason = cost.EstimateAmount, cost.Reason
-		if cost.EstimateAmount == nil {
+		if question.EstimateUSD == nil && question.CostReason == "" {
+			snapshot.CachedTokens = question.CachedTokens
+			cost := estimateCodexRequestCost(snapshot, question.InputTokens, question.OutputTokens)
+			question.EstimateUSD, question.Currency, question.CostReason = cost.EstimateAmount, cost.Currency, cost.Reason
+		}
+		if question.EstimateUSD == nil {
 			total = nil
 		} else if total != nil {
-			amount, _ := new(big.Rat).SetString(*cost.EstimateAmount)
+			amount, ok := new(big.Rat).SetString(*question.EstimateUSD)
+			if !ok || amount.Sign() < 0 {
+				total = nil
+				continue
+			}
 			total.Add(total, amount)
 			known = true
 		}
