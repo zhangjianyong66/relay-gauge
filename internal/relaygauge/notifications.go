@@ -136,8 +136,8 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT n.id,n.kind,CAST(UNIX_TIMESTAMP(n.created_at)*1000 AS SIGNED),
 			n.read_at IS NOT NULL OR (n.outcome='success' AND d.judgment IS NOT NULL),
-			n.source_id,n.outcome,r.station_id,r.station_name,g.group_id,g.group_name,
-			g.multiplier,r.model,r.created_at,d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
+			n.source_id,n.outcome,r.station_id,COALESCE(r.station_name,''),g.group_id,COALESCE(g.group_name,''),
+			COALESCE(g.multiplier,0),r.model,r.created_at,d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
 			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons
 			FROM workspace_notifications n JOIN runs r ON r.id=n.source_id
 			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id

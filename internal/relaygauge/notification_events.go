@@ -85,7 +85,7 @@ func (item *notification) classify(automatic bool, trigger string) {
 		item.Round = 2
 	}
 	switch {
-	case item.Kind == "quality_paused" || item.Kind == "recovery_exhausted":
+	case item.Kind == "quality_paused" || item.Kind == "recovery_exhausted" || item.Kind == "inherited_review":
 		item.Event = item.Kind
 	case item.Result != "success":
 		item.Event = "manual_failed"

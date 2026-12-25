@@ -20,7 +20,7 @@ func (sub notificationSubscription) Accepts(event string) bool {
 }
 
 func (sub notificationSubscription) deliveryEvent(item notification) string {
-	if item.Result == "success" && !item.Pending {
+	if item.Kind == "inherited_review" || item.Result == "success" && !item.Pending {
 		return ""
 	}
 	if sub.Accepts(item.Event) {

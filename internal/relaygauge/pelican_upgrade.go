@@ -34,20 +34,29 @@ func migratePelicanSettings(ctx context.Context, tx *sql.Tx) error {
 }
 
 func inheritPelicanHistory(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT r.station_id,g.group_id,r.model,r.created_at,m.started_at_ms+m.duration_ms
+	rows, err := tx.QueryContext(ctx, `SELECT r.station_id,g.group_id,r.model,r.created_at,m.started_at_ms+m.duration_ms,
+		r.id, latest.position_in_group=1 AND d.judgment IS NULL AND r.html IS NOT NULL
+		AND NOT EXISTS(SELECT 1 FROM workspace_notifications n WHERE n.source_id=r.id AND n.outcome='success')
 		FROM runs r JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_generation_metrics m ON m.run_id=r.id
+		JOIN (`+latestWorks+`) latest ON latest.id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
 		WHERE r.status='success'`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	latest := make(map[detectionTarget]int64)
+	var pending []int64
 	for rows.Next() {
 		var target detectionTarget
 		var created string
 		var finished sql.NullInt64
-		if err := rows.Scan(&target.StationID, &target.GroupID, &target.Model, &created, &finished); err != nil {
+		var runID int64
+		var missing bool
+		if err := rows.Scan(&target.StationID, &target.GroupID, &target.Model, &created, &finished, &runID, &missing); err != nil {
 			return err
+		}
+		if missing {
+			pending = append(pending, runID)
 		}
 		when := finished.Int64
 		if !finished.Valid {
@@ -63,6 +72,11 @@ func inheritPelicanHistory(ctx context.Context, tx *sql.Tx) error {
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	for _, runID := range pending {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome) VALUES ('inherited_review',?,'success')`, runID); err != nil {
+			return err
+		}
 	}
 	for target, when := range latest {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pelican_progress(station_id,group_id,model,last_success_ms)

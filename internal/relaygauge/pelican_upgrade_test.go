@@ -48,6 +48,16 @@ func TestPelicanUpgradeHistoryOnlyMySQL(t *testing.T) {
 	if last != time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC).UnixMilli() || plans != 0 {
 		t.Fatalf("last success %d, recovery plans %d", last, plans)
 	}
+	page, err := entry.notificationFeed(0, 0, "pending")
+	if err != nil || len(page.Items) != 1 || page.Items[0].Run.ID != 1 {
+		t.Fatalf("expected only the latest pending historical work, got %d: %v", len(page.Items), err)
+	}
+	if err := entry.saveNotificationSubscription("browser", notificationSubscription{true, []string{"manual", "first"}}); err != nil {
+		t.Fatal(err)
+	}
+	if desktop, err := entry.desktopNotifications(0); err != nil || len(desktop.Items) != 0 {
+		t.Fatalf("historical work produced a desktop alert: %v", err)
+	}
 }
 
 func TestPelicanUpgradeMySQL(t *testing.T) {
@@ -103,7 +113,9 @@ func TestPelicanUpgradeMySQL(t *testing.T) {
 					exec(`UPDATE runs SET status='error',html=NULL WHERE id=?`, work)
 				} else {
 					pending = work
-					exec(`INSERT INTO workspace_notifications(kind,source_id,outcome) VALUES ('detection',?,'success')`, work)
+					if legacy.enabled {
+						exec(`INSERT INTO workspace_notifications(kind,source_id,outcome) VALUES ('detection',?,'success')`, work)
+					}
 				}
 			}
 			identity := readTestTarget(t, db)
