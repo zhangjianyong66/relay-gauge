@@ -105,6 +105,17 @@ func TestGenerationFingerprintLateUsageMySQL(t *testing.T) {
 	late := testFingerprintResult()
 	late.Questions = late.Questions[1:2]
 	late.Questions[0].Number = 2
+	report(fingerprintResult{Questions: []fingerprintQuestion{{Number: 2, InputTokens: late.Questions[0].InputTokens}}})
+	report(fingerprintResult{Questions: []fingerprintQuestion{{Number: 2, OutputTokens: late.Questions[0].OutputTokens}}})
+	_, incomplete := fingerprintHistoryAt(t, peer, work, "cancelled")
+	if incomplete.EstimateUSD != nil || incomplete.Questions[1].EstimateUSD != nil || incomplete.Questions[1].CostReason != "cache_usage_missing" {
+		t.Fatal("late input and output cannot imply zero cached tokens")
+	}
+	report(fingerprintResult{Questions: []fingerprintQuestion{{Number: 2, CachedTokens: late.Questions[0].CachedTokens}}})
+	_, complete := fingerprintHistoryAt(t, peer, work, "cancelled")
+	if valueOrEmpty(complete.EstimateUSD) != "0.001" {
+		t.Fatal("late cached tokens did not complete the estimate")
+	}
 	report(late)
 	report(late)
 	after, result := fingerprintHistoryAt(t, peer, work, "cancelled")

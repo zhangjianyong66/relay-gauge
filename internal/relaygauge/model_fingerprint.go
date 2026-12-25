@@ -641,27 +641,7 @@ func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOn
 		if !stored.Sent {
 			continue
 		}
-		if stored.InputTokens == nil {
-			stored.InputTokens = question.InputTokens
-		}
-		if stored.CachedTokens == nil {
-			stored.CachedTokens = question.CachedTokens
-		}
-		if stored.OutputTokens == nil {
-			stored.OutputTokens = question.OutputTokens
-		}
-		if stored.TotalTokens == nil {
-			stored.TotalTokens = question.TotalTokens
-		}
-		if stored.CostReason == "usage_missing" && stored.InputTokens != nil && stored.OutputTokens != nil {
-			stored.CostReason = ""
-			if question.CostReason == "cache_usage_missing" && stored.CachedTokens == nil {
-				stored.CostReason = "cache_usage_missing"
-			}
-		}
-		if stored.CostReason == "cache_usage_missing" && stored.CachedTokens != nil {
-			stored.CostReason = ""
-		}
+		stored.mergeUsage(question)
 	}
 	return previous
 }

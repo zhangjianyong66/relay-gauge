@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -38,6 +39,13 @@ type fingerprintQuestion struct {
 	CostReason           string  `json:"cost_reason,omitempty"`
 	FailureKind          string  `json:"failure_kind,omitempty"`
 	Error                string  `json:"error,omitempty"`
+}
+
+func (question *fingerprintQuestion) mergeUsage(incoming fingerprintQuestion) {
+	question.InputTokens = cmp.Or(question.InputTokens, incoming.InputTokens)
+	question.CachedTokens = cmp.Or(question.CachedTokens, incoming.CachedTokens)
+	question.OutputTokens = cmp.Or(question.OutputTokens, incoming.OutputTokens)
+	question.TotalTokens = cmp.Or(question.TotalTokens, incoming.TotalTokens)
 }
 
 type fingerprintCandidate struct {
@@ -104,9 +112,8 @@ func (result *fingerprintResult) estimate(price fingerprintPrice) {
 			question.EstimateUSD, question.CostReason = nil, ""
 			continue
 		}
-		if question.EstimateUSD == nil && question.CostReason == "" {
-			snapshot.CachedTokens = question.CachedTokens
-			cost := estimateCodexRequestCost(snapshot, question.InputTokens, question.OutputTokens)
+		if question.EstimateUSD == nil {
+			cost := estimateFingerprintCost(snapshot, question.InputTokens, question.CachedTokens, question.OutputTokens)
 			question.EstimateUSD, question.Currency, question.CostReason = cost.EstimateAmount, cost.Currency, cost.Reason
 		}
 		if question.EstimateUSD == nil {
