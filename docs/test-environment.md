@@ -14,6 +14,7 @@
 | --- | --- | --- |
 | 日常开发 | `./scripts/test.sh affected` | 优先运行改动对应的同名 Node/Go 测试；无唯一对应测试时回退到领域测试。命中页面、扩展或其他浏览器验收相关改动时，仍自动运行整套 `accept` |
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果和原因，不启动服务或浏览器 |
+| 仅检查本轮依赖 | `./scripts/test.sh affected --preflight` | 命中浏览器时启动 Chromium 空白页后关闭；不运行测试或启动数据库 |
 | 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
 | [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic` | 双节点、模拟上游、独占测试库；默认同版交替配对，`--smoke` 只检查流程 |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
@@ -27,9 +28,20 @@
 
 `disk` 和 `race` 是按风险选择的补充入口，不是每次合并前都要附加的重复步骤；各入口覆盖、重叠与不能删减的边界见[测试矩阵审计](test-framework.md#测试矩阵与覆盖审计)。需要在本机同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
 
+## 环境预检
+
+各模式选定范围后、编排器自测前自动预检，不提供跳过参数。不确定环境是否齐备时，可给同一命令加 `--preflight`，例如 `./scripts/test.sh full --preflight` 或 `./scripts/test.sh affected --base HEAD --preflight`。这与 `affected --dry-run` 互斥：后者只做选测，不要求业务依赖就绪。预检不执行自测、业务用例或数据库初始化，不启动工作台，不安装、下载或替换工具，不访问外部服务。预检成功不是验收，下一次执行仍重新探测。
+
+- 先核对入口使用的 `python3`（Python 3.9+、标准库）和编排器自测用的 Git。纯文档改动无需业务工具。安全专项才检查固定版本的 Gitleaks；`quick` 只额外需要 Node 与 Go。
+- Node 需要支持 `--test` 和 `node:test`；Go 必须能在本地满足 `go.mod`，预检关闭工具链下载。`race` 另查 `go env CGO_ENABLED` 和 `go env CC` 指定的 C 编译器能否编译。跨版本 `db-traffic` 核对本地 `--baseline` 提交、流量夹具及安全解包支持。
+- 需要数据库时按 [MySQL 静态预检](mysql-test-environment.md#静态预检) 排查。仅 `full` 读取指定的 CLI 和历史程序配置；指定 `RELAYGAUGE_TEST_CODEX` 时须能执行 `--version`，版本不低于 0.179.0。未指定仍按原有条件跳过。
+- 仅 `accept` 和选中浏览器的 `affected` 要求 Playwright；`full` 和 `serve` 不需要。模块可导入不代表通道可用：核对当前 Python 环境的固定版本、配套 Chromium 及系统库。预检以独立临时配置、无头 `channel="chromium"` 打开空白页，禁用外部解析，关闭后检查进程和目录清理，不探测默认 headless shell。
+
+失败或超时会列出各项原因和修复指引，汇总能独立检查的问题后非零退出。按提示修复再执行原命令。用 `--report <新 JSON 文件>` 保存[逐项结果](test-framework.md#预检结果)，不要把预检报告当作测试通过凭证。
+
 ## Python 交付保障专项
 
-`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、工单与联合交付专项不需要 Gitleaks。只有实际运行安全专项时，才要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
+`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、工单与联合交付专项不需要 Gitleaks。选中安全专项时，自动和独立预检都要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
 
 给 `affected` 或 `delivery` 加 `--report <新 JSON 文件>`，从 `selection.python_tests` 查看计划，从 `stages` 按测试文件名查看 `status` 和 `duration_seconds`。专项加载时提前退出（即使退出码为 0）、无用例或有跳过也算失败。首个失败使入口非零退出；计划中没有对应阶段的专项尚未执行。
 

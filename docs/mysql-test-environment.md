@@ -23,6 +23,12 @@
 
 除 `quick` 外，Go 回归使用 `-count=1`。选中数据库回归时，必须确认建库用例实际执行。非预期跳过、无测试、用例失败或清理异常均应返回非零。单独运行 `go test ./...` 成功不代表数据库用例已运行。历史版本、性能基准、真实 CLI 等条件跳过须单列，不能计入通过。在线价格只按[独立授权流程](test-environment.md#外部访问边界)执行。
 
+### 静态预检
+
+`./scripts/test.sh full --preflight` 与实际执行共用[预检规则](test-environment.md#环境预检)。仅在选中数据库时核对 MySQL 8+ 的 `mysqld`、`mysql`（只运行 `--no-defaults --version`，禁用登录文件），以及普通用户、`stat`、临时目录权限、执行条件、容量、介质、pidfd、`/proc` 和 Unix socket 对端身份核验能力。不会连接常驻实例，也不创建预检实例。`mysql_storage.storage` 是当时可选的介质，不是最终实际介质；执行时仍须完成隔离启动、身份核验、适用的故障注入和清理。
+
+只有 `full` 接受 `PELICAN_TEST_WORKBENCH_` 前缀的本地程序，建议使用绝对路径。预检只检查文件可读、可执行，不运行历史工作台。`A` 和 `B` 须成对指定；`C`、`PRE_STREAMING`、`PRE_RETIREMENT` 可分别指定。启用 `LEGACY` 的[升级恢复演练](shared-database-rehearsal.md#复验)还需要显式 `A`、`B`、`mysqldump`；`PELICAN_TEST_BACKUP_DIR` 如指定，须是仓库外已有的私有可读写目录（如权限 `0700`），省略则用本轮临时目录。未启用 `LEGACY` 时不要求备份目录和 `mysqldump`。
+
 ### 临时实例存储介质
 
 `full`、专项、`race`、`accept` 和 `serve` 默认优先选择满足执行权限和空间要求的 tmpfs。主实例在 tmpfs 初始化失败或超时且确认清理成功后，脚本改用本次运行独占的磁盘临时目录。看护清理超时直接失败，不重试。`disk` 始终强制选择磁盘临时目录，用于持久化与耗时对照，不连接常驻 MySQL。两种方式均使用相同的随机账号、Unix socket、实例身份核验和清理流程；没有安全可用的临时目录时直接失败。

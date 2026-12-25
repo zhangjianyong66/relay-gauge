@@ -1,7 +1,6 @@
 """RelayGauge 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
 
 import argparse
-import ctypes
 from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
@@ -23,9 +22,10 @@ import tempfile
 import time
 
 import db_traffic
+import runner_preflight
 from check_mysql_faults import verify_receipt, verify_self_tests
-from exec_test_mysql import INTERRUPTS, SHUTDOWN
-from test_manifest import (FULL_RUNNER_PATHS, GITLEAKS_SUITES, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
+from exec_test_mysql import INTERRUPTS, SHUTDOWN, pidfd_call, storage_root
+from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
@@ -59,17 +59,19 @@ def measured_stage(report, name):
 
 
 def git_changed_files(base):
-    target = base or "HEAD"
-    result = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", "-z", target, "--"],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-    )
-    files = set(result.stdout.split("\0"))
-    result = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-    )
-    files.update(result.stdout.split("\0"))
+    offline = dict(test_environment(os.environ, "affected"), GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+
+    def paths(*args):
+        try:
+            return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL,
+                                           env=offline, timeout=10).split("\0")
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Git 选测超时，请核对本地仓库和 --base") from None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError("无法取得选测范围，请核对 Git、本地仓库和 --base") from None
+
+    files = set(paths("diff", "--name-only", "--no-renames", "-z", "--end-of-options", base or "HEAD", "--"))
+    files.update(paths("ls-files", "--others", "--exclude-standard", "-z"))
     return sorted(files - {""})
 
 
@@ -129,6 +131,9 @@ def affected_selection(paths):
         elif path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
             reason(f"{path} 未归类 → 全部 Python 专项")
             python_tests.update(PYTHON_SUITES)
+        if path == "requirements.txt":
+            selection["accept"] = True
+            reason("requirements.txt → 浏览器验收依赖")
         if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
                             "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
                 path.startswith("internal/relaygauge/") and re.search(
@@ -290,24 +295,6 @@ def create_table_seconds(env):
     return int(value) / 1e12 if value else 0
 
 
-def storage_root(disk):
-    fallback = None
-    for path in ("/tmp", "/dev/shm", "/var/tmp"):
-        if not os.access(path, os.W_OK | os.X_OK) or os.statvfs(path).f_flag & os.ST_NOEXEC:
-            continue
-        if shutil.disk_usage(path).free < 1024**3:
-            continue
-        fs = subprocess.check_output(["stat", "-f", "-c", "%T", path], text=True).strip()
-        if fs == "tmpfs":
-            if not disk:
-                return path, "tmpfs"
-        elif fs not in ("ramfs", "nfs", "cifs") and fallback is None:
-            fallback = path
-    if not fallback:
-        raise RuntimeError("缺少可执行且剩余空间至少 1 GiB 的本地临时目录")
-    return fallback, "磁盘"
-
-
 @contextmanager
 def defer_interrupts():
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
@@ -315,18 +302,6 @@ def defer_interrupts():
         yield
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
-def pidfd_call(name, *args):
-    operation = getattr(os if name == "pidfd_open" else signal, name, None)
-    if operation:
-        return operation(*args)
-    libc = ctypes.CDLL(None, use_errno=True)
-    result = getattr(libc, name)(*args)
-    if result == -1:
-        number = ctypes.get_errno()
-        raise OSError(number, os.strerror(number))
-    return result
 
 
 class GuardExited(RuntimeError):
@@ -597,8 +572,7 @@ def test_environment(source, mode):
     allowed = {"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES"}
     if mode == "full":
         allowed.update({"PELICAN_TEST_BACKUP_DIR", "RELAYGAUGE_TEST_CODEX"})
-        allowed.update("PELICAN_TEST_WORKBENCH_" + name for name in (
-            "A", "B", "C", "LEGACY", "PRE_STREAMING", "PRE_RETIREMENT"))
+        allowed.update("PELICAN_TEST_WORKBENCH_" + name for name in runner_preflight.WORKBENCHES)
     env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "RELAYGAUGE_")))
            and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "pythonoptimize")}
     env["GOFLAGS"] = ""
@@ -793,11 +767,13 @@ def parse_args(argv=None):
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
-    parser.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
+    action.add_argument("--preflight", action="store_true", help="只预检本轮依赖，不运行测试或启动数据库")
     args = parser.parse_args(argv)
     if args.mode == "db-traffic" and args.shuffle:
         parser.error("db-traffic 使用固定配对顺序，不支持 --shuffle")
-    if args.mode != "db-traffic" and (args.baseline or args.smoke):
+    if args.mode != "db-traffic" and (args.baseline is not None or args.smoke):
         parser.error("--baseline 和 --smoke 只适用于 db-traffic")
     if args.report and (args.report.exists() or not args.report.parent.is_dir()):
         parser.error("报告路径应为已有目录下的新文件")
@@ -831,9 +807,16 @@ def main():
         if args.dry_run:
             return
     report = dict(mode=args.mode, parallel=args.parallel, selection=selection, status="fail", cleanup="not_started",
+                  preflight_only=args.preflight,
                   host_os=platform.system(), python_version=platform.python_version())
     try:
         with measured_stage(report, "orchestrator"):
+            with measured_stage(report, "preflight"):
+                runner_preflight.check(args, selection, env, report)
+            if args.preflight:
+                report["status"] = "preflight_only"
+                print("仅完成环境预检，不代表测试通过。")
+                return
             execute(args, selection, env, report)
         report["status"] = "pass"
     except KeyboardInterrupt:
@@ -863,12 +846,6 @@ def execute(args, selection, env, report):
     if args.mode in ("affected", "delivery"):
         if args.mode == "affected" and selection["tooling"]:
             check_changed_scripts(selection["paths"], env)
-        if GITLEAKS_SUITES.keys() & set(selection["python_tests"]):
-            from security_hooks import tool_status
-            with measured_stage(report, "gitleaks_version"):
-                status = tool_status(env)
-                if status != "ok":
-                    raise RuntimeError(f"安全专项需要 Gitleaks 8.30.1（{status}），请核对 PATH，按 docs/deployment.md 的敏感信息检查说明准备工具。")
         for suite in selection["python_tests"]:
             with measured_stage(report, suite):
                 print(f"运行 Python 专项 {suite}", flush=True)
@@ -876,6 +853,9 @@ def execute(args, selection, env, report):
         if args.mode == "delivery":
             return
     if args.mode == "db-traffic":
+        if args.baseline is not None:
+            args.baseline = report["preflight"]["baseline"]["commit"]
+
         def invoke(binary, environment, test):
             entry = dict(build=binary.name, test=test)
             report.setdefault('go_runs', []).append(entry)
@@ -890,8 +870,8 @@ def execute(args, selection, env, report):
             with measured_stage(report, 'db_traffic'):
                 db_traffic.run(args, env, report, invoke)
         return
-    run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
-    if run_node:
+    plan = runner_preflight.scope(args.mode, selection)
+    if plan["node"]:
         with measured_stage(report, "node_tests"):
             if args.mode == "affected" and selection and not selection.get("node_all"):
                 files = sorted(selection.get("node_files", ()))
@@ -905,19 +885,14 @@ def execute(args, selection, env, report):
                 print(node.stdout)
                 node.check_returncode()
             print("\n".join(node.stdout.splitlines()[-8:]), flush=True)
-    run_go_tests = args.mode != "affected" or selection["go"]
-    if run_go_tests:
-        db_mode = args.mode
-        if args.mode == "affected" and not selection["needs_mysql"]:
-            db_mode = "quick"
-        mode = args.mode if args.mode in ("accept", "serve") else ("accept" if selection and selection["accept"] else None)
-        if mode == "accept":
-            subprocess.run([sys.executable, "-c", "import playwright.sync_api"], env=env, check=True)
+    if plan["go"]:
+        db_mode = args.mode if plan["needs_mysql"] else "quick"
+        mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
         fault_tests = db_mode in ("full", "disk") or bool(selection and selection["full"])
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"):
                 run_go(args, env, selection, report)
-    if args.mode == "affected" and not (run_node or run_go_tests or selection["tooling"] or selection["python_tests"]):
+    if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"] or selection["python_tests"]):
         print("affected 未发现需要执行的代码测试。")
 
 

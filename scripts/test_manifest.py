@@ -81,6 +81,7 @@ OPTIONAL_TESTS = {
 }
 
 FULL_RUNNER_PATHS = frozenset({
+    "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
     "scripts/db_traffic.py",
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",

@@ -6,6 +6,11 @@ import sys
 
 
 REQUIRED_SELF_TESTS = frozenset({
+    "test_preflight_only_is_not_a_test_or_reusable_pass",
+    "test_probe_timeout_reaps_detached_child_and_reports_other_failures",
+    "test_mysql_preflight_is_static_and_honors_disk_policy",
+    "test_browser_launch_fails_before_business_tests_or_mysql",
+    "test_interrupt_during_browser_preflight_cleans_profile_and_process",
     "test_repeated_interrupt_waits_before_removing_directory",
     "test_error_flood_does_not_create_disk_log",
     "test_diagnostics_only_emit_error_codes",
