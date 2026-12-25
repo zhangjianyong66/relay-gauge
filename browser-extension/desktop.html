@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RelayGauge · 授权桌面通知</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+    main { max-width: 34rem; margin: 12vh auto; padding: 0 1rem; }
+    h1 { font-size: 1.5rem; }
+    p { overflow-wrap: anywhere; }
+    button { font: inherit; padding: .4rem .85rem; margin-right: .5rem; }
+  </style>
+  <script src="desktop-grant.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>授权桌面通知</h1>
+    <p id="workspace"></p>
+    <p>浏览器运行且工作台登录有效时，扩展会在后台检查评审和异常提醒。此浏览器仅接收最近授权的工作台通知。</p>
+    <p id="status" role="status"></p>
+    <button id="allow" type="button">允许桌面通知</button>
+    <button id="close" type="button">关闭</button>
+  </main>
+</body>
+</html>

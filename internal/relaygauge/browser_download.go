@@ -65,6 +65,14 @@ func extensionAsset(name string, origins []string) ([]byte, error) {
 	for i, origin := range origins {
 		matches[i] = origin + "*"
 	}
+	var hosts []string
+	if err := json.Unmarshal(manifest["host_permissions"], &hosts); err != nil {
+		return nil, err
+	}
+	manifest["host_permissions"], err = json.Marshal(append(hosts, matches...))
+	if err != nil {
+		return nil, err
+	}
 	manifest["externally_connectable"], err = json.Marshal(map[string][]string{"matches": matches})
 	if err != nil {
 		return nil, err
