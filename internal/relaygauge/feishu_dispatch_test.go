@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -59,6 +60,41 @@ func nextRobotText(t *testing.T, received <-chan string) string {
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing background robot message")
 		return ""
+	}
+}
+
+func TestFeishuStalePageMySQL(t *testing.T) {
+	var messages []string
+	mockRobot(t, func(response http.ResponseWriter, request *http.Request) {
+		messages = append(messages, robotText(t, request, true))
+		io.WriteString(response, `{"code":0}`)
+	})
+	first, second, _ := testNodePair(t)
+	if err := first.saveNotificationSubscription("feishu", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(robotConfig), &config); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := first.feishuConfig("https://workspace.example.test", config); err != nil {
+		t.Fatal(err)
+	}
+	reviewed := robotWork(t, first, 1, "first", "success")
+	robotWork(t, first, 2, "first", "success")
+	robotWork(t, first, 3, "first", "success")
+	page, err := first.notificationFeed(0, 0, "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.saveDetectionJudgment(reviewed, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	robotWork(t, second, 2, "manual", "success")
+	handler := benchmarkHandler{workspace: first, feishu: newFeishuClient()}
+	handler.dispatchFeishuPage(t.Context(), page, 0, 1)
+	if len(messages) != 1 || !strings.Contains(messages[0], "分组3") {
+		t.Fatal("expected only the still-pending work from the stale page")
 	}
 }
 

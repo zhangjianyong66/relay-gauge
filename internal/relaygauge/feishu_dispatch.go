@@ -43,6 +43,11 @@ func (h *benchmarkHandler) nextFeishu(ctx context.Context) bool {
 	if err != nil || len(page.Items) == 0 {
 		return false
 	}
+	return h.dispatchFeishuPage(ctx, page, cursor, revision)
+}
+
+func (h *benchmarkHandler) dispatchFeishuPage(ctx context.Context, page notificationPage, cursor, revision int64) bool {
+	store := h.workspace
 	sub, err := store.notificationSubscription("feishu")
 	if err != nil || !sub.Enabled {
 		return false
@@ -53,7 +58,8 @@ func (h *benchmarkHandler) nextFeishu(ctx context.Context) bool {
 	}
 	for _, item := range page.Items {
 		completed := item.Created
-		if item.Round == 2 && item.Pending && sub.Accepts(item.Event) {
+		item.Event = sub.deliveryEvent(item)
+		if item.Round == 2 && item.Event != "" {
 			err := store.db.QueryRowContext(ctx, `SELECT CAST(UNIX_TIMESTAMP(created_at)*1000 AS SIGNED)
 				FROM workspace_notifications WHERE kind='detection' AND source_id=?`, item.Run.ID).Scan(&completed)
 			if err != nil && err != sql.ErrNoRows {
@@ -64,11 +70,12 @@ func (h *benchmarkHandler) nextFeishu(ctx context.Context) bool {
 				completed = created.UnixMilli()
 			}
 		}
-		if !store.claimFeishu(cursor, revision, item.ID, robot.sealed) {
+		claimed, deliver := store.claimFeishu(cursor, revision, item, robot.sealed)
+		if !claimed {
 			return false
 		}
 		cursor = item.ID
-		if !sub.Accepts(item.Event) || (item.Result == "success" && !item.Pending) {
+		if !deliver {
 			continue
 		}
 		return h.sendFeishu(ctx, robot, robot.text(item, completed), "通知") == nil
@@ -76,24 +83,24 @@ func (h *benchmarkHandler) nextFeishu(ctx context.Context) bool {
 	return page.More
 }
 
-func (s *store) claimFeishu(cursor, revision, id int64, sealed []byte) bool {
+func (s *store) claimFeishu(cursor, revision int64, item notification, sealed []byte) (bool, bool) {
 	var changed int64
+	var deliver bool
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if id > cursor+1 {
-			var earlier int64
-			err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_notifications WHERE id>? AND id<? ORDER BY id LIMIT 1 FOR SHARE`, cursor, id).Scan(&earlier)
-			if err != sql.ErrNoRows {
-				return err
-			}
+		if next, err := nextNotificationID(ctx, tx, cursor, item.ID); err != nil || !next {
+			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE feishu_robot SET cursor_id=? WHERE id=1 AND cursor_id=? AND revision=? AND credentials=?`, id, cursor, revision, sealed)
+		result, err := tx.ExecContext(ctx, `UPDATE feishu_robot SET cursor_id=? WHERE id=1 AND cursor_id=? AND revision=? AND credentials=?`, item.ID, cursor, revision, sealed)
 		if err != nil {
 			return err
 		}
 		changed, err = result.RowsAffected()
+		if err == nil && changed == 1 && item.Event != "" {
+			deliver, err = stillPending(ctx, tx, item)
+		}
 		return err
 	})
-	return err == nil && changed == 1
+	return err == nil && changed == 1, deliver
 }
 
 var feishuReasons = map[string]string{

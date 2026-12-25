@@ -65,7 +65,7 @@
       await revoke();
       await chrome.permissions.remove({ permissions: ["notifications"] });
     } else if (action === "seen" && Number.isSafeInteger(cursor) && cursor > state.cursor && await foreground()) {
-      await chrome.storage.local.set({ [channel]: { ...state, cursor } });
+      await poll();
     }
     return { ok: true };
   }

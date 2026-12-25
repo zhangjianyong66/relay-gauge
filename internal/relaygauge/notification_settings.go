@@ -19,6 +19,23 @@ func (sub notificationSubscription) Accepts(event string) bool {
 	return sub.Enabled && slices.Contains(sub.Events, event)
 }
 
+func (sub notificationSubscription) deliveryEvent(item notification) string {
+	if item.Result == "success" && !item.Pending {
+		return ""
+	}
+	if sub.Accepts(item.Event) {
+		return item.Event
+	}
+	if item.Result == "success" {
+		for _, reason := range item.Run.PelicanReasons {
+			if sub.Accepts(reason) {
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
 func (s *store) notificationSubscription(channel string) (notificationSubscription, error) {
 	var sub notificationSubscription
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {

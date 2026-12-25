@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"strconv"
 )
 
@@ -28,12 +29,19 @@ func setPelicanNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64)
 	if err := json.Unmarshal(data, &reasons); err != nil {
 		return err
 	}
-	for _, reason := range reasons {
-		if isNotificationTrigger(reason) {
-			return setNotificationTrigger(ctx, tx, runID, reason)
-		}
+	reasons = slices.DeleteFunc(reasons, func(reason string) bool { return !isNotificationTrigger(reason) })
+	if len(reasons) == 0 {
+		return nil
 	}
-	return nil
+	if err := setNotificationTrigger(ctx, tx, runID, reasons[0]); err != nil || len(reasons) == 1 {
+		return err
+	}
+	encoded, err := json.Marshal(reasons)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO notification_trigger_sets(run_id,reasons) VALUES (?,?)`, runID, string(encoded))
+	return err
 }
 
 func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigger string) error {

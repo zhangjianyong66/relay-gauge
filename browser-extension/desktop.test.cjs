@@ -79,13 +79,13 @@ function browser() {
     context.importScripts("worker.js");
     system.click = id => chrome.notifications.onClicked.fire(id);
     system.tick = () => Promise.all([...alarms.keys()].map(name => chrome.alarms.onAlarm.fire({ name })));
-    system.request = action => new Promise(resolve => {
+    system.request = (action, cursor) => new Promise(resolve => {
       const internal = action === "grant";
       const sender = internal ? { id: "test", url: tabs.at(-1).url } : {
         url: workspace, origin: new URL(workspace).origin, frameId: 0, tab: { id: 1 }, documentId: "doc", documentLifecycle: "active",
       };
       const port = internal ? chrome.runtime.onMessage : chrome.runtime.onMessageExternal;
-      port.fire({ type: channel, action }, sender, resolve).then(results => {
+      port.fire({ type: channel, action, cursor }, sender, resolve).then(results => {
         if (!results.includes(true)) resolve(null);
       });
     });
@@ -94,6 +94,19 @@ function browser() {
   system.restart = start;
   return system;
 }
+
+test("foreground summary cannot advance beyond the safe desktop cursor", async () => {
+  const client = browser();
+  client.granted = true;
+  await client.request("authorize");
+  await client.request("grant");
+  client.focused = true;
+  await client.request("seen", 3);
+  client.focused = false;
+  client.items.push({ id: 2, event: "count", result: "success", round: 1 });
+  await client.tick();
+  assert.equal(client.notices.length, 1);
+});
 
 test("desktop needs a separate grant, starts after history and only shows safe text", async () => {
   const client = browser();

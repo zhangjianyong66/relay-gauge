@@ -67,6 +67,63 @@ func TestPelicanMaximumSlowdownMySQL(t *testing.T) {
 	}
 }
 
+func TestPelicanMergedSubscriptionsMySQL(t *testing.T) {
+	received := make(chan string, 4)
+	mockRecoveryGeneration(t, func(response http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.URL.String() == robotURL:
+			received <- robotText(t, request, true)
+			fmt.Fprint(response, `{"code":0}`)
+		case request.URL.Host == "merged.fixture.example":
+			writeGenerationStream(response, stubPreview)
+		default:
+			t.Error("unexpected outbound request")
+		}
+	})
+	first, second, _ := testNodePair(t)
+	target := recoveryRelay(t, first, "https://merged.fixture.example", "merged", qualityModel)
+	setPelicanTestRoutes(t, first, target)
+	setCountThreshold(t, first, 1)
+	start := time.Date(2030, 1, 2, 9, 0, 0, 0, time.UTC)
+	setPelicanTestClock(t, start, first, second)
+	admin := robotAdmin(t, first)
+	admin(robotPath, robotConfig, 200)
+	for _, channel := range []string{"feishu", "browser"} {
+		admin(subscriptionsPath, fmt.Sprintf(`{"channel":%q,"enabled":true,"events":["count"]}`, channel), 200)
+	}
+	if _, err := first.startDetectionRun(target); err != nil {
+		t.Fatal(err)
+	}
+	work := waitPelicanWorks(t, second, 1, "success")
+	if err := second.saveDetectionJudgment(work.ID, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	reminderUse(t, second, start.Add(time.Minute), target, "in-cooldown")
+	due := start.Add(2 * time.Hour)
+	setPelicanTestClock(t, due, first, second)
+	if err := first.pelicanChannelSelected(target); err != nil {
+		t.Fatal(err)
+	}
+	waitPelicanWorks(t, second, 2, "success")
+	var cursor int64
+	for _, round := range []int{1, 2} {
+		page, err := second.desktopNotifications(cursor)
+		if err != nil || len(page.Items) != 1 || page.Items[0].Event != "count" || page.Items[0].Round != round {
+			t.Fatalf("missing count subscription round %d: %+v %v", round, page, err)
+		}
+		cursor = page.Cursor
+		if text := nextRobotText(t, received); !strings.Contains(text, "触发原因：请求量达标") || !strings.HasSuffix(text, fmt.Sprintf("#notification=%d", cursor)) {
+			t.Fatalf("robot did not match count round %d", round)
+		}
+		if round == 1 {
+			reminderUse(t, second, due.Add(time.Minute), target, "after-merged")
+			if err := first.processReviewReminders(due.Add(15 * time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestPelicanReviewAndRestoreMySQL(t *testing.T) {
 	var generations, forwarded atomic.Int32
 	received := make(chan string, 12)

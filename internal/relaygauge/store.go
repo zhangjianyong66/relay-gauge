@@ -718,6 +718,13 @@ func (s *store) initialize(ctx context.Context) error {
 		reviewReminderQueueSchema,
 		reviewReminderSettingsSchema,
 		`INSERT IGNORE INTO review_reminder_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS desktop_notification_claims (
+			notification_id BIGINT NOT NULL PRIMARY KEY
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS notification_trigger_sets (
+			run_id BIGINT NOT NULL PRIMARY KEY,
+			reasons JSON NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS notification_triggers (
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			reason VARCHAR(16) CHARACTER SET ascii NOT NULL

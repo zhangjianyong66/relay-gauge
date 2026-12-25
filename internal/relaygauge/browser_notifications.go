@@ -1,6 +1,8 @@
 package relaygauge
 
 import (
+	"context"
+	"database/sql"
 	"net/http"
 	"strconv"
 )
@@ -52,12 +54,37 @@ func (s *store) desktopNotifications(after int64) (desktopPage, error) {
 		return page, err
 	}
 	page.More = feed.More
-	for _, item := range feed.Items {
-		page.Cursor = item.ID
-		if !sub.Accepts(item.Event) || (item.Result == "success" && !item.Pending) {
-			continue
+	page.Cursor = after
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		for _, item := range feed.Items {
+			if next, err := nextNotificationID(ctx, tx, page.Cursor, item.ID); err != nil || !next {
+				page.More = false
+				return err
+			}
+			page.Cursor = item.ID
+			event := sub.deliveryEvent(item)
+			if event == "" {
+				continue
+			}
+			result, err := tx.ExecContext(ctx, `INSERT IGNORE INTO desktop_notification_claims(notification_id) VALUES (?)`, item.ID)
+			if err != nil {
+				return err
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if changed == 1 {
+				valid, err := stillPending(ctx, tx, item)
+				if err != nil {
+					return err
+				}
+				if valid {
+					page.Items = append(page.Items, desktopEvent{item.ID, event, item.Round, item.Result})
+				}
+			}
 		}
-		page.Items = append(page.Items, desktopEvent{item.ID, item.Event, item.Round, item.Result})
-	}
-	return page, nil
+		return nil
+	})
+	return page, err
 }

@@ -8,6 +8,56 @@ import (
 	"testing"
 )
 
+func TestBrowserNotificationsSharedClaimMySQL(t *testing.T) {
+	first, second, _ := testNodePair(t)
+	if err := first.saveNotificationSubscription("browser", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	robotWork(t, first, 1, "first", "success")
+	pages := make(chan desktopPage, 2)
+	for _, entry := range []*store{first, second} {
+		go func() {
+			page, err := entry.desktopNotifications(0)
+			if err != nil {
+				t.Error(err)
+			}
+			pages <- page
+		}()
+	}
+	left, right := <-pages, <-pages
+	if left.Cursor != 1 || right.Cursor != 1 || len(left.Items)+len(right.Items) != 1 {
+		t.Fatalf("expected one shared desktop delivery: %+v %+v", left, right)
+	}
+}
+
+func TestBrowserNotificationsCommitGapMySQL(t *testing.T) {
+	first, second, database := testNodePair(t)
+	if err := first.saveNotificationSubscription("browser", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	work := robotWork(t, first, 1, "first", "success")
+	deferred, err := database.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deferred.Rollback()
+	if _, err := deferred.Exec(`INSERT INTO workspace_notifications(kind,source_id,outcome) VALUES ('review_reminder',?,'success')`, work); err != nil {
+		t.Fatal(err)
+	}
+	robotWork(t, second, 2, "first", "success")
+	page, err := first.desktopNotifications(1)
+	if err != nil || page.Cursor != 1 || len(page.Items) != 0 {
+		t.Fatalf("advanced past an unresolved notification: %+v %v", page, err)
+	}
+	if err := deferred.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	page, err = second.desktopNotifications(page.Cursor)
+	if err != nil || len(page.Items) != 2 || page.Items[0].Round != 2 || page.Items[1].Round != 1 {
+		t.Fatalf("missed out-of-order event: %+v %v", page, err)
+	}
+}
+
 func TestBrowserNotificationsMySQL(t *testing.T) {
 	entry, db := openRelayTestStore(t)
 	handler := newHandler(entry, false)

@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Called under the scheduler lock after recording interruptions, before releasing
@@ -69,6 +72,22 @@ var notificationFailureReasons = map[string]string{
 
 const notificationPageSize = 20
 
+func nextNotificationID(ctx context.Context, tx *sql.Tx, cursor, id int64) (bool, error) {
+	if id == cursor+1 {
+		return true, nil
+	}
+	var earlier int64
+	err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_notifications WHERE id>? AND id<? ORDER BY id LIMIT 1 FOR SHARE NOWAIT`, cursor, id).Scan(&earlier)
+	if err == sql.ErrNoRows {
+		return true, nil
+	}
+	var server *mysql.MySQLError
+	if errors.As(err, &server) && server.Number == 3572 {
+		return false, nil
+	}
+	return false, err
+}
+
 func (s *store) notifications(before, after int64) (notificationPage, error) {
 	return s.notificationFeed(before, after, "")
 }
@@ -79,6 +98,17 @@ const latestWorks = `SELECT work.id,ROW_NUMBER() OVER (
 	) AS position_in_group FROM runs work JOIN run_groups grp ON grp.run_id=work.id WHERE work.status='success'`
 
 const pendingWork = `n.outcome='success' AND latest.position_in_group=1 AND d.judgment IS NULL`
+
+func stillPending(ctx context.Context, tx *sql.Tx, item notification) (bool, error) {
+	if item.Result != "success" {
+		return true, nil
+	}
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_notifications n
+		JOIN (`+latestWorks+`) latest ON latest.id=n.source_id
+		LEFT JOIN run_detection d ON d.run_id=n.source_id WHERE n.id=? AND `+pendingWork+`)`, item.ID).Scan(&pending)
+	return pending, err
+}
 
 var notificationViews = map[string]string{
 	"":           `(n.outcome='success' AND d.judgment IS NULL OR n.outcome<>'success' AND n.read_at IS NULL)`,
@@ -108,12 +138,13 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			n.read_at IS NOT NULL OR (n.outcome='success' AND d.judgment IS NOT NULL),
 			n.source_id,n.outcome,r.station_id,r.station_name,g.group_id,g.group_name,
 			g.multiplier,r.model,r.created_at,d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
-			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,'')
+			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons
 			FROM workspace_notifications n JOIN runs r ON r.id=n.source_id
 			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
 			LEFT JOIN (`+latestWorks+`) latest ON latest.id=r.id
 			LEFT JOIN run_request_details details ON details.run_id=r.id
 			LEFT JOIN notification_triggers tr ON tr.run_id=r.id
+			LEFT JOIN notification_trigger_sets merged ON merged.run_id=r.id
 			LEFT JOIN run_generation_metrics m ON m.run_id=r.id
 			WHERE `+notificationViews[view]+` AND `+order+" LIMIT ?", cursor, notificationPageSize+1)
 		if err != nil {
@@ -127,12 +158,18 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			}
 			var item notification
 			var failure, trigger string
+			var reasons []byte
 			var automatic bool
 			r := &item.Run
 			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &item.Result,
 				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &item.Duration, &failure,
-				&item.Pending, &automatic, &trigger); err != nil {
+				&item.Pending, &automatic, &trigger, &reasons); err != nil {
 				return err
+			}
+			if reasons != nil {
+				if err := json.Unmarshal(reasons, &r.PelicanReasons); err != nil {
+					return err
+				}
 			}
 			item.classify(automatic, trigger)
 			r.Status = item.Result
