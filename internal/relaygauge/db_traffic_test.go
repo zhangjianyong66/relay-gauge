@@ -60,12 +60,47 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	t.Logf("DB_TRAFFIC %s", data)
 }
 
+func TestDBTrafficDisconnectMySQL(t *testing.T) {
+	database := newTestDatabase(t)
+	database.SetMaxIdleConns(0)
+	observer := newTrafficObserver(t)
+	config := preflightTestTarget(t, database)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.openPool(false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	pool.SetMaxIdleConns(0)
+	before := observer.disconnectedSnapshot(t, config.User)
+	var value int
+	if err := pool.QueryRow("SELECT 1").Scan(&value); err != nil || value != 1 {
+		t.Fatal("short-lived query failed")
+	}
+	counts := config.meter.Drain().Total
+	after := observer.disconnectedSnapshot(t, config.User)
+	if counts.Connect != 1 || counts.Quit != 1 {
+		t.Fatalf("expected one short-lived connection: %+v", counts)
+	}
+	checkTrafficDelta(t, before, after, counts)
+}
+
+func checkTrafficDelta(t *testing.T, before, after serverTraffic, counts dbtraffic.Counts) {
+	t.Helper()
+	if after.Questions-before.Questions != counts.SQL+counts.Quit || after.Received-before.Received != counts.Sent ||
+		after.Sent-before.Sent != counts.Received || after.Connections-before.Connections != counts.Connect {
+		t.Fatalf("server mismatch: %+v before=%+v after=%+v", counts, before, after)
+	}
+}
+
 func TestDBTrafficMySQL(t *testing.T) {
 	for _, ranking := range []bool{false, true} {
-		config := preflightTestTarget(t, newTestDatabase(t))
+		database := newTestDatabase(t)
+		database.SetMaxIdleConns(0)
+		config := preflightTestTarget(t, database)
 		config.meter = new(dbtraffic.Meter)
 		observer := newTrafficObserver(t)
-		before := observer.snapshot(t)
+		before := observer.disconnectedSnapshot(t, config.User)
 		pool, err := config.openPool(ranking, ranking)
 		if err != nil {
 			t.Fatal(err)
@@ -111,17 +146,14 @@ func TestDBTrafficMySQL(t *testing.T) {
 			t.Fatal("reconnect failed")
 		}
 		counts := config.meter.Drain().Total
-		after := observer.snapshot(t)
-		if after.Questions-before.Questions != counts.SQL+counts.Quit || after.Received-before.Received != counts.Sent ||
-			after.Sent-before.Sent != counts.Received || after.Connections-before.Connections != counts.Connect {
-			t.Fatalf("server mismatch: %+v before=%+v after=%+v", counts, before, after)
-		}
+		after := observer.disconnectedSnapshot(t, config.User)
+		checkTrafficDelta(t, before, after, counts)
 		prepared := int64(1)
 		if ranking {
 			prepared = 0
 		}
 		if counts.SQL != 12 || counts.Failed != 2 || counts.Affected != 2 || counts.BatchRows != 2 || counts.Prepare != prepared ||
-			counts.Close != 2+prepared || counts.Ping != 1 || counts.Connect != 2 || counts.Turns != 15+prepared ||
+			counts.Close != 2+prepared || counts.Quit != 2 || counts.Ping != 1 || counts.Connect != 2 || counts.Turns != 15+prepared ||
 			counts.Sent == 0 || counts.Received == 0 {
 			t.Fatalf("ranking=%t: %+v", ranking, counts)
 		}
@@ -205,6 +237,25 @@ func newTrafficObserver(t *testing.T) trafficObserver {
 	}
 	t.Cleanup(func() { conn.Close() })
 	return trafficObserver{conn}
+}
+
+func (observer trafficObserver) disconnectedSnapshot(t *testing.T, user string) serverTraffic {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	for {
+		var connected bool
+		err := observer.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM performance_schema.threads WHERE PROCESSLIST_USER = ?
+		)`, user).Scan(&connected)
+		if err != nil {
+			t.Fatalf("waiting for traffic connections to close: %v", err)
+		}
+		if !connected {
+			return observer.snapshot(t)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func (observer trafficObserver) snapshot(t *testing.T) serverTraffic {
