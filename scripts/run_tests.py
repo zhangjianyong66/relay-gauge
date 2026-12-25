@@ -1,6 +1,7 @@
 """RelayGauge 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
@@ -11,6 +12,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -20,6 +22,8 @@ import sys
 import tempfile
 import time
 
+from check_mysql_faults import verify_receipt, verify_self_tests
+from exec_test_mysql import INTERRUPTS, SHUTDOWN
 from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, classify_go_path
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
@@ -288,73 +292,242 @@ def storage_root(disk):
     return fallback, "磁盘"
 
 
-def initialize_mysql(args, env, root, storage):
+@contextmanager
+def defer_interrupts():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
     try:
-        subprocess.run([*args, "--initialize-insecure"], env=env, check=True, timeout=60, stderr=subprocess.PIPE)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
-        if storage == "tmpfs":
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def pidfd_call(name, *args):
+    operation = getattr(os if name == "pidfd_open" else signal, name, None)
+    if operation:
+        return operation(*args)
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = getattr(libc, name)(*args)
+    if result == -1:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return result
+
+
+class GuardExited(RuntimeError):
+    pass
+
+
+class MySQLProcess:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.guard = None
+        self.pid = None
+        self.pidfd = None
+        self.tail = b""
+        self.recovered = False
+
+    def shutdown_confirmed(self):
+        if self.guard is None:
+            return True
+        status = self.guard.poll()
+        return status is not None and (status == 0 or self.recovered)
+
+    def receive_pid(self):
+        if not select.select([self.guard.stdout], [], [], 10)[0]:
+            raise RuntimeError("临时 MySQL PID 交接超时")
+        identity = self.guard.stdout.readline()
+        if not identity.strip().isdigit():
+            raise RuntimeError("临时 MySQL 未启动")
+        self.pid = int(identity)
+        try:
+            descriptor = pidfd_call("pidfd_open", self.pid, 0)
+        except ProcessLookupError:
+            return
+        try:
+            status = Path(f"/proc/{self.pid}/status").read_text()
+            if f"PPid:\t{self.guard.pid}" in status.splitlines():
+                self.pidfd = descriptor
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        finally:
+            if self.pidfd is None:
+                os.close(descriptor)
+
+    def recover_server(self):
+        if self.pidfd is None:
+            return
+        with suppress(ProcessLookupError):
+            pidfd_call("pidfd_send_signal", self.pidfd, signal.SIGKILL, None, 0)
+        self.recovered = bool(select.select([self.pidfd], [], [], 10)[0])
+
+    def terminate(self):
+        with suppress(BrokenPipeError):
+            os.write(self.guard.stdin.fileno(), SHUTDOWN)
+
+    def stop(self, initializing):
+        running = self.guard.poll() is None
+        try:
+            if self.pid is not None and not initializing and running:
+                self.terminate()
+                self.guard.wait(timeout=20)
+        finally:
+            self.guard.stdin.close()
+            try:
+                if self.guard.wait(timeout=10):
+                    self.recover_server()
+                    raise GuardExited("临时 MySQL 看护进程异常退出")
+            except subprocess.TimeoutExpired:
+                self.recover_server()
+                if self.recovered:
+                    self.guard.kill()
+                else:
+                    self.guard.send_signal(signal.SIGCONT)
+                try:
+                    self.guard.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("临时 MySQL 看护进程未退出") from None
+                raise RuntimeError("临时 MySQL 看护进程清理超时") from None
+            result = self.guard.stdout.readline()
+            self.tail = self.guard.stdout.read()
+        if self.pid is None or (initializing and running):
+            return
+        if not result:
+            raise RuntimeError("临时 MySQL 看护进程异常退出")
+        status, requested = map(int, result.split())
+        if initializing and status:
+            raise subprocess.CalledProcessError(status, ["mysqld", "--initialize-insecure"])
+        if not initializing and (not requested or status not in (0, -signal.SIGTERM)):
+            raise RuntimeError(f"临时 MySQL 异常退出 ({status})")
+
+    @contextmanager
+    def run(self, args, env, initializing=False):
+        launcher = Path(__file__).with_name("exec_test_mysql.py")
+        command = [sys.executable, "-I", "-S", str(launcher), *args]
+        self.reset()
+        try:
+            with defer_interrupts():
+                self.guard = subprocess.Popen(command, env=env, start_new_session=True,
+                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                              stderr=subprocess.DEVNULL)
+                self.receive_pid()
+            yield self.guard
+        finally:
+            if self.guard is not None:
+                with defer_interrupts(), self.guard.stdout:
+                    try:
+                        self.stop(initializing)
+                    finally:
+                        if self.pidfd is not None:
+                            os.close(self.pidfd)
+                            self.pidfd = None
+
+
+def initialize_mysql(instance, args, env, storage):
+    try:
+        with instance.run([*args, "--initialize-insecure"], env, initializing=True) as guard:
+            guard.wait(timeout=60)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        if storage == "tmpfs" and instance.shutdown_confirmed():
             return False
-        if isinstance(error, subprocess.CalledProcessError):
-            print(error.stderr.decode(errors="replace")[-1000:], file=sys.stderr)
-        log = root / "mysqld.log"
-        if log.exists():
-            print(log.read_text()[-2000:], file=sys.stderr)
         raise
     return True
 
 
+def remove_mysql_directory(work):
+    shutil.rmtree(work)
+    if os.path.lexists(work):
+        raise RuntimeError("临时 MySQL 目录残留")
+
+
 @contextmanager
 def temporary_mysql(env, disk):
+    with mysql_attempt(env, disk) as current:
+        if current is not None:
+            yield current
+            return
+    print("mysqld 无法在 tmpfs 初始化，改用私有磁盘临时目录", file=sys.stderr)
+    with mysql_attempt(env, True) as fallback:
+        yield fallback
+
+
+@contextmanager
+def mysql_attempt(env, disk):
     parent, storage = storage_root(disk)
-    with tempfile.TemporaryDirectory(prefix="relaygauge-test-", dir=parent) as work:
-        root = Path(work)
-        data = root / "data"
-        data.mkdir()
+    instance = MySQLProcess()
+    work = None
+    try:
+        try:
+            work = tempfile.mkdtemp(prefix="relaygauge-test-", dir=parent)
+            root = Path(work)
+            data = root / "data"
+            data.mkdir()
+        except OSError:
+            if storage != "tmpfs":
+                raise
+            yield None
+            return
         path = str(root / "mysql.sock")
         env["PELICAN_TEST_MYSQL_PASSWORD"] = secrets.token_hex(24)
         env.update(PELICAN_TEST_MYSQL_SOCKET=path, PELICAN_TEST_MYSQL_USER=ADMIN,
                    RELAYGAUGE_TEST_PARALLEL_DB="1", RELAYGAUGE_TEST_MYSQL_STORAGE=storage, TMPDIR=work)
-        args = ["mysqld", "--no-defaults", f"--datadir={data}", f"--tmpdir={work}",
+        args = ["--no-defaults", f"--datadir={data}", f"--tmpdir={work}",
                 f"--socket={path}", f"--pid-file={work}/mysqld.pid", "--secure-file-priv=NULL",
                 "--skip-networking", "--mysqlx=OFF", "--log-error-verbosity=1"]
-        args.append(f"--log-error={work}/mysqld.log")
-        if not initialize_mysql(args, env, root, storage):
-            print("mysqld 无法在 tmpfs 初始化，改用私有磁盘临时目录", file=sys.stderr)
-            with temporary_mysql(env, True) as instance:
-                yield instance
+        if not initialize_mysql(instance, args, env, storage):
+            yield None
             return
-        server = subprocess.Popen(args, env=env, start_new_session=True)
-        try:
+        with instance.run(args, env) as guard:
             deadline = time.monotonic() + 30
             while not Path(path).is_socket():
-                if server.poll() is not None or time.monotonic() >= deadline:
-                    print((root / "mysqld.log").read_text()[-2000:], file=sys.stderr)
+                if guard.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("临时 MySQL 未就绪")
                 time.sleep(0.05)
-            check_socket(path, server.pid)
-            env["RELAYGAUGE_TEST_MYSQL_PID"] = str(server.pid)
+            check_socket(path, instance.pid)
+            env["RELAYGAUGE_TEST_MYSQL_PID"] = str(instance.pid)
             mysql(env, f"""
                 CREATE USER '{ADMIN}'@'localhost' IDENTIFIED BY '{env["PELICAN_TEST_MYSQL_PASSWORD"]}';
                 GRANT ALL ON *.* TO '{ADMIN}'@'localhost' WITH GRANT OPTION;
                 ALTER USER 'root'@'localhost' ACCOUNT LOCK;
             """, bootstrap=True)
-            print(f"临时 MySQL 已启动，PID {server.pid}，存储 {storage}", flush=True)
-            yield data, server.pid
-        finally:
-            if server.poll() is None:
-                server.terminate()
-            try:
-                status = server.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
-                raise
-            if status and status != -signal.SIGTERM:
-                raise RuntimeError(f"临时 MySQL 异常退出 ({status})")
+            print(f"临时 MySQL 已启动，PID {instance.pid}，存储 {storage}", flush=True)
+            yield data, instance.pid
+    except Exception as error:
+        codes = sorted(set(re.findall(rb"\bMY-\d{6}\b", instance.tail)))
+        if codes:
+            print("临时 MySQL 错误码:", b", ".join(codes).decode(), file=sys.stderr)
+        if isinstance(error, subprocess.TimeoutExpired) and error.cmd == getattr(instance.guard, "args", None):
+            raise subprocess.TimeoutExpired(["mysqld"], error.timeout) from None
+        raise
+    finally:
+        with defer_interrupts():
+            if not instance.shutdown_confirmed():
+                raise RuntimeError("无法确认临时 MySQL 退出，保留本轮目录等待复核")
+            if work:
+                remove_mysql_directory(work)
+
+
+def run_mysql_fault(phase, storage):
+    with defer_interrupts(), tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "receipt.json"
+        command = [sys.executable, "scripts/test_mysql_lifecycle.py", phase, "--receipt", str(path)]
+        if storage == "tmpfs":
+            command.append("--tmpfs")
+        try:
+            subprocess.run(command, env=test_environment(os.environ, "quick"), check=True)
+        except subprocess.CalledProcessError as error:
+            raise subprocess.CalledProcessError(error.returncode, ["MySQL 故障注入", phase]) from None
+        try:
+            receipt = json.loads(path.read_text())
+        except (OSError, ValueError):
+            raise RuntimeError(f"缺少有效的 MySQL 故障凭证: {phase}") from None
+        verify_receipt(receipt, phase, storage)
+        return receipt
 
 
 @contextmanager
-def database(mode, env, report):
+def database(mode, env, report, fault_tests=False):
     if mode == "quick":
         report["cleanup"] = "not_required"
         for key in list(env):
@@ -374,6 +547,18 @@ def database(mode, env, report):
         try:
             before = snapshot(env, data, pid)
             try:
+                if fault_tests:
+                    with measured_stage(report, "mysql_fault_tests"):
+                        report["mysql_faults"] = []
+                        report["mysql_fault_evidence"] = []
+                        for phase in ("initialize", "running", "guard"):
+                            report["mysql_fault_cleanup"] = "unverified"
+                            receipt = run_mysql_fault(phase, report["mysql_storage"])
+                            report["mysql_fault_cleanup"] = "pass"
+                            if snapshot(env, data, pid) != before:
+                                raise RuntimeError("故障注入影响了并行实例")
+                            report["mysql_fault_evidence"].append(receipt)
+                            report["mysql_faults"].append(receipt["phase"])
                 yield
             except (Exception, KeyboardInterrupt) as error:
                 # Finish verification and instance teardown even on a test failure.
@@ -387,7 +572,7 @@ def database(mode, env, report):
         finally:
             with measured_stage(report, "mysql_cleanup"):
                 instance.__exit__(None, None, None)
-    report["cleanup"] = "pass"
+    report["cleanup"] = report.get("mysql_fault_cleanup", "pass")
     if failure is not None:
         raise failure
 
@@ -633,7 +818,7 @@ def main():
 
 def execute(args, selection, env, report):
     with measured_stage(report, "orchestrator_tests"):
-        run_framework_tests()
+        report["orchestrator_passed"] = run_framework_tests()
     run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
     if run_node:
         with measured_stage(report, "node_tests"):
@@ -657,7 +842,8 @@ def execute(args, selection, env, report):
         mode = args.mode if args.mode in ("accept", "serve") else ("accept" if selection and selection["accept"] else None)
         if mode == "accept":
             subprocess.run([sys.executable, "-c", "import playwright.sync_api"], env=env, check=True)
-        with database(db_mode, env, report), local_upstream(env, mode):
+        fault_tests = db_mode in ("full", "disk") or bool(selection and selection["full"])
+        with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"):
                 run_go(args, env, selection, report)
     if args.mode == "affected" and selection["tooling"]:
@@ -668,7 +854,14 @@ def execute(args, selection, env, report):
 
 def run_framework_tests():
     """Test the test-selection and safety logic before invoking project tests."""
-    subprocess.run([sys.executable, "scripts/test_run_tests.py"], check=True)
+    result = subprocess.run([sys.executable, "scripts/test_run_tests.py"], env=test_environment(os.environ, "quick"),
+                            check=True, stdout=subprocess.PIPE)
+    try:
+        passed = json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("编排器自测缺少有效结果") from None
+    verify_self_tests(passed)
+    return passed
 
 
 def check_changed_scripts(paths):
@@ -688,6 +881,7 @@ def interrupt(signum, frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
     try:
         main()
     except KeyboardInterrupt:
