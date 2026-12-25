@@ -129,7 +129,9 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 - **功能 PR → `reg`**：不触发 PR 测试，不要求等 CI 通过才能合并。合并或直接推送更新 `reg` 后触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。失败保留红色结果，不阻塞后续功能合入 `reg`。
 - **`reg` → `main`**：PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
-`Security checks` 验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
+`Security checks` 先运行[公共扫描与本地钩子](deployment.md#敏感信息检查)自测，再用 `python3 -I -B` 逐个运行 `scripts/test_*_check.py` 和 `scripts/test_security_hooks*.py`，任一失败即停止。已纳入交付检查 `test_delivery_check.py` 和钩子修复 `test_security_hooks_repair.py`。工单与交付检查共用模拟 `gh`，钩子诊断和修复使用临时 Git 仓库，无需联网或登录，也不修改检出仓库的 Git 配置。
+
+随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
 
 `full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 
