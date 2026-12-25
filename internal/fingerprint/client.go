@@ -22,6 +22,10 @@ type Client struct {
 	Timeout       time.Duration
 }
 
+func PackageCandidates(packageDir string) ([]string, bool, error) {
+	return readPackageContract(packageDir)
+}
+
 func (client Client) Score(ctx context.Context, input Input) (Response, error) {
 	if err := validateInput(input); err != nil || input.PackageID != client.PackageDigest || client.PackageDir == "" || !isDigest(client.PackageDigest) {
 		return Response{}, errInvalidProtocol
