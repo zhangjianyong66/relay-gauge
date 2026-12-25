@@ -21,6 +21,7 @@
   <script src="/relay-quotes.js" defer></script>
   <script src="/review-reminders.js" defer></script>
   <script src="/notifications.js" defer></script>
+  <script src="/feishu.js" defer></script>
 </head>
 <body>
   <div class="shell" id="workspace-shell">
@@ -460,6 +461,25 @@
     <p class="action-message" id="notification-settings-message" role="status" hidden></p>
     <form id="notification-browser" aria-label="浏览器桌面通知"></form>
     <form id="notification-feishu" aria-label="飞书通知"></form>
+    <form id="feishu-robot" aria-label="飞书群自定义机器人" autocomplete="off">
+      <strong>飞书群自定义机器人</strong>
+      <p class="field-note">仅发送文字。保存机器人后，评审链接使用当前工作台入口，仍需登录。自动发送需另行启用上方飞书订阅。</p>
+      <div class="relay-stack">
+        <label for="feishu-webhook">Webhook 地址</label>
+        <input id="feishu-webhook" type="password" spellcheck="false" autocomplete="new-password" disabled>
+        <label for="feishu-secret">签名密钥（可选）</label>
+        <input id="feishu-secret" type="password" spellcheck="false" autocomplete="new-password" maxlength="256" disabled>
+        <label id="feishu-clear-label" hidden><input type="checkbox" id="feishu-clear">移除已保存的签名密钥</label>
+      </div>
+      <p class="field-note" id="feishu-origin"></p>
+      <p class="action-message" id="feishu-result" role="status"></p>
+      <div class="modal-actions">
+        <button class="button button-quiet button-small" type="button" id="feishu-remove" disabled>移除机器人</button>
+        <button class="button button-outline button-small" type="button" id="feishu-test" disabled>测试发送</button>
+        <button class="button button-primary button-small" type="submit" id="feishu-save" disabled>保存机器人</button>
+      </div>
+      <p class="action-message" id="feishu-message" role="status"></p>
+    </form>
   </dialog>
 
   <dialog class="modal" id="workspace-password-dialog" aria-labelledby="workspace-password-title">

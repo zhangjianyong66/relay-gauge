@@ -77,6 +77,7 @@ type benchmarkHandler struct {
 	workspace      *store
 	activeRequests *codexActiveRequestHub
 	remoteRequests *remoteActiveRequests
+	feishu         *http.Client
 	verifyLogin    func(netip.Addr, string) (int, error)
 	secureCookie   bool
 
@@ -94,6 +95,7 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		store:          s,
 		relay:          newRelayService(s),
 		workspace:      s,
+		feishu:         newFeishuClient(),
 		activeRequests: newCodexActiveRequestHub(node),
 		secureCookie:   secureCookie,
 		sessions:       make(map[string]time.Time),
@@ -106,7 +108,8 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		h.responses.SetLiveObserver(h.activeRequests.update)
 		if s.ctx != nil {
 			h.remoteRequests = &remoteActiveRequests{store: s, hub: h.activeRequests}
-			s.group.Add(2)
+			s.group.Add(3)
+			go h.dispatchFeishu()
 			go h.remoteRequests.poll()
 			go s.publishActiveProgress(h.activeRequests)
 		}
@@ -177,6 +180,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch path {
+	case "/feishu.js":
+		writeAsset(w, path[1:], "text/javascript")
 	case "/notifications.css", "/official-prices.css", "/app.css", "/relay-overview.css", "/workspace-theme.css":
 		writeAsset(w, path[1:], "text/css")
 	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
@@ -253,6 +258,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.reviewReminderSettings(w, nil)
 	case "/api/notifications/subscriptions":
 		h.notificationSettings(w, nil)
+	case "/api/notifications/feishu":
+		h.feishuSettings(w, r, nil)
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
@@ -389,6 +396,10 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ok := readRequestJSON(w, r, requestLimit)
 	if !ok {
+		return
+	}
+	if path == "/api/notifications/feishu" || path == "/api/notifications/feishu/test" {
+		h.feishuSettings(w, r, data)
 		return
 	}
 	if path == "/api/notifications/subscriptions" {
