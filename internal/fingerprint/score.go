@@ -349,7 +349,14 @@ func readPackageContract(dir string) ([]string, bool, error) {
 	if err := json.Unmarshal(manifestData, &manifest); err != nil {
 		return nil, false, errInvalidPackage
 	}
-	return ids, manifest.Calibration == "uncalibrated ranking explicitly approved", nil
+	switch manifest.Calibration {
+	case "embedded in pinned detector; SDK self-test required":
+		return ids, false, nil
+	case "uncalibrated ranking explicitly approved":
+		return ids, true, nil
+	default:
+		return nil, false, errInvalidPackage
+	}
 }
 
 func toSDKOutputs(outputs []Output) []lmfpd.Output {

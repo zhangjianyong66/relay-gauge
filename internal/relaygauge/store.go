@@ -160,7 +160,7 @@ type store struct {
 	pendingTasks             map[int64]runTask
 	fingerprintPackage       fingerprintPackage
 	fingerprintPackages      map[string]fingerprintPackage
-	fingerprintPackageOrder  []string
+	fingerprintNodes         string
 	fingerprintPending       map[int64]fingerprintTask
 	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
@@ -649,6 +649,25 @@ func (s *store) initialize(ctx context.Context) error {
 			updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO model_fingerprint_control (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_stops (
+ run_id BIGINT PRIMARY KEY,
+ reason VARCHAR(128) NOT NULL
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_releases (
+            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            nodes TEXT CHARACTER SET ascii NOT NULL,
+            previous_version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
+            activated BOOLEAN NOT NULL DEFAULT FALSE,
+            revoked BOOLEAN NOT NULL DEFAULT FALSE
+        ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_ready (
+            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            rollback_vote BOOLEAN NOT NULL,
+            checked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+        ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,
             enabled BOOLEAN NOT NULL DEFAULT FALSE,

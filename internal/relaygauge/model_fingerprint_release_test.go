@@ -1,0 +1,289 @@
+package relaygauge
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"relaygauge/internal/dubiaspackage"
+	"relaygauge/internal/fingerprinttest"
+)
+
+func releaseRequest(t *testing.T, entry *store, action string, want int) fingerprintPackageView {
+	t.Helper()
+	handler := newHandler(entry, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	const path = "/api/model-fingerprint/package"
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	if action != "" {
+		request = newWebJSON(path, action)
+	}
+	response := callWeb(handler, request, cookie)
+	if response.Code != want {
+		t.Fatalf("package control: got %d, want %d", response.Code, want)
+	}
+	var status fingerprintPackageView
+	if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	return status
+}
+
+func releaseFixture(t *testing.T, version string) fingerprintPackage {
+	t.Helper()
+	dir, _ := fingerprinttest.NewPackage(t, true)
+	questions, err := json.Marshal(fingerprintChallenges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, dubiaspackage.ManifestName)
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err = json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["reviewer"] = version
+	manifest["questions_sha256"] = fmt.Sprintf("%x", sha256.Sum256(questions))
+	data, err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, body := range map[string][]byte{manifestPath: data, filepath.Join(dir, dubiaspackage.QuestionsName): questions} {
+		if err = os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, body, 0400); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chmod(path, 0400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest, err := dubiaspackage.PackageDigest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fingerprintPackage{Version: version, Directory: dir, Digest: digest}
+}
+
+func releaseAction(pkg fingerprintPackage) string {
+	return fmt.Sprintf(`{"action":"activate","version":%q,"digest":%q,"directory":%q}`, pkg.Version, pkg.Digest, pkg.Directory)
+}
+
+func TestFingerprintReleaseRequiresIndependentApprovalMySQL(t *testing.T) {
+	owner, _, _ := testNodePair(t)
+	pkg := releaseFixture(t, "unapproved")
+	if err := dubiaspackage.Verify(pkg.Directory, pkg.Digest, true); err != nil {
+		t.Fatal(err)
+	}
+	releaseRequest(t, owner, releaseAction(pkg), 400)
+}
+
+func configureReleases(t *testing.T, entry *store, packages ...fingerprintPackage) {
+	t.Helper()
+	var items []map[string]any
+	for _, pkg := range packages {
+		items = append(items, map[string]any{"version": pkg.Version, "directory": pkg.Directory, "digest": pkg.Digest, "reviewed": true, "replayed": true})
+	}
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	data, err := json.Marshal(map[string]any{"nodes": []string{"node-a", "node-b"}, "packages": items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RELAYGAUGE_FINGERPRINT_RELEASES", path)
+	configureFingerprintRunner(entry)
+}
+
+func TestFingerprintReleaseAllNodesAndRollbackMySQL(t *testing.T) {
+	owner, peer, _ := testNodePair(t)
+	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
+	for _, entry := range []*store{owner, peer} {
+		configureReleases(t, entry, first, second)
+	}
+	if releaseRequest(t, owner, releaseAction(first), 200).Enabled {
+		t.Fatal("partial readiness enabled release")
+	}
+	if !releaseRequest(t, peer, releaseAction(first), 200).Enabled || !owner.fingerprintAvailable() {
+		t.Fatal("all nodes should serve first release")
+	}
+	if got := releaseRequest(t, owner, releaseAction(second), 200); got.Version != "v1" || !got.Enabled {
+		t.Fatal("partial preparation replaced active release")
+	}
+	if got := releaseRequest(t, peer, releaseAction(second), 200); got.Version != "v2" || !got.Enabled {
+		t.Fatal("second release not activated")
+	}
+	if got := releaseRequest(t, peer, `{"action":"rollback"}`, 200); got.Version != "v2" {
+		t.Fatal("rollback reused stale votes")
+	}
+	if got := releaseRequest(t, owner, `{"action":"rollback"}`, 200); got.Version != "v1" || !got.Enabled {
+		t.Fatal("rollback failed")
+	}
+	if releaseRequest(t, peer, `{"action":"revoke","version":"v1"}`, 200).Enabled {
+		t.Fatal("revoked release still available")
+	}
+	releaseRequest(t, peer, `{"action":"rollback"}`, 200)
+	if got := releaseRequest(t, owner, `{"action":"rollback"}`, 200); got.Version != "v2" || !got.Enabled {
+		t.Fatal("revocation lost last accepted version")
+	}
+	peer.close()
+	if got := releaseRequest(t, owner, `{"action":"disable"}`, 200); got.Enabled {
+		t.Fatal("disable failed")
+	}
+	if got := releaseRequest(t, owner, releaseAction(second), 200); got.Enabled {
+		t.Fatal("offline node counted as ready")
+	}
+}
+
+func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
+	owner, peer, _ := testNodePair(t)
+	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
+	for _, entry := range []*store{owner, peer} {
+		configureReleases(t, entry, first, second)
+		releaseRequest(t, entry, releaseAction(first), 200)
+	}
+	for _, entry := range []*store{owner, peer} {
+		releaseRequest(t, entry, releaseAction(second), 200)
+	}
+	releaseRequest(t, owner, `{"action":"revoke","version":"v1"}`, 200)
+	releaseRequest(t, peer, `{"action":"rollback"}`, 400)
+	releaseRequest(t, peer, releaseAction(first), 400)
+	if !owner.fingerprintAvailable() {
+		t.Fatal("revoking inactive release disabled current version")
+	}
+	if err := os.Chmod(second.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if peer.fingerprintAvailable() {
+		t.Fatal("writable package advertised as ready")
+	}
+}
+
+func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
+	for _, event := range []string{"tamper", "revoke", "disable", "switch"} {
+		t.Run(event, func(t *testing.T) {
+			owner, peer, db := testNodePair(t)
+			first, second := releaseFixture(t, "first"), releaseFixture(t, "second")
+			for _, entry := range []*store{owner, peer} {
+				configureReleases(t, entry, first, second)
+				releaseRequest(t, entry, releaseAction(first), 200)
+			}
+			var calls atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				count := calls.Add(1)
+				if count == 1 {
+					close(started)
+					select {
+					case <-release:
+					case <-request.Context().Done():
+						return
+					case <-time.After(10 * time.Second):
+						return
+					}
+				}
+				if count != 1 {
+					writer.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				writer.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"gpt-5-mini\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":50,\"total_tokens\":150}}}\n\n", mustJSON(t, numberSequence(296)))
+			}))
+			defer upstream.Close()
+			saved, err := owner.saveStation(StationInput{Name: "fixture", BaseURL: upstream.URL, Groups: []GroupInput{{Name: "one", Model: "gpt-5-mini", APIKey: "fixture-key"}, {Name: "two", Model: "gpt-5-mini", APIKey: "fixture-key"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			station := saved.(stationView)
+			work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "direct")
+			queued := insertReviewableWork(t, db, station.ID, station.Groups[1].ID, "direct")
+			if _, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710001"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("sampling never started")
+			}
+			if _, err := peer.startFingerprintRun(queued, "fe5a5aa6-9047-4b22-9c30-c340d5710002"); err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range []*store{owner, peer} {
+				releaseRequest(t, entry, releaseAction(second), 200)
+			}
+			switch event {
+			case "tamper":
+				path := filepath.Join(first.Directory, dubiaspackage.DetectorName)
+				if err := os.Chmod(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("replaced"), 0400); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0400); err != nil {
+					t.Fatal(err)
+				}
+			case "revoke":
+				releaseRequest(t, peer, `{"action":"revoke","version":"first"}`, 200)
+			case "disable":
+				releaseRequest(t, peer, `{"action":"disable"}`, 200)
+			}
+			close(release)
+			for _, id := range []int64{work, queued} {
+				deadline := time.Now().Add(9 * time.Second)
+				for {
+					runs, err := peer.fingerprintRunsForWork(id)
+					if err != nil || len(runs) != 1 || runs[0].PackageVersion != "first" || !strings.Contains(string(runs[0].Parameters), first.Digest) {
+						t.Fatal("frozen release missing")
+					}
+					if runs[0].Status == "error" || runs[0].Status == "cancelled" {
+						if event == "disable" && (runs[0].Error == nil || !strings.Contains(*runs[0].Error, "停用")) {
+							t.Fatal("stop reason missing")
+						}
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("run did not stop")
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+			}
+			want := int32(1)
+			if event == "switch" {
+				want = 3
+			}
+			if calls.Load() != want {
+				t.Fatalf("%s: sent %d, want %d", event, calls.Load(), want)
+			}
+		})
+	}
+}
+
+func TestFingerprintReleaseDisableAcrossEntriesMySQL(t *testing.T) {
+	owner, peer, _ := testNodePair(t)
+	owner.fingerprintPackage = testFingerprintPackage()
+	owner.fingerprintRunner = func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return testFingerprintResult(), nil
+	}
+	if !releaseRequest(t, owner, "", 200).Enabled {
+		t.Fatal("fixture runner not available")
+	}
+	releaseRequest(t, peer, `{"action":"disable"}`, 200)
+	if releaseRequest(t, owner, "", 200).Enabled || owner.fingerprintAvailable() {
+		t.Fatal("other entry still advertises a disabled release")
+	}
+}

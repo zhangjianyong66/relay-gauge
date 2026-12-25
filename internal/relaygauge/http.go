@@ -745,6 +745,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			switchFingerprintPackage(fingerprintPackage) error
 			rollbackFingerprintPackage() error
 			disableFingerprintPackage() error
+			revokeFingerprintPackage(string) error
 			fingerprintPackageStatus() fingerprintPackageView
 		})
 		if !ok {
@@ -757,6 +758,8 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			err = packages.switchFingerprintPackage(fingerprintPackage{Directory: input.Dir, Digest: input.Digest, Version: input.Version})
 		case "rollback":
 			err = packages.rollbackFingerprintPackage()
+		case "revoke":
+			err = packages.revokeFingerprintPackage(input.Version)
 		case "disable":
 			err = packages.disableFingerprintPackage()
 		default:

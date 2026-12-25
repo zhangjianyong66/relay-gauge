@@ -23,8 +23,9 @@ type Client struct {
 	Timeout       time.Duration
 }
 
-func PackageCandidates(packageDir string) ([]string, bool, error) {
-	return readPackageContract(packageDir)
+func PackageCandidates(packageDir string) (ids []string, calibrated bool, err error) {
+	ids, allowUncalibrated, err := readPackageContract(packageDir)
+	return ids, err == nil && !allowUncalibrated, err
 }
 
 type CandidateMetadata struct {
