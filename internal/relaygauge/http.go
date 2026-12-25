@@ -629,69 +629,46 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	case "/api/workspace-settings":
 		var proxyURL string
 		var view detectionTimeoutSettingsView
-		var auto *autoPelicanSettings
+		auto := &autoPelicanSettings{}
 		expectedFields := 3
 		thresholdRaw, hasThreshold := data["auto_pelican_request_threshold"]
-		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
 		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
 		cooldownRaw, hasCooldown := data["auto_pelican_cooldown_minutes"]
-		slowdownRaw, hasSlowdown := data["auto_pelican_pass_slowdown"]
-		limitRaw, hasLimit := data["auto_pelican_pending_limit"]
-		recoveryRaw, hasRecovery := data["auto_pelican_recovery_enabled"]
-		if hasThreshold || hasSchedule || hasRetry || hasValidity || hasCooldown || hasSlowdown || hasLimit || hasRecovery {
-			auto = &autoPelicanSettings{}
-		}
-		if hasRecovery {
-			expectedFields++
-			var enabled *bool
-			if json.Unmarshal(recoveryRaw, &enabled) != nil || enabled == nil {
-				writeError(w, http.StatusBadRequest, "请指定自动恢复检测开关。")
+		for _, option := range []struct {
+			name, message string
+			value, set    *bool
+		}{
+			{"auto_pelican_recovery_enabled", "请指定自动恢复检测开关。", &auto.RecoveryEnabled, &auto.recoverySet},
+			{"auto_pelican_pass_slowdown", "请指定连续过关降频开关。", &auto.PassSlowdown, &auto.passSlowdownSet},
+			{"auto_pelican_pending_limit", "请指定待评审限制开关。", &auto.PendingLimit, &auto.pendingLimitSet},
+			{"auto_pelican_enabled", "请指定自动鹈鹕测试开关。", &auto.Enabled, &auto.enabledSet},
+		} {
+			raw, present := data[option.name]
+			if !present {
+				continue
+			}
+			var value *bool
+			if json.Unmarshal(raw, &value) != nil || value == nil {
+				writeError(w, http.StatusBadRequest, option.message)
 				return
 			}
-			auto.RecoveryEnabled, auto.recoverySet = *enabled, true
-		}
-		if hasSlowdown {
+			*option.value, *option.set = *value, true
 			expectedFields++
-			var slowdown *bool
-			if json.Unmarshal(slowdownRaw, &slowdown) != nil || slowdown == nil {
-				writeError(w, http.StatusBadRequest, "请指定连续过关降频开关。")
-				return
-			}
-			auto.PassSlowdown, auto.passSlowdownSet = *slowdown, true
-		}
-		if hasLimit {
-			expectedFields++
-			var limit *bool
-			if json.Unmarshal(limitRaw, &limit) != nil || limit == nil {
-				writeError(w, http.StatusBadRequest, "请指定待评审限制开关。")
-				return
-			}
-			auto.PendingLimit, auto.pendingLimitSet = *limit, true
 		}
 		if hasValidity {
 			expectedFields++
-			if json.Unmarshal(validityRaw, &auto.ValidityMinutes) != nil || auto.ValidityMinutes < 5 || auto.ValidityMinutes > 1440 {
-				writeError(w, http.StatusBadRequest, "检测有效期必须为 5–1440 分钟。")
+			if json.Unmarshal(validityRaw, &auto.ValidityMinutes) != nil || !validPelicanValidity(auto.ValidityMinutes) {
+				writeError(w, http.StatusBadRequest, invalidValidity)
 				return
 			}
 		}
 		if hasCooldown {
 			expectedFields++
-			if json.Unmarshal(cooldownRaw, &auto.CooldownMinutes) != nil || auto.CooldownMinutes < 1 || auto.CooldownMinutes > 1440 ||
-				hasValidity && auto.CooldownMinutes > auto.ValidityMinutes {
-				writeError(w, http.StatusBadRequest, "最小冷却时间须至少为 1 分钟且不能超过检测有效期。")
+			if json.Unmarshal(cooldownRaw, &auto.CooldownMinutes) != nil || !validPelicanCooldown(auto.CooldownMinutes, auto.ValidityMinutes) {
+				writeError(w, http.StatusBadRequest, invalidCooldown)
 				return
 			}
-		}
-		if hasSchedule {
-			expectedFields++
-			var enabled *bool
-			if json.Unmarshal(enabledRaw, &enabled) != nil || enabled == nil {
-				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关。")
-				return
-			}
-			auto.Enabled, auto.enabledSet = *enabled, true
 		}
 		if hasThreshold {
 			expectedFields++
@@ -724,6 +701,9 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "工作台设置暂不可用。")
 			return
+		}
+		if expectedFields == 3 {
+			auto = nil
 		}
 		settings, err := settingsStore.saveWorkspaceSettings(proxyURL, timeouts, auto)
 		writeStoreResult(w, http.StatusOK, settings, err)

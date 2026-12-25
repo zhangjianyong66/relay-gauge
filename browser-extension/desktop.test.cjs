@@ -95,6 +95,22 @@ function browser() {
   return system;
 }
 
+test("desktop covers all subscribed events and uses the shared trigger labels", async () => {
+  const { triggers, exceptions } = require("../testdata/pelican-events.json");
+  const client = browser();
+  client.granted = true;
+  await client.request("authorize");
+  await client.request("grant");
+  for (const event of [...Object.keys(triggers), ...exceptions]) {
+    client.items.push({ id: client.items.length + 1, event, result: triggers[event] ? "success" : "error" });
+  }
+  await client.tick();
+  assert.equal(client.notices.length, client.items.length - 1);
+  for (const [index, label] of Object.values(triggers).entries()) {
+    assert.equal(client.notices[index].options.message.split("，")[0], label);
+  }
+});
+
 test("foreground summary cannot advance beyond the safe desktop cursor", async () => {
   const client = browser();
   client.granted = true;

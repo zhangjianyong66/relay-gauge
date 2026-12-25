@@ -12,7 +12,6 @@
   const toasts = byId("notification-toasts");
   const endpoint = "/api/notifications";
   const titles = { success: "鹈鹕测试完成", error: "鹈鹕测试失败", timeout: "鹈鹕测试超时" };
-  const reasons = { first: "首次使用", expired: "检测过期", count: "请求量达标", recovery: "恢复检测", manual: "手动检测" };
   const views = ["pending", "exceptions", "all"];
   let view = "pending";
   let items = [];
@@ -95,7 +94,7 @@
     button.dataset.status = item.result === "fail" ? "error" : run.status;
     button.dataset.unread = String(!item.read);
     const details = [dateLabel(item.created_ms)];
-    if (reasons[item.event]) details.push(reasons[item.event]);
+    if (pelicanReasons[item.event]) details.push(pelicanReasons[item.event]);
     if (item.round === 2) details.push("再次提醒");
     if (Number.isFinite(item.duration_ms)) details.push("耗时 " + durationLabel(item.duration_ms));
     if (run.error) details.push(run.error);
@@ -234,7 +233,7 @@
   const message = byId("notification-settings-message");
   const channels = { browser: "浏览器桌面通知", feishu: "飞书通知" };
   const events = {
-    first: "首次使用", expired: "检测过期", count: "请求量达标", recovery: "恢复检测",
+    ...pelicanTriggers,
     auto_failed: "自动任务最终失败或超时", quality_paused: "因质量暂停转发", recovery_exhausted: "恢复额度耗尽",
     manual: "手动检测成功", manual_failed: "手动检测失败或超时",
   };

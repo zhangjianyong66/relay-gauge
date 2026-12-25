@@ -1,0 +1,10 @@
+{
+  "triggers": {
+    "first": "首次使用",
+    "expired": "检测过期",
+    "count": "请求量达标",
+    "recovery": "恢复检测",
+    "manual": "手动检测"
+  },
+  "exceptions": ["auto_failed", "quality_paused", "recovery_exhausted", "manual_failed"]
+}

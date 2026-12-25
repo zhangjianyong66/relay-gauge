@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,34 @@ import (
 
 const robotSubscription = `{"channel":"feishu","enabled":true,"events":["first","expired","count","recovery","auto_failed","quality_paused","recovery_exhausted"]}`
 const subscriptionsPath = "/api/notifications/subscriptions"
+
+func TestFeishuSubscriptionEvents(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/pelican-events.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events struct {
+		Triggers   map[string]string
+		Exceptions []string
+	}
+	if err := json.Unmarshal(data, &events); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(feishuReasons, events.Triggers) {
+		t.Error("Feishu trigger labels differ from the shared list")
+	}
+	for _, event := range events.Exceptions {
+		events.Triggers[event] = ""
+	}
+	if len(events.Triggers) != len(defaultNotificationEvents)+2 {
+		t.Fatal("unexpected number of subscription events")
+	}
+	for _, event := range append(defaultNotificationEvents, "manual", "manual_failed") {
+		if _, ok := events.Triggers[event]; !ok {
+			t.Errorf("missing subscription event %q", event)
+		}
+	}
+}
 
 func robotWork(t *testing.T, entry *store, group int, trigger, outcome string) int64 {
 	t.Helper()

@@ -136,9 +136,11 @@ function runTitle(run) {
   return `${run.station_name} · ${runGroupName(run)}`;
 }
 
+const pelicanTriggers = { first: "首次使用", expired: "检测过期", count: "请求量达标", recovery: "恢复检测" };
+const pelicanReasons = { ...pelicanTriggers, manual: "手动检测", time: "固定时间", requests: "请求次数" };
+
 function pelicanReasonLabel(reasons) {
-  const labels = { time: "固定时间", requests: "请求次数", first: "首次使用", expired: "有效期已过", count: "数量达标", recovery: "恢复检测" };
-  return (reasons ?? []).map(reason => labels[reason] ?? reason).join("、");
+  return (reasons ?? []).map(reason => pelicanReasons[reason] ?? reason).join("、");
 }
 
 function parseMultiplier(value) {

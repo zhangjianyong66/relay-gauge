@@ -1557,7 +1557,7 @@ test("waiting pelican demand shows merged reasons without blocking manual genera
   assert.equal(page.progress.hidden, false);
   assert.equal(page.progressSummary.textContent, "1 个组合待测");
   assert.equal(page.jobList.children.length, 1);
-  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*有效期已过.*数量达标/);
+  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*检测过期.*请求量达标/);
   assert.equal(page.openRow(primary).querySelector(".history-generate").disabled, false);
   await page.refresh([]);
   assert.equal(page.progress.hidden, true);
@@ -2065,6 +2065,12 @@ test("通知设置分别保存浏览器和飞书订阅", async () => {
   await settle();
   const form = node("notification-browser");
   const inputs = form.querySelectorAll("input");
+  const { triggers, exceptions } = require("../testdata/pelican-events.json");
+  assert.deepEqual(Array.from(inputs).slice(1).map(input => input.value).sort(), [...Object.keys(triggers), ...exceptions].sort());
+  for (const [event, label] of Object.entries(triggers)) {
+    assert.ok(form.textContent.includes(label));
+    assert.equal(context.pelicanReasonLabel([event]), label);
+  }
   assert.equal(inputs[0].checked, false);
   assert.equal(node("notification-feishu").querySelector("input").checked, true);
   inputs[0].checked = true;

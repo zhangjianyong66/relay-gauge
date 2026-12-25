@@ -24,6 +24,23 @@ type autoPelicanSettings struct {
 
 const maxAutoPelicanRetryCount = 10
 
+const (
+	maxPelicanValidity = 1440
+	invalidValidity    = "检测有效期必须为 5–1440 分钟。"
+	invalidCooldown    = "最小冷却时间须至少为 1 分钟且不能超过检测有效期。"
+)
+
+func validPelicanValidity(minutes int) bool {
+	return minutes >= 5 && minutes <= maxPelicanValidity
+}
+
+func validPelicanCooldown(minutes, validity int) bool {
+	if validity == 0 {
+		validity = maxPelicanValidity
+	}
+	return minutes >= 1 && minutes <= validity
+}
+
 const pelicanSettingsSQL = `SELECT a.enabled,r.request_threshold,r.retry_count,g.generation,p.validity_minutes,p.cooldown_minutes,
 	v.pass_slowdown,v.pending_limit,c.enabled FROM auto_pelican_settings a
 	JOIN auto_pelican_request_settings r ON r.id=1 JOIN auto_pelican_generations g ON g.id=1
@@ -72,11 +89,11 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	if settings.CooldownMinutes == 0 {
 		settings.CooldownMinutes = previous.CooldownMinutes
 	}
-	if settings.ValidityMinutes < 5 || settings.ValidityMinutes > 1440 {
-		return validationError("检测有效期必须为 5–1440 分钟。")
+	if !validPelicanValidity(settings.ValidityMinutes) {
+		return validationError(invalidValidity)
 	}
-	if settings.CooldownMinutes < 1 || settings.CooldownMinutes > settings.ValidityMinutes {
-		return validationError("最小冷却时间须至少为 1 分钟且不能超过检测有效期。")
+	if !validPelicanCooldown(settings.CooldownMinutes, settings.ValidityMinutes) {
+		return validationError(invalidCooldown)
 	}
 	if settings.ValidityMinutes != previous.ValidityMinutes || settings.CooldownMinutes != previous.CooldownMinutes {
 		if _, err := tx.ExecContext(ctx, `UPDATE pelican_trigger_settings SET validity_minutes=?, cooldown_minutes=? WHERE id=1`,
