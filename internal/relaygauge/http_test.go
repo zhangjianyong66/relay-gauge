@@ -353,6 +353,66 @@ func TestWebLoginBehindHTTPSReverseProxy(t *testing.T) {
 	}
 }
 
+func TestWebLoginFromLocalAndPublicOrigins(t *testing.T) {
+	handler := newTestHandler(t, nil, "test password", true)
+	for _, tc := range []struct {
+		name   string
+		url    string
+		origin string
+		secure bool
+	}{
+		{"local HTTP", "http://127.0.0.1:8769/api/login", "http://127.0.0.1:8769", false},
+		{"public HTTPS", "http://workbench.example/api/login", "https://workbench.example", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := newWebJSON(tc.url, `{"password":"test password"}`)
+			request.Header.Set("Origin", tc.origin)
+			cookie := webLoginCookie(t, callWeb(handler, request, nil))
+			if cookie.Secure != tc.secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+				t.Fatalf("login cookie = Secure:%t HttpOnly:%t SameSite:%d", cookie.Secure, cookie.HttpOnly, cookie.SameSite)
+			}
+
+			logoutURL := strings.TrimSuffix(tc.url, "/api/login") + "/api/logout"
+			logout := newWebJSON(logoutURL, `{}`)
+			logout.Header.Set("Origin", tc.origin)
+			cleared := webLoginCookie(t, callWeb(handler, logout, cookie))
+			if cleared.MaxAge >= 0 || cleared.Secure != tc.secure {
+				t.Fatalf("logout cookie = MaxAge:%d Secure:%t", cleared.MaxAge, cleared.Secure)
+			}
+		})
+	}
+}
+
+func TestLocalOriginAllowlistRejectsInvalidOrigins(t *testing.T) {
+	handler := newTestHandler(t, nil, "test password", true)
+	for _, origin := range []string{
+		"https://foreign.example",
+		"null",
+		"http://foreign.example",
+		"https://workbench.example/path",
+		"https://workbench.example?next=foreign.example",
+	} {
+		request := newWebJSON("/api/login", `{"password":"test password"}`)
+		request.Header.Set("Origin", origin)
+		if response := callWeb(handler, request, nil); response.Code != http.StatusForbidden {
+			t.Errorf("Origin %q = %d, want %d", origin, response.Code, http.StatusForbidden)
+		}
+	}
+
+	localOriginOnDifferentHost := newWebJSON("http://workbench.example/api/login", `{"password":"test password"}`)
+	localOriginOnDifferentHost.Header.Set("Origin", "http://127.0.0.1:8769")
+	if response := callWeb(handler, localOriginOnDifferentHost, nil); response.Code != http.StatusForbidden {
+		t.Fatalf("loopback Origin on a different Host = %d, want %d", response.Code, http.StatusForbidden)
+	}
+
+	multiple := newWebJSON("/api/login", `{"password":"test password"}`)
+	multiple.Header.Add("Origin", "http://127.0.0.1:8769")
+	multiple.Header.Add("Origin", "https://workbench.example")
+	if response := callWeb(handler, multiple, nil); response.Code != http.StatusForbidden {
+		t.Fatalf("multiple Origin headers = %d, want %d", response.Code, http.StatusForbidden)
+	}
+}
+
 func TestWebRejectsInvalidRequests(t *testing.T) {
 	handler := newTestHandler(t, nil, "test password", false)
 	for _, tc := range []struct {

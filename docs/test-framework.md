@@ -126,6 +126,8 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 GitHub Actions 只在目标为 `main` 的 Pull Request 上运行。PR 先检查分支是否包含最新 `main` 基线；过期时仍运行 `Security checks`，但跳过 `quick`、`full` 与 `browser_accept`，提示更新分支，更新产生的 `synchronize` 事件再运行完整检查。合并后的 `main` push 不再重复启动这套 CI，因为合并前的 PR 检查已经作为 `main` 的合并门禁完成。`Security checks` 验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。每次 Pull Request 的 CI job 结束后，若仓库 Actions secret `FEISHU_WEBHOOK_URL` 已配置，则向飞书自定义机器人发送分支新鲜度、各 job 结果和运行链接；过期 PR 标为等待更新，不误报为测试失败。来自 fork 的 PR 不会获得仓库 secret，因此跳过飞书通知；通知发送失败不改变 CI 结果。`Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL` 和 `PR source branch is reg` 都是 `main` 的必需检查。`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
+`PR source branch is reg` 独立使用 `pull_request_target`，只读取 PR 来源元数据，不检出或执行 PR 代码。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若来源检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径并修复策略，再编辑 PR 描述触发来源复查，无需重新推送或重跑完整回归。
+
 ### 测试成本与信号
 
 全量回归目前约 3 分钟，已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。

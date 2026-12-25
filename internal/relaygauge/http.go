@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -335,7 +336,8 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "请先输入访问密码。")
 		return
 	}
-	if !h.sameOrigin(r) {
+	requestSecure, validOrigin := h.requestSecurity(r)
+	if !validOrigin {
 		writeError(w, http.StatusForbidden, "请从本站页面提交。")
 		return
 	}
@@ -506,7 +508,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		result, err := h.relay.startRelaySync(input)
 		writeStoreResult(w, http.StatusAccepted, result, err)
 	case "/api/login":
-		h.login(w, r, data["password"])
+		h.login(w, r, data["password"], requestSecure)
 	case "/api/workspace/password":
 		h.updateWorkspacePassword(w, data)
 	case "/api/codex/relay-group", "/api/codex/key/issue", "/api/codex/key/reveal", "/api/codex/key/revoke":
@@ -515,7 +517,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		delete(h.sessions, token)
 		h.mu.Unlock()
-		h.setCookie(w, "", -1)
+		h.setCookie(w, "", -1, requestSecure)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case "/api/model-settings":
 		var model string
@@ -689,6 +691,26 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		}
 		id, err := fingerprints.startFingerprintRun(input.WorkID, input.SubmissionID)
 		writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+	case "/api/model-fingerprint/cancel":
+		var input struct {
+			WorkID int64 `json:"work_id"`
+			RunID  int64 `json:"run_id"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || len(data) != 2 || input.WorkID <= 0 || input.RunID <= 0 {
+			writeError(w, http.StatusBadRequest, "作品或运行编号无效。")
+			return
+		}
+		fingerprints, ok := h.store.(interface {
+			cancelFingerprintRun(int64, int64) error
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, map[string]bool{"cancelled": true}, fingerprints.cancelFingerprintRun(input.WorkID, input.RunID))
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget
@@ -802,19 +824,75 @@ func (h *benchmarkHandler) preview(w http.ResponseWriter, rawID string) {
 	writeBody(w, http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }
 
-func (h *benchmarkHandler) sameOrigin(r *http.Request) bool {
+func (h *benchmarkHandler) requestSecurity(r *http.Request) (bool, bool) {
 	origins := r.Header.Values("Origin")
 	if len(origins) == 0 {
-		return true
+		return h.secureCookie || r.TLS != nil, true
 	}
-	scheme := "http"
+	if len(origins) != 1 {
+		return false, false
+	}
+	origin, secure, ok := canonicalOrigin(origins[0])
+	if !ok {
+		return false, false
+	}
+	requestScheme := "http"
 	if r.TLS != nil || h.secureCookie {
-		scheme = "https"
+		requestScheme = "https"
 	}
-	return len(origins) == 1 && strings.EqualFold(origins[0], scheme+"://"+r.Host)
+	requestOrigin, _, validHost := canonicalOrigin(requestScheme + "://" + r.Host)
+	if !validHost {
+		return false, false
+	}
+	if origin == requestOrigin {
+		return secure, true
+	}
+	if secure {
+		return false, false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false, false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	address, err := netip.ParseAddr(host)
+	localOrigin, _, validLocalOrigin := canonicalOrigin("http://" + r.Host)
+	return false, err == nil && address.IsLoopback() && validLocalOrigin && origin == localOrigin
 }
 
-func (h *benchmarkHandler) login(w http.ResponseWriter, r *http.Request, rawPassword json.RawMessage) {
+func (h *benchmarkHandler) sameOrigin(r *http.Request) bool {
+	_, valid := h.requestSecurity(r)
+	return valid
+}
+
+func canonicalOrigin(raw string) (string, bool, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false, false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false, false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", false, false
+	}
+	port := parsed.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host, scheme == "https", true
+}
+
+func (h *benchmarkHandler) login(w http.ResponseWriter, r *http.Request, rawPassword json.RawMessage, secure bool) {
 	var password *string
 	if err := json.Unmarshal(rawPassword, &password); err != nil || password == nil {
 		writeError(w, http.StatusBadRequest, "请输入访问密码。")
@@ -836,7 +914,7 @@ func (h *benchmarkHandler) login(w http.ResponseWriter, r *http.Request, rawPass
 	}
 	switch status {
 	case http.StatusOK:
-		h.setCookie(w, h.createSession(), int(sessionLifetime/time.Second))
+		h.setCookie(w, h.createSession(), int(sessionLifetime/time.Second), secure)
 		writeJSON(w, status, map[string]bool{"ok": true})
 	case http.StatusTooManyRequests:
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow/time.Second)))
@@ -878,7 +956,7 @@ func (h *benchmarkHandler) active(token string) bool {
 	return ok
 }
 
-func (h *benchmarkHandler) setCookie(w http.ResponseWriter, token string, age int) {
+func (h *benchmarkHandler) setCookie(w http.ResponseWriter, token string, age int, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,
@@ -886,7 +964,7 @@ func (h *benchmarkHandler) setCookie(w http.ResponseWriter, token string, age in
 		MaxAge:   age,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   h.secureCookie,
+		Secure:   secure,
 	})
 }
 

@@ -15,15 +15,15 @@ import (
 
 var errInvalidResponse = errors.New("invalid fingerprint response")
 
-func PackageCandidates(dir string) ([]string, bool, error) {
-	return readPackageContract(dir)
-}
-
 type Client struct {
 	Executable    string
 	PackageDir    string
 	PackageDigest string
 	Timeout       time.Duration
+}
+
+func PackageCandidates(packageDir string) ([]string, bool, error) {
+	return readPackageContract(packageDir)
 }
 
 func (client Client) Score(ctx context.Context, input Input) (Response, error) {
