@@ -50,6 +50,11 @@ func (s *store) saveNotificationSubscription(channel string, sub notificationSub
 		return err
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if channel == "feishu" {
+			if err := prepareFeishuSubscription(ctx, tx, sub.Enabled); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO notification_subscriptions(channel,enabled,events_json) VALUES (?,?,?)
 			ON DUPLICATE KEY UPDATE enabled=?, events_json=?`, channel, sub.Enabled, events, sub.Enabled, events)
 		return err

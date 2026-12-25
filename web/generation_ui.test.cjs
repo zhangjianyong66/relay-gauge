@@ -1858,6 +1858,36 @@ test("铃铛分类保留已读异常和历史，评审后跨组合继续，不�
   assert.match(node("preview-review-message").textContent, /没有更多待评审作品/);
 });
 
+test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
+  const { node, context } = await generationPage();
+  const posts = [];
+  context.fetch = async (path, options) => {
+    if (options.body) posts.push([path, JSON.parse(options.body)]);
+    return Response.json({ configured: posts.length > 0, signed: posts.length > 0,
+      origin: "https://workspace.example.test", last_ms: posts.length === 2 ? Date.now() : 0,
+      last_result: posts.length === 2 ? "测试失败：连接飞书超时。" : "" });
+  };
+  assert.match(indexSource, /src="\/feishu.js"/);
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  assert.equal(node("feishu-test").disabled, true);
+  node("feishu-webhook").value = "fixture-address";
+  node("feishu-secret").value = "fixture-signature";
+  node("feishu-robot").dispatchEvent(new Event("submit"));
+  await settle();
+  assert.equal(node("feishu-webhook").value, "");
+  assert.equal(node("feishu-secret").value, "");
+  assert.match(node("feishu-secret").placeholder, /已设置/);
+  node("feishu-test").click();
+  await settle();
+  assert.match(node("feishu-result").textContent, /超时/);
+  assert.deepEqual(posts, [
+    ["/api/notifications/feishu", { webhook: "fixture-address", secret: "fixture-signature" }],
+    ["/api/notifications/feishu/test", {}],
+  ]);
+});
+
 test("通知设置分别保存浏览器和飞书订阅", async () => {
   const { node, context } = await generationPage();
   const saved = [];
