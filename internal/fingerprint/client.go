@@ -91,13 +91,13 @@ func (client Client) Score(ctx context.Context, input Input) (Response, error) {
 	command := exec.CommandContext(ctx, executable, "fingerprint-score")
 	command.Env = AllowedEnvironment(client.PackageDir, client.PackageDigest)
 	command.Stdin = bytes.NewReader(request)
-	output := &limitedBuffer{limit: MaxOutputBytes}
+	output := &limitedBuffer{limit: MaxOutputBytes, cancel: cancel}
 	command.Stdout = output
 	command.Stderr = io.Discard
-	if err := command.Run(); err != nil {
+	if err := command.Run(); err != nil || ctx.Err() != nil {
 		return Response{}, errScoringFailed
 	}
-	response, err := decodeResponse(output.Bytes())
+	response, err := decodeResponse(output.data.Bytes())
 	if err != nil || response.PackageID != input.PackageID || response.ProtocolVersion != ProtocolVersion {
 		return Response{}, errInvalidResponse
 	}
@@ -129,12 +129,17 @@ func validateResponse(response Response, candidateIDs []string, allowUncalibrate
 		return errInvalidResponse
 	}
 	if response.Status == statusFailed {
-		if response.ErrorCode == "" || len(response.Candidates) != 0 || response.ValidAnswerCount != 0 || len(response.Diagnostics) != 0 {
+		switch response.ErrorCode {
+		case "invalid_protocol", "invalid_package", "scoring_failed", "unexpected_decision":
+		default:
+			return errInvalidResponse
+		}
+		if len(response.Candidates) != 0 || response.ValidAnswerCount != 0 || len(response.Diagnostics) != 0 || response.Probability != nil || response.ProbabilityStatus != "" {
 			return errInvalidResponse
 		}
 		return nil
 	}
-	if response.ValidAnswerCount < 0 || response.ValidAnswerCount > ExpectedAnswers || len(response.Diagnostics) != ExpectedAnswers {
+	if response.ErrorCode != "" || response.ValidAnswerCount < 0 || response.ValidAnswerCount > ExpectedAnswers || len(response.Diagnostics) != ExpectedAnswers {
 		return errInvalidResponse
 	}
 	if response.Status != statusScored && len(response.Candidates) != 0 {
@@ -153,15 +158,15 @@ func validateResponse(response Response, candidateIDs []string, allowUncalibrate
 }
 
 type limitedBuffer struct {
-	bytes.Buffer
-	limit int
-	over  bool
+	data   bytes.Buffer
+	limit  int
+	cancel context.CancelFunc
 }
 
 func (buffer *limitedBuffer) Write(data []byte) (int, error) {
-	if buffer.Len()+len(data) > buffer.limit {
-		buffer.over = true
+	if buffer.data.Len()+len(data) > buffer.limit {
+		buffer.cancel()
 		return 0, io.ErrShortBuffer
 	}
-	return buffer.Buffer.Write(data)
+	return buffer.data.Write(data)
 }
