@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,6 +98,19 @@ func TestFingerprintReleaseRequiresIndependentApprovalMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseRequest(t, owner, releaseAction(pkg), 400)
+}
+
+func runTestFingerprintScore() {
+	dir, digest := fingerprint.ParseEnvironment(os.Environ())
+	os.Clearenv()
+	if _, err := os.Stat(dir + ".fault"); err == nil {
+		const python = "/usr/bin/python3"
+		_ = syscall.Exec(python, []string{python, "-I", "-c", fingerprinttest.ScorerScript, "fingerprint-score"}, fingerprint.AllowedEnvironment(dir, digest))
+		os.Exit(1)
+	}
+	if fingerprint.FingerprintScoreCommand(context.Background(), os.Stdin, os.Stdout, []string{dir, digest}) != nil {
+		os.Exit(1)
+	}
 }
 
 func runTestFingerprintVerify() {
