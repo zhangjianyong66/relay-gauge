@@ -25,7 +25,7 @@ func updatePelicanBackoff(ctx context.Context, tx *sql.Tx, runID int64, outcome 
 func pelicanInBackoff(ctx context.Context, tx *sql.Tx, target detectionTarget) (bool, error) {
 	var blocked bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pelican_backoffs
-		WHERE station_id=? AND group_id=? AND model_digest=UNHEX(SHA2(?,256)) AND retry_at>UTC_TIMESTAMP(3))`,
+		WHERE station_id=? AND group_id=? AND model_digest=UNHEX(SHA2(?,256)) AND retry_at>UTC_TIMESTAMP(3) FOR UPDATE)`,
 		target.StationID, target.GroupID, target.Model).Scan(&blocked)
 	return blocked, err
 }

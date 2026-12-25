@@ -104,6 +104,7 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 	// Hash the ID so even legacy IDs fit MySQL's 64-character lock name limit.
 	digest := sha256.Sum256([]byte(record.ID))
 	lock := codexRequestLockPrefix + hex.EncodeToString(digest[:20])
+	target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
 	var autoDue bool
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		var acquired bool
@@ -119,7 +120,7 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 				if err != nil || changed == 0 {
 					return err
 				}
-				autoDue, err = countAutoPelicanRequest(ctx, tx, record.ID)
+				autoDue, err = countAutoPelicanRequest(ctx, tx, record.ID, target)
 				return err
 			}
 			if err != nil || !inserted || record.Status != "running" {
@@ -145,7 +146,7 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		return err
 	})
 	if err == nil && record.CodexCLI && record.Status == "running" && record.StationID > 0 && record.GroupID > 0 && isGPTModel(record.Model) {
-		return s.pelicanChannelSelected(detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model})
+		return s.pelicanChannelSelected(target)
 	}
 	if err == nil && !record.FinishedAt.IsZero() {
 		s.wakeCodexBilling()

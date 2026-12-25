@@ -13,6 +13,7 @@ const pelicanProgressSchema = `CREATE TABLE IF NOT EXISTS pelican_progress (
 	model_key BINARY(32) GENERATED ALWAYS AS (UNHEX(SHA2(model,256))) STORED,
 	last_success_ms BIGINT NOT NULL DEFAULT 0,
 	request_count BIGINT UNSIGNED NOT NULL DEFAULT 0,
+	snapshot_count BIGINT UNSIGNED NOT NULL DEFAULT 0,
 	UNIQUE KEY pelican_combination (station_id,group_id,model_key)
 ) ENGINE=InnoDB`
 
@@ -36,8 +37,26 @@ func recordPelicanSuccess(ctx context.Context, tx *sql.Tx, runID int64) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO pelican_progress(station_id,group_id,model,last_success_ms)
 		SELECT r.station_id,g.group_id,r.model,CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)
 		FROM runs r JOIN run_groups g ON g.run_id=r.id WHERE r.id=?
-		ON DUPLICATE KEY UPDATE last_success_ms=CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)`, runID)
+		ON DUPLICATE KEY UPDATE last_success_ms=CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),
+		request_count=request_count-snapshot_count, snapshot_count=0`, runID)
 	return err
+}
+
+func pelicanTriggerReasons(ctx context.Context, tx *sql.Tx, target detectionTarget, settings autoPelicanSettings) ([]string, error) {
+	progress, nowMS, err := loadPelicanProgress(ctx, tx, target)
+	if err != nil {
+		return nil, err
+	}
+	var reasons []string
+	if progress.LastSuccessMS == 0 {
+		reasons = append(reasons, "first")
+	} else if nowMS-progress.LastSuccessMS >= int64(settings.ValidityMinutes)*time.Minute.Milliseconds() {
+		reasons = append(reasons, "expired")
+	}
+	if pelicanCountDue(settings, progress, nowMS) {
+		reasons = append(reasons, "count")
+	}
+	return reasons, nil
 }
 
 func (s *store) pelicanChannelSelected(target detectionTarget) error {
@@ -50,19 +69,17 @@ func (s *store) pelicanChannelSelected(target detectionTarget) error {
 		if err != nil || !settings.Enabled || settings.Mode != autoPelicanModeCombined {
 			return err
 		}
-		progress, nowMS, err := loadPelicanProgress(ctx, tx, target)
+		reasons, err := pelicanTriggerReasons(ctx, tx, target, settings)
 		if err != nil {
 			return err
 		}
-		reason := "first"
-		if progress.LastSuccessMS != 0 {
-			if nowMS-progress.LastSuccessMS < int64(settings.ValidityMinutes)*time.Minute.Milliseconds() {
-				return nil
+		for _, reason := range reasons {
+			if err := mergePelicanDemand(ctx, tx, target, reason); err != nil {
+				return err
 			}
-			reason = "expired"
 		}
-		due = true
-		return mergePelicanDemand(ctx, tx, target, reason)
+		due = len(reasons) > 0
+		return nil
 	})
 	if err == nil && due {
 		s.wakeScheduler()

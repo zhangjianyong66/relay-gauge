@@ -130,10 +130,19 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	return err
 }
 
-func countAutoPelicanRequest(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
-	settings, err := lockAutoPelican(ctx, tx)
-	if err != nil || !settings.Enabled || settings.Mode != autoPelicanModeRequests {
+func countAutoPelicanRequest(ctx context.Context, tx *sql.Tx, requestID string, target detectionTarget) (bool, error) {
+	if err := lockGenerationScheduler(ctx, tx); err != nil {
 		return false, err
+	}
+	settings, err := lockAutoPelican(ctx, tx)
+	if err != nil || !settings.Enabled {
+		return false, err
+	}
+	if settings.Mode == autoPelicanModeCombined {
+		return countPelicanSuccess(ctx, tx, target, settings)
+	}
+	if settings.Mode != autoPelicanModeRequests {
+		return false, nil
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO auto_pelican_counted_requests (request_id) VALUES (?)", requestID); err != nil {
 		return false, err

@@ -6,6 +6,11 @@ import (
 )
 
 func startPelicanRun(ctx context.Context, tx *sql.Tx, runID int64) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE runs r JOIN run_groups g ON g.run_id=r.id
+		JOIN pelican_progress p ON p.station_id=r.station_id AND p.group_id=g.group_id AND p.model_key=UNHEX(SHA2(r.model,256))
+		SET p.snapshot_count=p.request_count WHERE r.id=?`, runID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE pelican_demand_details d JOIN auto_pelican_targets a ON a.id=d.target_id
 		SET d.run_id=a.run_id WHERE a.run_id=?`, runID); err != nil {
 		return err
