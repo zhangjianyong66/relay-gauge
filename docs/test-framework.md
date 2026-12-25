@@ -45,12 +45,20 @@
 
 入口按以下顺序工作。
 
-1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。
+1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。按实际计划[协调重型回归](test-environment.md#重型回归协调)，取得名额后复核版本和选测。
 2. 按选中内容[预检依赖](test-environment.md#环境预检)。失败或指定 `--preflight` 时止于此。否则运行编排器回归，再按范围检查脚本语法、执行 Python 专项和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
 3. 按需创建并核验私有临时 MySQL。`full`、`disk` 和全仓 `affected` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
 4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
 6. 任一检查失败时返回非零状态。
+
+### 跨工作树协调与专项证据
+
+`scripts/test_manifest.py` 的 `heavy_run` 同时供调度和正式核验使用。`scripts/runner_coordination.py` 在 Git 公共目录使用 `relaygauge-heavy.slot` 的 POSIX 进程锁（普通独占、并行验证共享），不传给预检子进程。`relaygauge-heavy` 目录锁只串行化登记；每轮另锁 `<运行编号>.lock` 描述，区分活跃和遗留记录。只清除本轮可确认归属的描述。已解锁的旧描述触发警告，不证明资源已清理。显式等待用单调时钟计时，轮询提交；获准后复核版本、改动文件状态、基线和选测，执行环境只在获准后探测。不能保证捕捉两次检查之间已恢复的瞬时变化。
+
+报告的 `coordination.status` 区分 `not_required`、`acquired`、`busy`、`timeout`、`changed`、`interrupted`（等待中断）和 `error`。`wait_seconds` 是协调耗时；`previous_cleanup_unverified` 是前轮清理警告，与本轮 `cleanup` 分开。`parallel_verification` 标记隔离验证，不是 Go 并行度。正式核验要求与复算范围一致的正常协调证据，缺失不放行。
+
+**#375 专项**：`python3 -B scripts/test_run_tests.py CoordinationTests` 经统一入口在临时 Git 仓库创建五个真实关联工作树，以受控进程和合成工具验证。五轮混合 `full`、`disk` 竞争，仅一轮进入负载，另四轮在预检前拒绝。另测跨模式冲突、局部 MySQL 和独立仓库放行、等待超时与中断、同树换提交、改动与依赖变化；模拟实例停机期间仍拒绝其他重型任务，中断返回 130，目录已清除，后续两轮各自执行。强杀后下一轮能进入且警告，原子进程由测试方回收；异常锁、丢失描述均拒绝，遗留描述不致死锁。两轮显式并行验证单独运行，与普通任务互斥。协调器及独立自测均属 `FULL_RUNNER_PATHS`，编排器校验必需用例。以上不代表真实重型回归、MySQL 或浏览器验收通过。
 
 ### 正式证据契约
 

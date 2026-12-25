@@ -18,6 +18,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from check_mysql_faults import REQUIRED_SELF_TESTS
+from test_runner_coordination import CoordinationTests
 import run_tests
 import test_manifest
 import db_traffic
@@ -636,7 +637,7 @@ class DeliverySelectionTests(unittest.TestCase):
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
                      "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
-                     "runner_preflight.py", "runner_evidence.py"):
+                     "runner_preflight.py", "runner_evidence.py", "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
@@ -839,6 +840,8 @@ printf '%s\\n' '{data}' ''')
         self.assertEqual(result.returncode, 0, result.stdout)
         phases = dict(create_database=0.01, drop_database=0.02, drop_user=0.01)
         report.update(mode="full", cleanup="pass", mysql_storage="磁盘", mysql_identity="pass", mysql_inventory="pass",
+                      coordination=dict(status="acquired", parallel_verification=False, wait_seconds=0,
+                                        previous_cleanup_unverified=False),
                       phases=phases, create_table_seconds=0.0, mysql_faults=["initialize", "running", "guard"],
                       mysql_fault_cleanup="pass")
         report["tests"]["relaygauge/internal/relaygauge/" + name]["phases"] = phases
@@ -864,6 +867,14 @@ printf '%s\\n' '{data}' ''')
                        dict(mysql_fault_evidence=[]), dict(mysql_fault_cleanup="unverified"), dict(mysql_storage="unknown"),
                        dict(phases={}), dict(phases=dict(report["phases"], create_database=0))):
             self.verify(dict(report, **change), "HEAD", code=1)
+
+    def test_formal_requires_normal_heavy_coordination(self):
+        report = self.mysql_report()
+        self.verify(report, "HEAD")
+        for change in (dict(status="not_required"), dict(parallel_verification=True), dict(wait_seconds=-1)):
+            self.verify(dict(report, coordination=dict(report["coordination"], **change)), "HEAD", code=1)
+        del report["coordination"]
+        self.verify(report, "HEAD", code=2)
 
     def test_browser_requires_both_executed_scenarios_and_versions(self):
         report = self.mysql_report()
@@ -1192,6 +1203,7 @@ version) echo 'go version go1.25.7 linux/amd64';;
 
     def test_traffic_rejects_non_commit_before_mysql(self):
         self.mysql_tools()
+        self.commit()
         result, report = self.reported("db-traffic", "--baseline", self.base)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("orchestrator_passed", report)
@@ -1284,6 +1296,7 @@ class sync_playwright:
 
     def test_browser_launch_fails_before_business_tests_or_mysql(self):
         self.browser_fixture()
+        self.commit()
         (self.repo / ".git/unavailable").touch()
         self.assertTrue(self.preview()["accept"])
         profile = self.repo / ".git/profile"
