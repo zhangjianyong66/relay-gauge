@@ -16,7 +16,7 @@ HEADER = '#!/usr/bin/env bash\nset -euo pipefail\n'
 RUNNER = (HEADER + 'export PATH="$PATH:$HOME/.local/bin"\n'
           'exec python3 -I "$(dirname -- "$0")/check_sensitive.py" "$@"\n')
 SCANNER = ROOT / 'scripts/check_sensitive.py'
-SCANNER_SHA256 = '04216cc9539bfb91e533d42c5e99ac30b3bfed8ebda57ec2240811428d7ad1de'
+SCANNER_SHA256 = '47d730325822165070ce192a888a19d5301ee865fa0545d2ee35c6653e60a031'
 HOOKS = {
     'pre-commit': HEADER + 'exec ./scripts/check-sensitive.sh staged\n',
     'commit-msg': HEADER + 'exec ./scripts/check-sensitive.sh message "$1"\n',
@@ -196,6 +196,13 @@ def private_status(scanner):
     return 'legacy-inactive' if values('modelcheck.sensitivePatterns') else 'disabled'
 
 
+def load_scanner():
+    if (SCANNER.is_symlink() or not SCANNER.is_file() or
+            hashlib.sha256(SCANNER.read_bytes()).hexdigest() != SCANNER_SHA256):
+        return None
+    return runpy.run_path(str(SCANNER))
+
+
 def check_components():
     runtime = all(shutil.which(name) for name in ('/usr/bin/env', 'bash', 'dirname', 'python3'))
     yield 'runtime', 'ok' if runtime else 'missing'
@@ -203,12 +210,11 @@ def check_components():
         path = Path(git('rev-parse', '--git-path', f'hooks/{hook}'))
         yield hook, script_status(path, expected)
     yield 'runner', script_status(ROOT / 'scripts/check-sensitive.sh', RUNNER)
-    if (SCANNER.is_symlink() or not SCANNER.is_file() or
-            hashlib.sha256(SCANNER.read_bytes()).hexdigest() != SCANNER_SHA256):
+    scanner = load_scanner()
+    if not scanner:
         yield 'scanner', 'unexpected'
         return
     yield 'scanner', 'ok'
-    scanner = runpy.run_path(str(SCANNER))
     tool = tool_status()
     yield 'gitleaks', tool
     yield 'public', public_status(scanner, tool)

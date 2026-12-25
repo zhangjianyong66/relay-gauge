@@ -33,7 +33,10 @@ def private_rules():
         if error.returncode == 1:
             return []  # Public checkout, no private list configured.
         raise
-    path = Path(name)
+    return read_private_rules(Path(name))
+
+
+def read_private_rules(path):
     info = path.lstat()
     if (not path.is_absolute() or path.resolve().is_relative_to(ROOT) or
             not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or

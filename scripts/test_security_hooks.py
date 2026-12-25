@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCTOR = 'scripts/security_hooks.py'
 
 
-class HookTests(unittest.TestCase):
+class HookFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -50,6 +50,8 @@ class HookTests(unittest.TestCase):
         for value in expected:
             self.assertIn(value, result.stdout)
 
+
+class HookTests(HookFixture):
     def test_checkout_without_installation(self):
         self.diagnose('owner=none', 'config=not-installed', '安装')
 

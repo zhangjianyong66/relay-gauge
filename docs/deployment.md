@@ -30,6 +30,19 @@
 
 诊断是当前环境的快照，不替代实际提交拦截测试。变更钩子或扫描器时同步复核诊断中的入口模板和 `SCANNER_SHA256`。使用已安装的指定版本 Gitleaks，运行 `python3 -I scripts/test_security_hooks.py` 在临时仓库验证多工作树隔离、历史配置、异常分类和只读性。
 
+### 预览与修复旧安全钩子
+
+仅处理改名前安装脚本留下的完整配置：当前工作树的精确 `includeIf` 条件、旧文件和字段均符合安装格式，诊断为 `owner=legacy config=legacy`，模式可证实。**仅剩失效引用或同名文件不能证明原模式**；文件缺失、来源不明、自定义钩子、目标已存在、其他工作树引用同一目标或组件异常时停止。先从可信备份核实并恢复原记录，不要猜测模式或直接重装。
+
+1. 暂停相关工作树的提交和配置编辑。用普通用户在目标工作树根目录运行 `python3 -I scripts/security_hooks.py`。私有模式须在仓库外保留旧规则，并由本人先将等效副本放在新配置目录：`${XDG_CONFIG_HOME:-$HOME/.config}` 下的 `modelcheck` 和 `relaygauge` 子目录中各有一份 `sensitive-patterns.json`，两份都满足上述安全要求且解析后的规则顺序和内容一致。修复不复制、改写或删除规则。
+2. 运行 `python3 -I scripts/repair_security_hooks.py preview`。只读核对原模式、影响范围和 `plan=` 后的摘要。若模式不符，请停止。不要公开摘要、配置或备份。
+3. **只有明确授权本次变更后**，在同一环境运行 `python3 -I scripts/repair_security_hooks.py apply <预览摘要>`（用摘要替换整个占位符）。持有共享配置和新旧文件的 Git 锁后再次检查。只新建本工作树的 `relaygauge-security.config`，替换对应条件引用、移除旧文件并复诊；不修改全局配置、其他工作树的登记或钩子脚本。遇到锁冲突或预览失效时不要删锁，核实原因后重新预览。
+4. 退出 **0** 表示预览成功、修复并通过复诊，或已健康无需操作；**1** 表示拒绝，**2** 表示用法或执行失败。修复后再次诊断，确认 `config=active` 且原模式不变，私有模式须有 `private=ok`。重复执行不会再写入。
+
+变更前在仓库外的个人主目录新建 `.relaygauge-hooks-*` 私有目录（0700），保留 `config` 和 `modelcheck-security.config` 原文（0600）。共享配置可能包含其他私有设置，禁止上传。修复或复诊失败会尝试仅撤销本次写入；若提示未恢复、临时文件残留或进程意外中断，停止提交，核对最近备份和现场。先确认旧文件及其原权限，再逐项核对当前工作树的条件引用和新文件，**不要用整份旧 `config` 覆盖并发改动**。确认无冲突后人工恢复并重新诊断。
+
+验证实际提交拦截用 `python3 -I -B scripts/test_security_hooks_repair.py`，仅在临时仓库用合成数据测试双钩子、正常提交、并发冲突与失败回滚；不要在日常仓库试提交违规样本。
+
 ### 扫描范围
 
 | 命令 | 范围 |
@@ -58,7 +71,7 @@ RelayGauge 的部署服务名、程序名、默认配置目录、环境变量和
 
 复用既有数据库前，应先停止旧入口并备份数据库及私有凭据。用新程序和原 `mysql.json`、原主密钥运行 `-init-db-identity`，该操作会验证可读取的历史密文后登记新身份表；不得清除旧表或更换主密钥来绕过验证。新入口通过 `-check-db` 后再单独安排服务切换。
 
-使用本机私有敏感信息规则的维护者，应在升级钩子前自行复核现有规则是否仍生效。只读诊断会识别旧 `modelcheck-security.config` 引用和 `modelcheck.sensitivePatterns` 键，不迁移或删除旧设置；当前扫描器不会加载旧键。确认归属和原模式后，在自己的 Git 配置中把设置迁移至 `relaygauge.sensitivePatterns`、把私有规则文件移到新配置目录。重新诊断并确认 `./scripts/check-sensitive.sh working` 的输出显示私有规则已加载。
+当前扫描器不会加载旧 `modelcheck.sensitivePatterns` 键。使用本机私有规则的维护者应先保留旧文件，按[预览与修复旧安全钩子](#预览与修复旧安全钩子)核实归属和原模式，再迁移至 `relaygauge.sensitivePatterns`。重新诊断并确认 `./scripts/check-sensitive.sh working` 的输出显示私有规则已加载。
 
 ## 使用部署脚本
 
