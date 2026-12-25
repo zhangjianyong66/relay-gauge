@@ -184,6 +184,13 @@ func TestPelicanDemandConcurrentReasonsMySQL(t *testing.T) {
 	close(release)
 	runs := waitRequestRetryResults(t, second, map[string]string{"gpt-5": "success"})
 	reasons := runs[0].PelicanReasons
+	page, err := second.notificationFeed(0, 0, "pending")
+	if err != nil || len(page.Items) != 1 || len(reasons) == 0 {
+		t.Fatalf("expected one pending review with trigger reasons: %v", err)
+	}
+	if event := page.Items[0].Event; event != reasons[0] {
+		t.Fatalf("review event = %q, want original trigger %q", event, reasons[0])
+	}
 	slices.Sort(reasons)
 	if !slices.Equal(reasons, []string{"count", "expired", "recovery"}) || calls.Load() != 1 {
 		t.Fatalf("reasons=%v calls=%d", reasons, calls.Load())

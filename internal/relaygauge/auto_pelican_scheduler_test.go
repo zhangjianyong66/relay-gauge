@@ -131,6 +131,9 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 							t.Fatal("expected one notification matching the final run status")
 						}
 					}
+					if !scenario.manual && scenario.wantStatus == "success" && page.Items[0].Event != "automatic" {
+						t.Fatal("legacy time mode should not imply a specific notification trigger")
+					}
 					return
 				}
 				if time.Now().After(deadline) {

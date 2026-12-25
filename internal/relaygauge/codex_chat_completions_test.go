@@ -197,7 +197,7 @@ func TestCodexChatCompletionsMySQL(t *testing.T) {
 			{"wrong client key", "wrong", valid, "invalid_api_key", http.StatusUnauthorized, false},
 			{"missing model", clientKey, `{"messages":[{"role":"user","content":"reply"}]}`, "invalid_request", http.StatusBadRequest, false},
 			{"unconfigured model", clientKey, requestBody("gpt-5-unconfigured", "reply", false), "model_not_configured", http.StatusServiceUnavailable, false},
-			{"unavailable group", clientKey, requestBody(streamModel, "stream", true), "model_route_unavailable", http.StatusServiceUnavailable, false},
+			{"unavailable group", clientKey, requestBody(streamModel, "stream", true), "relay_unavailable", http.StatusServiceUnavailable, false},
 			{"upstream HTTP error", clientKey, requestBody(textModel, "rate limit", false), "upstream_error", http.StatusTooManyRequests, true},
 			{"upstream 5xx error", clientKey, requestBody(textModel, "server error", false), "upstream_error", http.StatusServiceUnavailable, true},
 			{"invalid upstream response type", clientKey, requestBody(textModel, "bad response", false), "upstream_error", http.StatusBadGateway, true},

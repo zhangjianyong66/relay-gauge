@@ -3,16 +3,17 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"maps"
 	"slices"
-	"time"
 )
 
 type responsesRoute struct {
-	Model    string                `json:"model"`
-	GroupID  int64                 `json:"group_id"`
-	Channels []responsesRouteGroup `json:"channels,omitempty"`
+	Model           string                `json:"model"`
+	GroupID         int64                 `json:"group_id"`
+	Channels        []responsesRouteGroup `json:"channels,omitempty"`
+	QualityStatus   string                `json:"quality_status"`
+	StrictPaused    bool                  `json:"strict_paused"`
+	SelectedGroupID int64                 `json:"selected_group_id,omitempty"`
 }
 
 type responsesRouteGroup struct {
@@ -22,22 +23,39 @@ type responsesRouteGroup struct {
 	StationName  string `json:"station_name"`
 	GroupName    string `json:"group_name"`
 	Status       string `json:"status"`
+	Judgment     string `json:"judgment,omitempty"`
+	judgedRunID  int64
 	FreezeReason string `json:"freeze_reason,omitempty"`
 	FrozenUntil  string `json:"frozen_until,omitempty"`
 }
 
 func (s *store) listResponsesRoutes() ([]responsesRoute, error) {
+	items, _, err := s.codexRouteOverview()
+	return items, err
+}
+
+func (s *store) codexRouteOverview() ([]responsesRoute, codexQualitySettings, error) {
 	items := make([]responsesRoute, 0)
-	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+	var quality codexQualitySettings
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		quality, err = readCodexQuality(ctx, tx)
+		if err != nil {
+			return err
+		}
 		var data []byte
-		err := conn.QueryRowContext(ctx, "SELECT routes_json FROM codex_model_routes WHERE id = 1").Scan(&data)
+		err = tx.QueryRowContext(ctx, "SELECT routes_json FROM codex_model_routes WHERE id = 1").Scan(&data)
 		if err == sql.ErrNoRows {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		channels, err := loadCodexRouteChannels(ctx, conn, data)
+		channels, err := loadCodexRouteChannels(ctx, tx, data)
+		if err != nil || len(channels) == 0 {
+			return err
+		}
+		judgments, err := routeJudgments(ctx, tx, "")
 		if err != nil {
 			return err
 		}
@@ -48,34 +66,19 @@ func (s *store) listResponsesRoutes() ([]responsesRoute, error) {
 				continue
 			}
 			item := responsesRoute{Model: model, GroupID: list[0]}
-			for position, groupID := range list {
-				var channel responsesRouteGroup
-				var frozenUntil sql.NullTime
-				err := conn.QueryRowContext(ctx, `SELECT g.id, s.id, s.name, g.name,
-					COALESCE(h.frozen_until, NULL), COALESCE(h.freeze_reason, '')
-					FROM station_groups g JOIN stations s ON s.id=g.station_id
-					LEFT JOIN codex_model_route_health h ON h.model=? AND h.group_id=g.id
-					WHERE g.id=?`, model, groupID).Scan(&channel.GroupID, &channel.StationID,
-					&channel.StationName, &channel.GroupName, &frozenUntil, &channel.FreezeReason)
-				if errors.Is(err, sql.ErrNoRows) {
-					channel.GroupID = groupID
-				} else if err != nil {
-					return err
-				}
-				channel.Position = position + 1
-				if frozenUntil.Valid && frozenUntil.Time.After(time.Now().UTC()) {
-					channel.Status = "frozen"
-					channel.FrozenUntil = frozenUntil.Time.UTC().Format(time.RFC3339Nano)
-				} else {
-					channel.Status = "available"
-				}
-				item.Channels = append(item.Channels, channel)
+			item.Channels, err = s.routeCandidates(ctx, tx, model, list, judgments)
+			if err != nil {
+				return err
 			}
+			choice, status := chooseCodexRoute(item.Channels, quality.Policy)
+			_, strictStatus := chooseCodexRoute(item.Channels, qualityStrict)
+			item.QualityStatus, item.SelectedGroupID = status, choice.GroupID
+			item.StrictPaused = strictStatus == "paused"
 			items = append(items, item)
 		}
 		return nil
 	})
-	return items, err
+	return items, quality, err
 }
 
 func (s *store) deleteResponsesRoute(model string) error {
