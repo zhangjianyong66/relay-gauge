@@ -15,15 +15,15 @@ func startPelicanRun(ctx context.Context, tx *sql.Tx, runID int64) error {
 }
 
 func finishPelicanRun(ctx context.Context, tx *sql.Tx, runID int64, outcome string) error {
-	if err := updatePelicanBackoff(ctx, tx, runID, outcome); err != nil {
-		return err
-	}
 	_, err := tx.ExecContext(ctx, `DELETE demand,detail FROM runs r JOIN run_groups g ON g.run_id=r.id
 		JOIN auto_pelican_targets demand ON demand.station_id=r.station_id AND demand.group_id=g.group_id
 		AND BINARY demand.model=BINARY r.model
 		LEFT JOIN pelican_demand_details detail ON detail.target_id=demand.id AND detail.run_id IS NULL
 		WHERE r.id=? AND (demand.run_id=r.id OR (demand.run_id IS NULL AND ?='success'))`, runID, outcome)
-	return err
+	if err != nil {
+		return err
+	}
+	return updatePelicanBackoff(ctx, tx, runID, outcome)
 }
 
 func finishInterruptedPelicanRuns(ctx context.Context, tx *sql.Tx, instance string) error {

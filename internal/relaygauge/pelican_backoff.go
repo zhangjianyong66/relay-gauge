@@ -13,8 +13,9 @@ func updatePelicanBackoff(ctx context.Context, tx *sql.Tx, runID int64, outcome 
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO pelican_backoffs(station_id,group_id,model_digest,failures,retry_at)
-		SELECT station_id,group_id,UNHEX(SHA2(model,256)),1,UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE
-		FROM auto_pelican_targets WHERE run_id=?
+		SELECT r.station_id,g.group_id,UNHEX(SHA2(r.model,256)),1,UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE
+		FROM runs r JOIN run_groups g ON g.run_id=r.id JOIN run_request_details d ON d.run_id=r.id
+		WHERE r.id=? AND d.automatic=1
 		ON DUPLICATE KEY UPDATE retry_at=TIMESTAMPADD(MINUTE,
 			CASE failures WHEN 1 THEN 15 WHEN 2 THEN 30 ELSE 60 END, UTC_TIMESTAMP(3)),
 			failures=failures+1`, runID)
