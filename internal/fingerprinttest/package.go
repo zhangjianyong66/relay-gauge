@@ -65,6 +65,9 @@ func NewPackage(t testing.TB, calibrated bool) (dir, digest string) {
 	detector := detectorBytes(t, ids, calibrated)
 	questions := encode(t, []object{{"expected_count": 296, "prompt": "synthetic one"}, {"expected_count": 311, "prompt": "synthetic two"}, {"expected_count": 327, "prompt": "synthetic three"}})
 	calibration := "embedded in pinned detector; SDK self-test required"
+	if !calibrated {
+		calibration = "uncalibrated ranking explicitly approved"
+	}
 	manifest := encode(t, object{
 		"schema": "relaygauge-dubias-package-v1", "source_repository": "Ikaleio/dubias", "source_commit": dubiaspackage.SourceCommit,
 		"source_bank_sha256": dubiaspackage.SourceBankSHA256, "source_detector_sha256": dubiaspackage.SourceDetectorSHA256, "source_reference_sha256": dubiaspackage.SourceReferenceSHA256,

@@ -147,7 +147,7 @@ CLI 可保存检测 JSON，报告含挑战、样本、轮次分析和可选 toke
 
 ## Go SDK 离线评分兼容性（2026-12-23）
 
-**固定快照的 Go SDK 可直接复用评分算法。** 技术选型与实验记录中的短时子进程方案已确认，尚未接入服务。详见[设计交接稿](../../docs/model-fingerprint-design.md)。本轮没有新增模型请求。
+**固定快照的 Go SDK 可直接复用评分算法。** 本次离线实验未新增模型请求。短时子进程方案随后已接入服务，参见[设计](../../docs/model-fingerprint-design.md)与[合成数据隔离验收](../../docs/model-fingerprint-acceptance.md)；后者不构成下述固定样本的重新回放。
 
 - 在仓库外以 Go 1.25.7、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64` 和本项目已有的 `klauspost/compress v1.18.5` 构建静态试验程序。用 `replace` 指向固定快照的 `sdk/go`，给 `lmfpd.Load` 的 `Sources` 显式传入唯一一个本地目录，使用 `Analyze(outputs, true)`。空配置会联网并可能后台刷新，`Detect` 会自行发请求，均不适用。SDK 加载时检查库与检测器配对，但不代替发布包哈希校验。
 - 以 `groups[].samples[]` 的 `id + selected_attempt` 关联留出记录，取 `complete=true` 的 178 组（另 2 组无完整回答），再加上文实采的 3 组。只传 `text` 和 `expected_count`，与 Bun 1.2.18 下 `analyzeSharedOutputs` 的完整库结果对照。181 组 × 89 个候选的顺序全部一致；16,109 个分数与库内概率的最大绝对差分别约 `1.69e-14`、`3.22e-15`。这不是模型识别准确率。

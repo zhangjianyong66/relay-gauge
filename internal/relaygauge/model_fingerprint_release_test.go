@@ -40,7 +40,12 @@ func releaseRequest(t *testing.T, entry *store, action string, want int) fingerp
 
 func releaseFixture(t *testing.T, version string) fingerprintPackage {
 	t.Helper()
-	dir, _ := fingerprinttest.NewPackage(t, true)
+	return releaseFixtureWithCalibration(t, version, true)
+}
+
+func releaseFixtureWithCalibration(t *testing.T, version string, calibrated bool) fingerprintPackage {
+	t.Helper()
+	dir, _ := fingerprinttest.NewPackage(t, calibrated)
 	questions, err := json.Marshal(fingerprintChallenges)
 	if err != nil {
 		t.Fatal(err)
