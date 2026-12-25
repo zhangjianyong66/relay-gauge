@@ -42,8 +42,8 @@ func TestFingerprintResultPartialSampleCosts(t *testing.T) {
 	for status, want := range map[string]string{"empty_answer": "缺答", "insufficient_numbers": "数字不足", "timeout": "超时", "cancelled": "取消", "request_failed": "请求失败"} {
 		result := testFingerprintResult()
 		result.Questions = result.Questions[:2]
-		result.Questions[0].CachedTokens = new(int64)
 		last := &result.Questions[1]
+		last.CachedTokens = nil
 		last.Status, last.Completed, last.Parsed, last.CostReason = status, false, 171, "cache_usage_missing"
 		reason := result.finalize(fingerprintTask{Price: price, Package: testFingerprintPackage()}, errors.New("sampling stopped"))
 		if !strings.Contains(reason, want) || result.EstimateUSD != nil || last.EstimateUSD != nil || last.CostReason != "cache_usage_missing" || result.Questions[0].EstimateUSD == nil || *result.Questions[0].EstimateUSD != "0.0005" {
