@@ -118,6 +118,28 @@ func (s *store) fingerprintAvailable() bool {
 	return s.fingerprintPackageStatus().Enabled
 }
 
+func (s *store) fingerprintRoute(route egressSnapshot) fingerprintRouteSnapshot {
+	return fingerprintRouteSnapshot{Mode: route.mode(), NodeName: s.nodeID, NodeID: route.id, Name: route.name, Version: route.version}
+}
+
+func (s *store) previewFingerprintRoute(workID int64) (*fingerprintRouteSnapshot, error) {
+	var route egressSnapshot
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var stationID int64
+		if err := tx.QueryRowContext(ctx, `SELECT station_id FROM runs WHERE id=? AND status='success' AND html IS NOT NULL`, workID).Scan(&stationID); err != nil {
+			return err
+		}
+		var err error
+		route, err = s.siteEgressNode(ctx, tx, stationID)
+		return err
+	})
+	if err != nil {
+		return nil, validationError("当前采样路线不可用。")
+	}
+	snapshot := s.fingerprintRoute(route)
+	return &snapshot, nil
+}
+
 func validFingerprintSubmissionID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
 		return false
@@ -246,7 +268,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		}
 		task.Total = fingerprintTotalTimeout
 		task.Idle = fingerprintIdleTimeout
-		samplingRoute := fingerprintRouteSnapshot{Mode: task.Route.mode(), NodeName: s.nodeID, NodeID: task.Route.id, Name: task.Route.name, Version: task.Route.version}
+		samplingRoute := s.fingerprintRoute(task.Route)
 		sourceJSON, err := json.Marshal(sourceRoute)
 		if err != nil {
 			return err

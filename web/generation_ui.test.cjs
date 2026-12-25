@@ -279,7 +279,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": return Response.json({ routes: {}, groups: [] });
         default: {
-          if (path === "/api/model-fingerprint/status") return Response.json({ enabled: true });
+          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, current_route: { mode: "direct", node_name: "current" } });
           if (path.startsWith("/api/model-fingerprint/runs?work_id=")) {
             const workID = Number(path.split("=")[1]);
             return Response.json(fingerprintRuns.filter(run => run.work_id === workID));
@@ -1810,6 +1810,27 @@ async function fingerprintPreview(history) {
   return page;
 }
 
+test("旁证新提交只预览当前入口路线，不复用历史路线", async () => {
+  for (const history of [[], [savedFingerprint()]]) {
+    const page = await fingerprintPreview(history);
+    assert.equal(page.node("preview-fingerprint-route").textContent, "直连 · 节点 current");
+    if (history.length) assert.match(page.node("preview-fingerprint-result").textContent, /本轮采样路线：代理 sample/);
+    assert.equal(page.fingerprintSubmissions.length, 0);
+  }
+});
+
+test("旁证旧排名按原请求模型精确回看，缺少依据不宣称未收录", async () => {
+  const record = savedFingerprint();
+  delete record.result.requested_match;
+  delete record.result.requested_rank;
+  const page = await fingerprintPreview([record]);
+  assert.match(page.node("preview-fingerprint-result").textContent, /请求模型在本轮排名第 4 名.*gpt-5-nano/);
+  record.result.ranking[3].id += "-alias";
+  const unknown = await fingerprintPreview([record]);
+  assert.match(unknown.node("preview-fingerprint-result").textContent, /请求模型.*未知/);
+  assert.doesNotMatch(unknown.node("preview-fingerprint-result").textContent, /请求模型未收录|alias/);
+});
+
 test("旁证保留未舍入排名与前三外原名位置，明细只用全库校准概率", async () => {
   const record = savedFingerprint();
   const page = await fingerprintPreview([record]);
@@ -1881,7 +1902,7 @@ test("旁证迟到提交不覆盖另一作品或触发另一作品重读", async
   let reads = 0;
   page.context.fetch = (path, options) => {
     if (path === "/api/model-fingerprint/runs") return late.promise;
-    if (path.endsWith("?work_id=7")) reads++;
+    if (path === "/api/model-fingerprint/runs?work_id=7") reads++;
     return original(path, options);
   };
   page.node("preview-fingerprint-start").click();

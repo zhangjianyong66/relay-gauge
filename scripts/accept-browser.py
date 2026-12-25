@@ -88,8 +88,8 @@ def check_fingerprint(context, width):
             work.update(judgment=request.post_data_json["judgment"])
             judgments.append((work["id"], work["judgment"]))
             return route.fulfill(json=work)
-        if path == "api/model-fingerprint/status":
-            return route.fulfill(json=dict(enabled=True))
+        if path.startswith("api/model-fingerprint/status?work_id="):
+            return route.fulfill(json=dict(enabled=True, current_route=dict(mode="direct", node_name="current")))
         if path == "api/model-fingerprint/runs":
             data = request.post_data_json
             assert data["work_id"] == 8
@@ -131,6 +131,7 @@ def check_fingerprint(context, width):
     opened(group["model"])
     summary.click()
     assert "最多 3 次额外请求" in details.inner_text() and "费用" in details.inner_text()
+    find("#preview-fingerprint-route").filter(has_text="直连 · 节点 current").wait_for()
     find("#preview-next").click()
     opened("gpt-5-nano")
     find("#preview-previous").click()

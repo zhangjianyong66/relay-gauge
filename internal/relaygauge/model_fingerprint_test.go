@@ -39,7 +39,8 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	statusResponse := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/model-fingerprint/status", nil), cookie)
 	var fingerprintStatus struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool                     `json:"enabled"`
+		Route   fingerprintRouteSnapshot `json:"current_route"`
 	}
 	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || fingerprintStatus.Enabled {
 		t.Fatalf("fingerprint did not default to disabled: %d %s", statusResponse.Code, statusResponse.Body.String())
@@ -87,9 +88,16 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 	post(input, http.StatusBadRequest)
 	owner.fingerprintPackage = testFingerprintPackage()
 	owner.fingerprintPackage.Calibrated = true
-	statusResponse = callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/model-fingerprint/status", nil), cookie)
+	preview := fmt.Sprintf("/api/model-fingerprint/status?work_id=%d", work)
+	statusResponse = callWeb(handler, httptest.NewRequest(http.MethodGet, preview, nil), cookie)
 	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || !fingerprintStatus.Enabled {
 		t.Fatalf("enabled fingerprint status missing: %d %s", statusResponse.Code, statusResponse.Body.String())
+	}
+	if fingerprintStatus.Route.Mode != "direct" || fingerprintStatus.Route.NodeName != owner.nodeID || strings.Contains(statusResponse.Body.String(), "fixture-key") || strings.Contains(statusResponse.Body.String(), "history.example.test") {
+		t.Fatal("missing or unsafe current route preview")
+	}
+	if history, err := owner.fingerprintRunsForWork(work); err != nil || len(history) != 0 {
+		t.Fatal("preview submitted a run")
 	}
 	for _, extra := range []string{`"group_id":1`, `"base_url":"https://invalid.example"`, `"model":"gpt-5"`} {
 		post(strings.TrimSuffix(input, "}")+","+extra+"}", http.StatusBadRequest)

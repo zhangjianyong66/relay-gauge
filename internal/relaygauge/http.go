@@ -263,12 +263,29 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		runs, err := fingerprints.fingerprintRunsForWork(workID)
 		writeStoreResult(w, http.StatusOK, runs, err)
 	case "/api/model-fingerprint/status":
-		fingerprints, ok := h.store.(interface{ fingerprintAvailable() bool })
+		fingerprints, ok := h.store.(interface {
+			fingerprintAvailable() bool
+			previewFingerprintRoute(int64) (*fingerprintRouteSnapshot, error)
+		})
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"enabled": fingerprints.fingerprintAvailable()})
+		status := map[string]any{"enabled": fingerprints.fingerprintAvailable()}
+		if r.URL.Query().Has("work_id") {
+			workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
+			if err != nil || workID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			route, err := fingerprints.previewFingerprintRoute(workID)
+			if err != nil {
+				writeStoreResult(w, http.StatusOK, nil, err)
+				return
+			}
+			status["current_route"] = route
+		}
+		writeJSON(w, http.StatusOK, status)
 	case "/api/model-fingerprint/package":
 		packages, ok := h.store.(interface {
 			fingerprintPackageStatus() fingerprintPackageView
