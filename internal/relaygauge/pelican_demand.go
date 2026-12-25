@@ -176,7 +176,7 @@ func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64,
 		if err != nil {
 			return false, err
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE pelican_demand_details SET reasons=? WHERE target_id=?", encoded, id)
+		_, err = tx.ExecContext(ctx, "UPDATE pelican_demand_details SET reasons=? WHERE target_id=?", string(encoded), id)
 		return false, err
 	}
 	return true, nil

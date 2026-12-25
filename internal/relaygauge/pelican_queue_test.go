@@ -77,6 +77,18 @@ func planQueueRecovery(t *testing.T, database *sql.DB, entry *store, target dete
 }
 
 func TestPelicanQueueRecheckOnTakeoverMySQL(t *testing.T) {
+	t.Run("prepared", func(t *testing.T) {
+		t.Setenv("RELAYGAUGE_TEST_INTERPOLATE", "0")
+		testPelicanQueueRecheckOnTakeover(t)
+	})
+	t.Run("interpolated", func(t *testing.T) {
+		t.Setenv("RELAYGAUGE_TEST_INTERPOLATE", "1")
+		testPelicanQueueRecheckOnTakeover(t)
+	})
+}
+
+func testPelicanQueueRecheckOnTakeover(t *testing.T) {
+	t.Helper()
 	first, second, database := testNodePair(t)
 	removed, resume, calls := holdPelicanGroup(t, second, true)
 	changed, merged := removed, removed

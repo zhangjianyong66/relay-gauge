@@ -210,8 +210,12 @@ func TestSiteEgressNoRouteMySQL(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+key)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if count != 0 || w.Code != 503 || !strings.Contains(w.Body.String(), "暂无可用代理路线") {
-		t.Fatalf("blocked request forwarded %d, status %d %s", count, w.Code, w.Body.String())
+	var payload struct {
+		Error struct{ Code, Message string }
+	}
+	if count != 0 || w.Code != 503 || json.Unmarshal(w.Body.Bytes(), &payload) != nil ||
+		payload.Error.Code != "relay_unavailable" || !strings.Contains(payload.Error.Message, "暂无可用代理路线") {
+		t.Fatalf("blocked request forwarded %d, status %d, error %+v", count, w.Code, payload.Error)
 	}
 	if err := s.configureEgress(egressInput{StationID: up.StationID, Version: 1, Mode: "stop"}); err != nil {
 		t.Fatal(err)

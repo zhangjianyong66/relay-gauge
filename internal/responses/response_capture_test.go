@@ -2,6 +2,7 @@ package responses_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"relaygauge/internal/openai"
+	"relaygauge/internal/relaytransport"
 	"relaygauge/internal/responses"
 )
 
@@ -22,6 +24,8 @@ func TestResponsesLookupFailures(t *testing.T) {
 		upstream   responses.Upstream
 		lookupErr  error
 		httpStatus int
+		egressCode string
+		reason     string
 	}{
 		{
 			name: "unconfigured", lookupErr: responses.ErrUnconfigured,
@@ -31,6 +35,18 @@ func TestResponsesLookupFailures(t *testing.T) {
 			name: "configured but unavailable", lookupErr: responses.ErrUnavailable,
 			upstream:   responses.Upstream{StationID: 2, StationName: "station", GroupID: 7, GroupName: "selected"},
 			httpStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name: "no route across saved channels", lookupErr: errors.Join(responses.ErrUnavailable, relaytransport.ErrNoRoute),
+			httpStatus: http.StatusServiceUnavailable, egressCode: "relay_unavailable", reason: "暂无可用代理路线",
+		},
+		{
+			name: "unavailable fixed proxy across saved channels", lookupErr: errors.Join(responses.ErrUnavailable, relaytransport.ErrProxyUnavailable),
+			httpStatus: http.StatusServiceUnavailable, egressCode: "relay_unavailable", reason: relaytransport.ErrProxyUnavailable.Error(),
+		},
+		{
+			name: "standalone egress failure", lookupErr: relaytransport.ErrNoRoute,
+			httpStatus: http.StatusServiceUnavailable, egressCode: "egress_unavailable", reason: "暂无可用代理路线",
 		},
 		{
 			name: "revoked during lookup", lookupErr: fmt.Errorf("lookup: %w", responses.ErrUnauthorized),
@@ -55,6 +71,15 @@ func TestResponsesLookupFailures(t *testing.T) {
 				t.Fatalf("HTTP %d with %d updates, want HTTP %d and a start and finish", w.Code, len(records), tc.httpStatus)
 			}
 			running, finished := records[0], records[1]
+			if tc.egressCode != "" {
+				var payload struct {
+					Error struct{ Code, Message string }
+				}
+				if json.Unmarshal(w.Body.Bytes(), &payload) != nil || payload.Error.Code != tc.egressCode ||
+					payload.Error.Message != tc.reason || finished.Error != tc.reason {
+					t.Fatalf("egress error = %+v, recorded reason = %q", payload.Error, finished.Error)
+				}
+			}
 			if running.Status != "running" || finished.Status != "error" || finished.Error == "" ||
 				running.ID == "" || running.ID != finished.ID || finished.Protocol != "responses" || finished.Model != "gpt-5" ||
 				!finished.FirstByteAt.IsZero() || finished.FinishedAt.IsZero() {
