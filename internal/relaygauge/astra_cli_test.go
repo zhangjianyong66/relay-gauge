@@ -25,15 +25,19 @@ import (
 	"relaygauge/internal/responses"
 )
 
+func astraFixtureCommand(ctx context.Context, bin, home string, args ...string) *exec.Cmd {
+	cmd := codexFixtureCommand(ctx, bin, home, args...)
+	cmd.Env = append(cmd.Env, "NVM_DIR="+os.Getenv("NVM_DIR"), "FIXTURE_KEY=fixture")
+	return cmd
+}
+
 func checkAstraTools(t *testing.T, bin, version string) {
 	const model = "gpt-6.3-astra"
 	home := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	run := func(args ...string) []byte {
-		cmd := exec.CommandContext(ctx, bin, args...)
-		cmd.Dir = home
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+		cmd := astraFixtureCommand(ctx, bin, home, args...)
 		out, err := cmd.Output()
 		if err != nil {
 			if slices.Contains(args, "multi_agent_v2") || slices.Contains(args, "--subagents") {
@@ -516,9 +520,7 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run two independent child tasks concurrently and merge both results")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run two independent child tasks concurrently and merge both results")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Codex CLI did not complete concurrent child recovery: %v\noutput: %s", err, output)
@@ -607,9 +609,7 @@ enabled = false
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Run the synthetic tasks and retain the literal boundary markers returned by tools across context compaction. Complete the protocol check.")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Run the synthetic tasks and retain the literal boundary markers returned by tools across context compaction. Complete the protocol check.")
 	out, err := cmd.CombinedOutput()
 	if err != nil || calls.Load() != 32 || !bytes.Contains(out, []byte("compact-ok")) {
 		t.Fatalf("compaction scenario failed: err=%v requests=%d", err, calls.Load())
@@ -679,9 +679,7 @@ enabled = false
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
 	_, err := cmd.CombinedOutput()
 	if err == nil || calls.Load() != 1 {
 		t.Fatalf("synthetic %s failure should end after one CLI request, got err=%v requests=%d", failure, err, calls.Load())
@@ -747,9 +745,7 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run the synthetic task")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run the synthetic task")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Codex CLI did not complete the recovered tool task: %v\noutput: %s", err, output)
@@ -959,9 +955,7 @@ enabled = false
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "Use the configured fixture MCP probe, then report its result.")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "Use the configured fixture MCP probe, then report its result.")
 	started = time.Now()
 	out, err := cmd.CombinedOutput()
 	if err != nil {

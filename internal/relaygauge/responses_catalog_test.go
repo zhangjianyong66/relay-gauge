@@ -35,6 +35,14 @@ func codexCLIVersionNumber(version string) string {
 	return strings.TrimPrefix(version, "codex-cli ")
 }
 
+func codexFixtureCommand(ctx context.Context, bin, home string, args ...string) *exec.Cmd {
+	options := []string{"--disable", "plugins", "--disable", "shell_snapshot"}
+	cmd := exec.CommandContext(ctx, bin, append(options, args...)...)
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "GIT_ALLOW_PROTOCOL="}
+	return cmd
+}
+
 func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	bin := os.Getenv("RELAYGAUGE_TEST_CODEX")
 	if bin == "" {
@@ -313,9 +321,8 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "app-server")
-	cmd.Dir = codexHome
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + codexHome, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + codexHome, "CODEX_CA_CERTIFICATE=" + caFile, "RELAYGAUGE_API_KEY=" + clientKey}
+	cmd := codexFixtureCommand(ctx, bin, codexHome, "app-server")
+	cmd.Env = append(cmd.Env, "NVM_DIR="+os.Getenv("NVM_DIR"), "CODEX_CA_CERTIFICATE="+caFile, "RELAYGAUGE_API_KEY="+clientKey)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -385,7 +392,7 @@ func TestAstraCLI(t *testing.T) {
 	if bin == "" {
 		t.Skip("set RELAYGAUGE_TEST_CODEX to an audited codex executable")
 	}
-	versionOutput, err := exec.Command(bin, "--version").Output()
+	versionOutput, err := codexFixtureCommand(t.Context(), bin, t.TempDir(), "--version").Output()
 	if err != nil {
 		t.Fatalf("read Codex CLI version: %v", err)
 	}
@@ -394,6 +401,25 @@ func TestAstraCLI(t *testing.T) {
 	if !semver.IsValid("v"+versionNumber) || semver.Compare("v"+versionNumber, "v0.179.0") < 0 {
 		t.Fatalf("TestAstraCLI requires Codex CLI 0.179.0 or newer, got %q", version)
 	}
+	t.Run("offline_features", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		output, err := codexFixtureCommand(ctx, bin, t.TempDir(), "features", "list").Output()
+		if err != nil {
+			t.Fatalf("read effective CLI features: %v", err)
+		}
+		features := make(map[string]string)
+		for line := range strings.Lines(string(output)) {
+			if fields := strings.Fields(line); len(fields) >= 2 {
+				features[fields[0]] = fields[len(fields)-1]
+			}
+		}
+		for _, name := range []string{"plugins", "shell_snapshot"} {
+			if features[name] != "false" {
+				t.Errorf("CLI fixture must disable %s", name)
+			}
+		}
+	})
 	t.Run("tools", func(t *testing.T) { checkAstraTools(t, bin, version) })
 	t.Run("concurrent_agents", func(t *testing.T) { checkAstraConcurrentAgents(t, bin) })
 	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
@@ -506,9 +532,7 @@ enabled = false
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, bin, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
-			cmd.Dir = home
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "NVM_DIR=" + os.Getenv("NVM_DIR"), "CODEX_HOME=" + home, "FIXTURE_KEY=fixture"}
+			cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
 			output, err := cmd.CombinedOutput()
 			if err != nil || calls.Load() != 1 || catalogs.Load() == 0 || !bytes.Contains(output, []byte("fixture-ok")) {
 				t.Fatalf("CLI %v, calls %d, catalogs %d", err, calls.Load(), catalogs.Load())
