@@ -40,6 +40,9 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 			QuestionTimeout: task.Idle,
 		}
 		target.Validate = func() error {
+			if err := dubiaspackage.Verify(packageDir, packageDigest, false); err != nil {
+				return errors.New("模型指纹发布包复核失败。")
+			}
 			if preflight == nil {
 				return nil
 			}
@@ -63,10 +66,8 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 		if sample.Status != "sampled_unscored" || len(completions) != len(fingerprintChallenges) {
 			return result, errors.New("模型指纹采样未完成，已停止评分。")
 		}
-		if preflight != nil {
-			if err := preflight(task); err != nil {
-				return result, err
-			}
+		if err := target.Validate(); err != nil {
+			return result, err
 		}
 		outputs := make([]fingerprint.Output, len(completions))
 		for index, completion := range completions {

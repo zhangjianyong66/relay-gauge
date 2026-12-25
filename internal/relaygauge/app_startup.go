@@ -12,14 +12,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"relaygauge/internal/dubiaspackage"
-	"relaygauge/internal/fingerprint"
+
 	"relaygauge/internal/logging"
 	"relaygauge/internal/responses"
 )
@@ -220,41 +220,48 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 }
 
 func configureFingerprintRunner(store *store) {
-	packageDir := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_PACKAGE_DIR"))
-	packageDigest := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_PACKAGE_DIGEST"))
-	if packageDir == "" && packageDigest == "" {
+	path := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_RELEASES"))
+	if path == "" {
 		return
 	}
-	if packageDir == "" || packageDigest == "" {
-		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package directory and trusted digest are both required")
+	var catalog struct {
+		Nodes    []string `json:"nodes"`
+		Packages []struct {
+			Version   string `json:"version"`
+			Directory string `json:"directory"`
+			Digest    string `json:"digest"`
+			Reviewed  bool   `json:"reviewed"`
+			Replayed  bool   `json:"replayed"`
+		} `json:"packages"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &catalog) != nil {
+		slog.Warn("fingerprint.catalog_invalid")
 		return
 	}
-	if err := dubiaspackage.Verify(packageDir, packageDigest, true); err != nil {
-		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package verification failed")
+	slices.Sort(catalog.Nodes)
+	if !slices.Contains(catalog.Nodes, store.nodeID) {
 		return
 	}
-	candidates, calibrated, err := fingerprint.PackageCandidates(packageDir)
-	if err != nil || len(candidates) == 0 {
-		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package candidate index unavailable")
-		return
+	for index, node := range catalog.Nodes {
+		if len(node) > 32 || !fingerprintVersion.MatchString(node) || index > 0 && node == catalog.Nodes[index-1] {
+			return
+		}
 	}
-	metadata, err := fingerprint.PackageCandidateMetadata(packageDir)
-	if err != nil || len(metadata) != len(candidates) {
-		slog.Warn("fingerprint.package_disabled", "event", "fingerprint.package_disabled", "reason", "package candidate metadata unavailable")
-		return
+	packages := make(map[string]fingerprintPackage)
+	for _, item := range catalog.Packages {
+		if _, exists := packages[item.Version]; exists {
+			return
+		}
+		if !item.Reviewed || !item.Replayed || !fingerprintVersion.MatchString(item.Version) || !filepath.IsAbs(item.Directory) {
+			continue
+		}
+		packages[item.Version] = fingerprintPackage{Version: item.Version, Digest: strings.ToLower(item.Digest), Directory: item.Directory}
 	}
-	details := make([]fingerprintCandidateMetadata, len(metadata))
-	for index, candidate := range metadata {
-		details[index] = fingerprintCandidateMetadata{ID: candidate.ID, DisplayName: candidate.DisplayName, Family: candidate.Family, FamilyName: candidate.FamilyName}
-	}
-	version := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_PACKAGE_VERSION"))
-	if version == "" {
-		version = fingerprintSamplingVersion
-	}
-	store.installFingerprintPackage(fingerprintPackage{
-		Version: version, Candidates: candidates, Metadata: details, Calibrated: calibrated,
-		Directory: packageDir, Digest: packageDigest,
-	})
+	store.queueMu.Lock()
+	defer store.queueMu.Unlock()
+	store.fingerprintPackages = packages
+	store.fingerprintNodes = strings.Join(catalog.Nodes, ",")
 }
 
 // Serialize admission with shutdown so no Add can race the final Wait.

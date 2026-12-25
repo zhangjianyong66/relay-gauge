@@ -10,9 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"relaygauge/internal/dubiaspackage"
-	"relaygauge/internal/fingerprint"
 )
 
 const (
@@ -87,9 +84,12 @@ type fingerprintRunView struct {
 }
 
 type fingerprintPackageView struct {
-	Enabled bool   `json:"enabled"`
-	Version string `json:"version,omitempty"`
-	Digest  string `json:"digest,omitempty"`
+	Enabled  bool   `json:"enabled"`
+	Version  string `json:"version,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+	Pending  string `json:"pending_version,omitempty"`
+	Ready    int    `json:"ready_nodes"`
+	Required int    `json:"required_nodes"`
 }
 
 type fingerprintRouteSnapshot struct {
@@ -107,12 +107,14 @@ type fingerprintParameters struct {
 	Store             bool   `json:"store"`
 	Stream            bool   `json:"stream"`
 	QuestionSetSHA256 string `json:"question_set_sha256"`
+	PackageDigest     string `json:"package_digest,omitempty"`
+	Calibrated        bool   `json:"calibrated"`
 }
 
 var errFingerprintDisabled = validationError("模型指纹旁证尚未启用。")
 
 func (s *store) fingerprintAvailable() bool {
-	return s.fingerprintRunner != nil && fingerprintVersion.MatchString(s.fingerprintPackage.Version) && len(s.fingerprintPackage.Candidates) != 0
+	return s.fingerprintPackageStatus().Enabled
 }
 
 func validFingerprintSubmissionID(value string) bool {
@@ -156,23 +158,16 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if s.fingerprintRunner == nil {
-			return errFingerprintDisabled
-		}
-		var enabled bool
-		var activeVersion, activeDigest sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT enabled,package_version,package_digest FROM model_fingerprint_control WHERE id=1`).Scan(&enabled, &activeVersion, &activeDigest); err != nil {
+		active, err := readFingerprintRelease(ctx, tx)
+		if err != nil {
 			return err
 		}
-		if !enabled || (activeDigest.Valid && (activeDigest.String != s.fingerprintPackage.Digest || !activeVersion.Valid || activeVersion.String != s.fingerprintPackage.Version)) {
+		task.Package, task.runner = s.localFingerprintRelease(active)
+		if task.runner == nil {
 			return errFingerprintDisabled
 		}
-		task.Package = s.fingerprintPackage
 		task.Package.Candidates = slices.Clone(task.Package.Candidates)
-		task.runner = s.fingerprintRunner
-		if !fingerprintVersion.MatchString(task.Package.Version) || len(task.Package.Candidates) == 0 {
-			return validationError("模型指纹发布包暂不可用。")
-		}
+		task.Package.Metadata = slices.Clone(task.Package.Metadata)
 
 		var sealed []byte
 		var unavailable, relay bool
@@ -243,6 +238,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		task.Parameters = fingerprintParameters{
 			Protocol: "responses", ReasoningEffort: "low", MaxOutputTokens: 4096,
 			Store: false, Stream: true, QuestionSetSHA256: fingerprintQuestionSetSHA256,
+			PackageDigest: task.Package.Digest, Calibrated: task.Package.Calibrated,
 		}
 		parametersJSON, err := json.Marshal(task.Parameters)
 		if err != nil {
@@ -289,135 +285,13 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 	return runID, nil
 }
 
-func (s *store) installFingerprintPackage(pkg fingerprintPackage) {
-	if !fingerprintVersion.MatchString(pkg.Version) || pkg.Directory == "" || pkg.Digest == "" || len(pkg.Candidates) == 0 {
-		return
-	}
-	if s.fingerprintPackages == nil {
-		s.fingerprintPackages = make(map[string]fingerprintPackage)
-	}
-	if _, ok := s.fingerprintPackages[pkg.Version]; !ok {
-		s.fingerprintPackageOrder = append(s.fingerprintPackageOrder, pkg.Version)
-	}
-	s.fingerprintPackages[pkg.Version] = pkg
-	s.fingerprintPackage = pkg
-	s.fingerprintRunner = configuredFingerprintRunnerWithPreflight(pkg.Directory, pkg.Digest, s.validateFingerprintTask)
-}
-
-func (s *store) fingerprintPackageStatus() fingerprintPackageView {
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	if s.fingerprintRunner == nil {
-		return fingerprintPackageView{}
-	}
-	return fingerprintPackageView{Enabled: true, Version: s.fingerprintPackage.Version, Digest: s.fingerprintPackage.Digest}
-}
-
-func (s *store) switchFingerprintPackage(pkg fingerprintPackage) error {
-	if !fingerprintVersion.MatchString(pkg.Version) {
-		return validationError("模型指纹发布包版本无效。")
-	}
-	if err := dubiaspackage.Verify(pkg.Directory, pkg.Digest, true); err != nil {
-		return validationError("模型指纹发布包未通过独立校验。")
-	}
-	candidates, calibrated, err := fingerprint.PackageCandidates(pkg.Directory)
-	if err != nil || len(candidates) == 0 {
-		return validationError("模型指纹发布包候选索引无效。")
-	}
-	metadata, err := fingerprint.PackageCandidateMetadata(pkg.Directory)
-	if err != nil || len(metadata) != len(candidates) {
-		return validationError("模型指纹发布包候选元数据无效。")
-	}
-	details := make([]fingerprintCandidateMetadata, len(metadata))
-	for index, candidate := range metadata {
-		details[index] = fingerprintCandidateMetadata{ID: candidate.ID, DisplayName: candidate.DisplayName, Family: candidate.Family, FamilyName: candidate.FamilyName}
-	}
-	pkg.Candidates, pkg.Calibrated, pkg.Metadata = candidates, calibrated, details
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return errStoreUnavailable
-	}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=1,package_version=?,package_digest=? WHERE id=1`, pkg.Version, pkg.Digest)
-		return err
-	}); err != nil {
-		return err
-	}
-	s.installFingerprintPackage(pkg)
-	s.wakeScheduler()
-	return nil
-}
-
-func (s *store) rollbackFingerprintPackage() error {
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	if len(s.fingerprintPackageOrder) < 2 {
-		return validationError("没有可回退的模型指纹发布包。")
-	}
-	current := s.fingerprintPackage.Version
-	for index := len(s.fingerprintPackageOrder) - 1; index >= 0; index-- {
-		version := s.fingerprintPackageOrder[index]
-		if version != current {
-			pkg := s.fingerprintPackages[version]
-			if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				if err := lockGenerationScheduler(ctx, tx); err != nil {
-					return err
-				}
-				_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=1,package_version=?,package_digest=? WHERE id=1`, pkg.Version, pkg.Digest)
-				return err
-			}); err != nil {
-				return err
-			}
-			s.installFingerprintPackage(pkg)
-			s.wakeScheduler()
-			return nil
-		}
-	}
-	return validationError("没有可回退的模型指纹发布包。")
-}
-
-func (s *store) disableFingerprintPackage() error {
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return errStoreUnavailable
-	}
-	s.fingerprintRunner = nil
-	s.fingerprintPackage = fingerprintPackage{}
-	for id := range s.fingerprintPending {
-		delete(s.fingerprintPending, id)
-	}
-	for _, cancel := range s.fingerprintCancels {
-		cancel()
-	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=0 WHERE id=1`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests (run_id)
-			SELECT id FROM model_fingerprint_runs WHERE status='running'`); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='模型指纹旁证已紧急停用。',finished_at=CURRENT_TIMESTAMP(3)
-			WHERE status='queued'`)
-		return err
-	})
-}
-
 func (s *store) fingerprintRunsForWork(workID int64) ([]fingerprintRunView, error) {
 	if workID <= 0 {
 		return nil, validationError("作品编号无效。")
 	}
 	runs := []fingerprintRunView{}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id,source_work_id,station_id,group_id,model,status,error,created_at,started_at,finished_at,
+		rows, err := tx.QueryContext(ctx, `SELECT id,source_work_id,station_id,group_id,model,status,COALESCE((SELECT reason FROM model_fingerprint_stops WHERE run_id=model_fingerprint_runs.id),error),created_at,started_at,finished_at,
 			package_version,source_egress_json,sampling_egress_json,parameters_json,price_json,COALESCE(result_json,'null'),
 			queue_timeout_ms,total_timeout_ms,idle_timeout_ms,
 			EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests c WHERE c.run_id=model_fingerprint_runs.id)
