@@ -24,13 +24,38 @@ options = ["--paginate", "--slurp"] if "per_page=100" in endpoint else []
 if args[6:] != options:
     Path(__file__).with_name("unexpected").touch()
     sys.exit(1)
-if data[endpoint] == "denied":
+response = data[endpoint]
+if isinstance(response, dict) and "sequence" in response:
+    sequence = response["sequence"]
+    response = sequence[0]
+    if len(sequence) > 1:
+        sequence.pop(0)
+        Path(__file__).with_name("fixtures.json").write_text(json.dumps(data))
+if response == "denied":
     print("private-response")
-    sys.exit("private-diagnostic")
-if data[endpoint] == "truncated":
+    sys.exit("gh: private-diagnostic (HTTP 403)")
+if response == "network":
+    sys.exit("Get private-url: dial tcp: i/o timeout")
+if response == "truncated":
     print("[[")
     sys.exit(0)
-print(json.dumps(data[endpoint]))
+print(json.dumps(response))
+'''
+
+
+CONTROLLED_TIME = '''
+import runpy, subprocess, sys, time, types
+now = 0
+def advance(seconds):
+    global now
+    now += seconds
+clock = types.ModuleType("time")
+clock.__dict__.update(vars(time))
+clock.monotonic = lambda: now
+clock.sleep = advance
+sys.modules["time"] = clock
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
 '''
 
 
@@ -47,10 +72,12 @@ class GitHubFixture(unittest.TestCase):
         (self.root / "fixtures.json").write_text(json.dumps(data))
         return {"HOME": str(self.root), "PATH": str(self.root)}
 
-    def run_check(self, expected, env, script, *args):
-        result = subprocess.run([sys.executable, "-I", "-B", script, *args], cwd=self.root, env=env,
+    def run_check(self, expected, env, script, *args, controlled_time=False):
+        clock = ["-c", CONTROLLED_TIME] if controlled_time else []
+        result = subprocess.run([sys.executable, "-I", "-B", *clock, script, *args], cwd=self.root, env=env,
                                 capture_output=True, text=True, timeout=10)
         report = result.stdout + result.stderr
+        self.stdout, self.stderr = result.stdout, result.stderr
         self.assertFalse((self.root / "unexpected").exists(), report)
         self.assertNotIn("Traceback", report)
         self.assertNotIn("private-", report)

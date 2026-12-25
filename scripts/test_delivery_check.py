@@ -1,5 +1,6 @@
-"""通过隔离的 gh 和合成 REST 数据验证联合交付报告。"""
+"""通过隔离的 gh 和合成 REST 数据验证联合交付与独立 CI 报告。"""
 
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -19,6 +20,10 @@ SINCE_MERGE = RUNS + "&created=%3E%3D2026-01-01T00%3A00%3A00Z&per_page=100"
 JOBS = ROOT + "/actions/runs/81/attempts/2/jobs?per_page=100"
 NAMES = ["Security checks", "Quick checks", "Full suite with isolated MySQL",
          "Browser acceptance with isolated MySQL"]
+
+
+def runs(*items):
+    return [{"total_count": len(items), "workflow_runs": list(items)}]
 
 
 def issue(number):
@@ -63,6 +68,180 @@ class DeliveryTests(GitHubFixture):
 
     def check(self, expected, phase="before", *options):
         return self.run_check(expected, self.prepare_gh(self.data), SCRIPT, "320", "325", "--phase", phase, *options)
+
+    def ci(self, expected, *options):
+        data = {ROOT: {"full_name": REPO}, **{key: value for key, value in self.data.items()
+                if "/issues/" not in key and "/commits?" not in key and key != SINCE_MERGE}}
+        self.run_check(expected, self.prepare_gh(data), SCRIPT, "--ci-only", "--pr", "325", *options,
+                       controlled_time=True)
+        return json.loads(self.stdout) if "--json" in options else self.stdout
+
+    def test_ci_only_proves_exact_attempt_without_issue_or_comment_access(self):
+        self.pr.pop("body_html")
+        notice = dict(self.jobs[0], name="Notification", conclusion="skipped")
+        self.data[JOBS] = [{"total_count": 5, "jobs": self.jobs[:2]},
+                           {"total_count": 5, "jobs": self.jobs[2:] + [notice]}]
+        report = self.ci(0, "--json")
+        self.assertEqual((report["pr"], report["branch"], report["merge_sha"], report["contains_merge"]),
+                         (325, "reg", MERGE, True))
+        self.assertEqual((report["run_id"], report["run_attempt"], report["status"], report["conclusion"]),
+                         (81, 2, "completed", "success"))
+        self.assertEqual(report["url"], "https://github.com/example/project/actions/runs/81/attempts/2")
+        self.assertEqual(report["jobs"], dict.fromkeys(NAMES, "success"))
+        self.assertEqual((report["result"], report["reasons"], report["query_count"]), ("passed", [], 1))
+        self.assertIn("CI 验收通过", self.ci(0))
+
+    def test_ci_only_distinguishes_wrong_target_from_incomplete_evidence(self):
+        for change, code, reason in (({"merged": False}, 1, "未合并"),
+                                     ({"base": {"ref": "main", "repo": {"full_name": REPO}}}, 1, "目标分支"),
+                                     ({"base": {"ref": "reg", "repo": {"full_name": "other/repo"}}}, 1, "目标仓库"),
+                                     ({"merge_commit_sha": None}, 2, "合并提交"),
+                                     ({"base": {"repo": {}}}, 2, "PR")):
+            with self.subTest(change=change):
+                self.data[ROOT + "/pulls/325"] = dict(self.pr, **change)
+                report = self.ci(code, "--json")
+                self.assertIsNone(report["merge_sha"])
+                self.assertIn(reason, report["reasons"][0])
+        self.data[ROOT + "/pulls/325"] = self.pr
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        compare = f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"
+        self.data[compare] = {"status": "diverged", "base_commit": {"sha": MERGE},
+                              "merge_base_commit": {"sha": "c" * 40}}
+        self.assertIs(self.ci(1, "--json")["contains_merge"], False)
+        self.data[compare] = {"status": "ahead"}
+        self.assertIsNone(self.ci(2, "--json")["contains_merge"])
+
+    def test_ci_only_rejects_invalid_sources_or_incomplete_results_without_echoing_data(self):
+        for change in ({"id": True}, {"run_attempt": 0}, {"event": "pull_request"}, {"head_sha": HEAD},
+                       {"head_branch": "main"}, {"path": "other"}, {"repository": {"full_name": "other/project"}},
+                       {"status": "private-state"}, {"conclusion": None}, {"conclusion": "private-response"}):
+            with self.subTest(change=change):
+                self.data[EXACT] = [{"total_count": 1, "workflow_runs": [dict(self.run_info, **change)]}]
+                self.assertEqual(self.ci(2, "--json")["result"], "unverified")
+        self.data[EXACT] = [{"total_count": 2, "workflow_runs": [self.run_info, dict(self.run_info, id=82)]}]
+        self.assertIn("不唯一", self.ci(2))
+        self.data[EXACT] = [{"total_count": 1, "workflow_runs": [self.run_info]}]
+        for jobs in (self.jobs[:-1], self.jobs + self.jobs[:1],
+                     *([dict(self.jobs[0], **change)] + self.jobs[1:] for change in (
+                         {"run_attempt": 1}, {"run_id": 82}, {"head_branch": "main"}, {"head_sha": HEAD},
+                         {"status": "private-state"}, {"conclusion": None}))):
+            self.data[JOBS] = [{"total_count": len(jobs), "jobs": jobs}]
+            self.assertIn("无法核实", self.ci(2))
+        for response in ("denied", "truncated", [{"total_count": 5, "jobs": self.jobs}]):
+            self.data[JOBS] = response
+            self.assertTrue(self.ci(2, "--json")["reasons"])
+
+    def test_ci_only_rechecks_identity_and_discards_all_jobs_on_attempt_change(self):
+        first = runs(self.run_info)
+        for changed in (runs(), runs(dict(self.run_info, id=82)), runs(dict(self.run_info, run_attempt=1)),
+                        runs(self.run_info, self.run_info), runs(dict(self.run_info, event="pull_request"))):
+            self.data[EXACT] = {"sequence": [first, changed]}
+            self.assertEqual(self.ci(2, "--json")["result"], "unverified")
+        for conclusion, code in (("failure", 1), ("success", 0)):
+            next_run = dict(self.run_info, run_attempt=3, conclusion=conclusion)
+            self.data[EXACT] = {"sequence": [first, runs(next_run)]}
+            jobs = [dict(job, run_attempt=3) for job in self.jobs]
+            jobs[-1]["conclusion"] = conclusion
+            self.data[JOBS.replace("attempts/2", "attempts/3")] = [{"total_count": 4, "jobs": jobs}]
+            report = self.ci(code, "--json")
+            self.assertEqual(report["run_attempt"], 3)
+            self.assertEqual(report["jobs"][NAMES[-1]], conclusion)
+            self.assertEqual(report["conclusion"], conclusion)
+        self.data[EXACT] = {"sequence": [first, runs(dict(self.run_info, conclusion="cancelled"))]}
+        report = self.ci(1, "--json")
+        self.assertEqual(report["conclusion"], "cancelled")
+        self.assertNotIn("success", report["jobs"].values())
+
+    def test_ci_only_waits_for_first_run_and_reports_only_changed_states(self):
+        queued = runs(dict(self.run_info, status="queued", conclusion=None))
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[EXACT] = {"sequence": [runs(), runs(), queued, queued, queued, queued, active, active,
+                                         runs(self.run_info)]}
+        empty = [{"total_count": 0, "jobs": []}]
+        self.data[JOBS] = {"sequence": [empty, empty, empty, self.data[JOBS]]}
+        once = self.ci(1, "--json")
+        self.assertEqual((once["query_count"], once["elapsed_seconds"]), (1, 0))
+        report = self.ci(0, "--wait", "--json")
+        self.assertEqual((report["query_count"], report["elapsed_seconds"]), (6, 150))
+        for state in ("未出现", "queued", "in_progress"):
+            self.assertEqual(self.stderr.count(state), 1, self.stderr)
+        self.assertEqual(report["result"], "passed")
+
+    def test_ci_only_timeout_keeps_latest_attempt_without_resetting_deadline(self):
+        active = dict(self.run_info, status="in_progress", conclusion=None)
+        self.data[EXACT] = {"sequence": [runs(), runs(active), runs(dict(active, run_attempt=3))]}
+        self.data[JOBS.replace("attempts/2", "attempts/3")] = [{"total_count": 1, "jobs": [
+            dict(self.jobs[0], status="in_progress", conclusion=None, run_attempt=3)]}]
+        report = self.ci(1, "--wait", "--timeout-minutes", "1", "--json")
+        self.assertEqual((report["elapsed_seconds"], report["query_count"]), (60, 2))
+        self.assertEqual((report["run_attempt"], report["status"]), (3, "in_progress"))
+        self.assertEqual(report["jobs"][NAMES[0]], "in_progress")
+        self.assertIn("超时", "".join(report["reasons"]))
+
+    def test_ci_only_retries_only_transient_network_failures_within_one_budget(self):
+        self.data[EXACT] = {"sequence": ["network", "network", "network", runs(self.run_info)]}
+        self.assertIn("网络", self.ci(2))
+        recovered = self.ci(0, "--wait", "--json")
+        self.assertEqual((recovered["retries"], recovered["elapsed_seconds"]), (3, 90))
+        limited = self.ci(1, "--wait", "--timeout-minutes", "1", "--json")
+        self.assertEqual(limited["elapsed_seconds"], 60)
+        self.assertIn("超时", limited["reasons"][-1])
+        self.data[JOBS] = {"sequence": ["network", self.data[JOBS]]}
+        exhausted = self.ci(2, "--wait", "--json")
+        self.assertEqual((exhausted["retries"], exhausted["elapsed_seconds"]), (3, 90))
+        self.assertIn("网络", exhausted["reasons"][-1])
+        for response in ("denied", "truncated"):
+            self.data[EXACT] = {"sequence": [response, runs(self.run_info)]}
+            report = self.ci(2, "--wait", "--json")
+            self.assertEqual((report["retries"], report["elapsed_seconds"]), (0, 0))
+
+    def test_ci_only_stops_on_cancellation_even_if_branch_advanced_and_on_terminal_jobs(self):
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
+            "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
+        self.data[EXACT.replace(MERGE, HEAD)] = runs(dict(self.run_info, id=82, head_sha=HEAD))
+        self.run_info["conclusion"] = "cancelled"
+        report = self.ci(1, "--wait", "--json")
+        self.assertEqual((report["merge_sha"], report["conclusion"], report["elapsed_seconds"]),
+                         (MERGE, "cancelled", 0))
+        self.run_info.update(status="in_progress", conclusion=None)
+        for conclusion in ("failure", "cancelled", "skipped"):
+            self.jobs[0]["conclusion"] = conclusion
+            report = self.ci(1, "--wait", "--json")
+            self.assertEqual((report["jobs"][NAMES[0]], report["elapsed_seconds"]), (conclusion, 0))
+
+    def test_ci_only_does_not_reuse_a_success_that_changed_status_during_verification(self):
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[EXACT] = {"sequence": [runs(self.run_info), active]}
+        report = self.ci(1, "--json")
+        self.assertEqual((report["status"], report["result"]), ("in_progress", "blocked"))
+        self.assertNotIn("success", report["jobs"].values())
+        self.data[EXACT] = {"sequence": [active, runs(self.run_info)]}
+        self.data[JOBS] = {"sequence": [[{"total_count": 0, "jobs": []}], self.data[JOBS]]}
+        report = self.ci(0, "--wait", "--json")
+        self.assertEqual(report["elapsed_seconds"], 0)
+        self.assertEqual(report["jobs"], dict.fromkeys(NAMES, "success"))
+
+    def test_ci_only_rejects_mixed_arguments_before_querying_and_supports_other_targets(self):
+        for args in (("--ci-only",), ("--ci-only", "--pr", "0"), ("--ci-only", "--pr", "325", "--phase", "after"),
+                     ("--ci-only", "--pr", "325", "--timeout-minutes", "1"),
+                     ("--ci-only", "--pr", "325", "--wait", "--timeout-minutes", "0"),
+                     ("320", "325", "--phase", "before", "--wait"), ("320", "325")):
+            self.run_check(2, self.prepare_gh({}), SCRIPT, *args)
+        self.pr["base"]["ref"] = "release/test"
+        self.data[ROOT + "/branches/release%2Ftest"] = {"name": "release/test", "commit": {"sha": MERGE}}
+        self.run_info["head_branch"] = "release/test"
+        self.data[EXACT.replace("branch=reg", "branch=release%2Ftest")] = runs(self.run_info)
+        for job in self.jobs:
+            job["head_branch"] = "release/test"
+        self.assertEqual(self.ci(0, "--branch", "release/test", "--json")["branch"], "release/test")
+
+    def test_ci_only_does_not_repeat_identical_progress_when_jobs_change(self):
+        self.run_info.update(status="in_progress", conclusion=None)
+        self.data[JOBS] = {"sequence": [[{"total_count": 0, "jobs": []}], self.data[JOBS]]}
+        self.ci(1, "--wait", "--timeout-minutes", "1", "--json")
+        messages = self.stderr.splitlines()
+        self.assertEqual(len(messages), len(set(messages)), messages)
 
     def test_draft_does_not_use_test_merge_sha(self):
         self.pr.update(state="open", merged=False, draft=True)
