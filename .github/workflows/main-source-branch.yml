@@ -32,3 +32,16 @@ jobs:
             exit 1
           fi
           echo "Accepted source: ${HEAD_REPOSITORY}:${HEAD_BRANCH}"
+
+      - name: Require reg to include the main baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          merge_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.merge_base_commit.sha')
+          if [[ "$merge_base" != "$BASE_SHA" ]]; then
+            echo "Update reg with the latest main before merging."
+            exit 1
+          fi

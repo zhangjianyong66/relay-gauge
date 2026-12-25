@@ -209,6 +209,9 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   const workspaceSaves = [];
   let saveError;
   const reviews = [];
+  const fingerprintSubmissions = [];
+  const fingerprintCancellations = [];
+  let fingerprintRuns = [];
   const requests = [];
   let runs = initialRuns;
   let conclusions = [];
@@ -229,6 +232,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
       setItem(key, value) { pageStorage.set(key, String(value)); },
     },
     Date: class extends Date { static now() { return now; } },
+    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000001" },
     requestAnimationFrame(callback) { callback(); },
     setTimeout: window.setTimeout, clearTimeout: window.clearTimeout,
     setInterval: window.setInterval, clearInterval: window.clearInterval,
@@ -275,6 +279,27 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": return Response.json({ routes: {}, groups: [] });
         default: {
+          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, current_route: { mode: "direct", node_name: "current" } });
+          if (path.startsWith("/api/model-fingerprint/runs?work_id=")) {
+            const workID = Number(path.split("=")[1]);
+            return Response.json(fingerprintRuns.filter(run => run.work_id === workID));
+          }
+          if (path === "/api/model-fingerprint/runs") {
+            const body = JSON.parse(options.body);
+            fingerprintSubmissions.push(body);
+            fingerprintRuns = [...fingerprintRuns, {
+              id: 100, work_id: body.work_id, status: "running", created_at: new Date(now).toISOString(),
+              result: { questions: [] },
+            }];
+            return Response.json({ id: 100 }, { status: 202 });
+          }
+          const fingerprintCancel = /^\/api\/model-fingerprint\/runs\/(\d+)\/cancel$/.exec(path);
+          if (fingerprintCancel) {
+            const body = JSON.parse(options.body);
+            fingerprintCancellations.push({ id: Number(fingerprintCancel[1]), ...body });
+            fingerprintRuns = fingerprintRuns.map(run => run.id === Number(fingerprintCancel[1]) ? { ...run, cancel_requested: true } : run);
+            return Response.json({ id: Number(fingerprintCancel[1]) }, { status: 202 });
+          }
           const detail = /^\/api\/runs\/(\d+)\/details$/.exec(path);
           if (detail) return Response.json(runs.find(run => run.id === Number(detail[1])) || {});
           const review = /^\/api\/runs\/(\d+)\/judgment$/.exec(path);
@@ -309,6 +334,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     },
     setNow(time) { now = time; },
     reviews,
+    fingerprintSubmissions,
+    fingerprintCancellations,
     requests,
     pageStorage,
     node: document.getElementById,
@@ -384,6 +411,33 @@ test("workbench settings hide the legacy proxy and preserve its value when savin
   }]);
 });
 
+test("作品预览可发起并取消活动模型指纹运行", async () => {
+  const current = run(4, primary);
+  const page = await generationPage([current], [primary]);
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(4).preview.click();
+  await settle();
+  const panel = page.node("preview-fingerprint");
+  const details = page.node("preview-fingerprint-details");
+  assert.equal(panel.hidden, false);
+  assert.equal(details.open, false);
+  details.open = true;
+  page.node("preview-fingerprint-start").click();
+  await settle();
+  assert.deepEqual(page.fingerprintSubmissions, [{
+    work_id: 4, submission_id: "00000000-0000-4000-8000-000000000001",
+  }]);
+  assert.match(page.node("preview-fingerprint-status").textContent, /采样中/);
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, false);
+  page.node("preview-fingerprint-cancel").click();
+  await settle();
+  assert.deepEqual(page.fingerprintCancellations, [{ id: 100, work_id: 4 }]);
+  assert.match(page.node("preview-fingerprint-status").textContent, /正在取消/);
+  page.node("preview-dialog").close();
+});
+
 test("workspace settings can enable automatic pelican checks every ten minutes", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
@@ -397,6 +451,61 @@ test("workspace settings can enable automatic pelican checks every ten minutes",
   assert.equal(page.workspaceSaves[0].proxy_url, "");
   assert.equal(page.workspaceSaves[0].auto_pelican_enabled, true);
   assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
+});
+
+test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  const retries = page.node("auto-pelican-retry-count");
+  assert.equal(retries.value, "0");
+  const save = async () => {
+    page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await settle();
+    return page.workspaceSaves.at(-1);
+  };
+  retries.value = "3";
+  const updated = await save();
+  assert.equal(updated.auto_pelican_retry_count, 3);
+  assert.deepEqual(Object.keys(updated).sort(), ["auto_pelican_retry_count", "idle_timeout_ms", "proxy_url", "total_timeout_ms"]);
+  assert.equal((await save()).auto_pelican_retry_count, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_retry_count = 10;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(retries.value, "10");
+  page.node("auto-pelican-mode").value = "requests";
+  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  const trigger = await save();
+  assert.equal(trigger.auto_pelican_mode, "requests");
+  assert.equal(trigger.auto_pelican_retry_count, undefined);
+  page.workspaceSettings.auto_pelican_request_threshold = 37;
+  retries.value = "0";
+  const disabled = await save();
+  assert.equal(disabled.auto_pelican_retry_count, 0);
+  assert.equal(disabled.auto_pelican_request_threshold, undefined);
+});
+
+test("workspace settings can select request-count pelican checks", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(page.node("auto-pelican-mode").value, "time");
+  assert.equal(page.node("auto-pelican-request-threshold").value, "200");
+  assert.equal(page.node("auto-pelican-request-threshold").disabled, true);
+  page.node("auto-pelican-enabled").checked = true;
+  page.node("auto-pelican-mode").value = "requests";
+  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
+  assert.equal(page.node("auto-pelican-custom-interval").disabled, true);
+  assert.equal(page.node("auto-pelican-request-threshold").required, true);
+  page.node("auto-pelican-request-threshold").value = "37";
+  page.node("auto-pelican-retry-count").value = "2";
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "requests");
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 37);
+  assert.equal(page.workspaceSaves[0].auto_pelican_retry_count, 2);
 });
 
 test("history cards open request details and use the saved model in the preview heading", async () => {
@@ -1725,6 +1834,143 @@ test("分组缩略图仅加载可见作品，并为连续刷新保留连接", as
   assert.equal(frames[3].src, undefined);
 });
 
+function savedFingerprint(id = 41) {
+  return {
+    id, work_id: 8, status: "success", model: primary.model, package_version: "fixture-" + id,
+    source_route: { mode: "direct", node_name: "original" }, sampling_route: { mode: "proxy", name: "sample" },
+    parameters: { protocol: "responses", reasoning_effort: "low", stream: true, store: false, max_output_tokens: 4096 },
+    result: {
+      calibration: "calibrated", candidate_count: 4, requested_match: "exact", requested_rank: 4,
+      ranking: ["alpha", "beta", "gamma", primary.model].map((name, index) => ({
+        id: name, rank: index + 1, score: [4.0000002, 4.0000001, 2, 1][index], probability: [0.4, 0.3, 0.2, 0.1][index],
+      })),
+      questions: [296, 310, 327].map((parsed, index) => ({
+        sent: true, completed: true, status: "completed", parsed, minimum_count: [163, 172, 180][index],
+        returned_model: index ? "other" : "", input_tokens: 100, output_tokens: 32, cached_tokens: 0, duration_ms: 500,
+      })),
+    },
+  };
+}
+
+async function fingerprintPreview(history) {
+  const page = await generationPage([run(8, primary), run(7, primary)]);
+  const original = page.context.fetch;
+  page.context.fetch = async (path, options) => path === "/api/model-fingerprint/runs?work_id=8"
+    ? Response.json(history) : original(path, options);
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(8).preview.click();
+  await settle();
+  return page;
+}
+
+test("旁证新提交只预览当前入口路线，不复用历史路线", async () => {
+  for (const history of [[], [savedFingerprint()]]) {
+    const page = await fingerprintPreview(history);
+    assert.equal(page.node("preview-fingerprint-route").textContent, "直连 · 节点 current");
+    if (history.length) assert.match(page.node("preview-fingerprint-result").textContent, /本轮采样路线：代理 sample/);
+    assert.equal(page.fingerprintSubmissions.length, 0);
+  }
+});
+
+test("旁证旧排名按原请求模型精确回看，缺少依据不宣称未收录", async () => {
+  const record = savedFingerprint();
+  delete record.result.requested_match;
+  delete record.result.requested_rank;
+  const page = await fingerprintPreview([record]);
+  assert.match(page.node("preview-fingerprint-result").textContent, /请求模型在本轮排名第 4 名.*gpt-5-nano/);
+  record.result.ranking[3].id += "-alias";
+  const unknown = await fingerprintPreview([record]);
+  assert.match(unknown.node("preview-fingerprint-result").textContent, /请求模型.*未知/);
+  assert.doesNotMatch(unknown.node("preview-fingerprint-result").textContent, /请求模型未收录|alias/);
+});
+
+test("旁证保留未舍入排名与前三外原名位置，明细只用全库校准概率", async () => {
+  const record = savedFingerprint();
+  const page = await fingerprintPreview([record]);
+  const result = page.node("preview-fingerprint-result");
+  assert.match(result.textContent, /分数不是百分比.*alpha.*4\.0000002.*beta.*4\.0000001.*gamma.*第 4 名.*gpt-5-nano/);
+  assert.match(result.querySelector("details").textContent, /全库.*40\.00%.*10\.00%/);
+  const uncalibrated = savedFingerprint();
+  uncalibrated.result.calibration = "unavailable";
+  uncalibrated.result.requested_match = "not_in_reference";
+  uncalibrated.result.requested_rank = -1;
+  uncalibrated.result.ranking[3].id += "-alias";
+  uncalibrated.result.ranking.forEach(item => delete item.probability);
+  const other = await fingerprintPreview([uncalibrated]);
+  const text = other.node("preview-fingerprint-result").textContent;
+  assert.match(text, /请求模型未收录.*无适用校准/);
+  assert.doesNotMatch(text, /%|alias/);
+});
+
+test("旁证失败仍显示两次路线、请求设置、逐题事实及未知费用，不给部分排名", async () => {
+  const record = savedFingerprint();
+  record.status = "error";
+  record.error = "有效数字不足。";
+  record.result.questions.pop();
+  record.result.questions[0].estimate_usd = "0.001";
+  Object.assign(record.result.questions[1], { completed: false, status: "insufficient_numbers", parsed: 171, output_tokens: null });
+  const page = await fingerprintPreview([record]);
+  const text = page.node("preview-fingerprint-result").textContent;
+  for (const label of ["有效数字不足", "请求 2 次", "成功 1 次", "估算费用合计：未知", "作品路线：直连", "采样路线：代理 sample", "store=false", "响应模型：未返回", "0.001 USD", "解析 171", "最低 172", "输出 未知", "不能据此判定换模"]) assert.ok(text.includes(label), label);
+  assert.doesNotMatch(text, /alpha|%|第 1 名/);
+});
+
+test("旁证中断按结构化标记及两种旧描述显示未知发送与合计", async () => {
+  for (const reason of ["受理实例已停止", "请求是否发出未知", "请求是否已发出未知"]) {
+    const record = savedFingerprint();
+    record.status = "error";
+    record.error = reason;
+    record.result.send_unknown = reason === "受理实例已停止";
+    record.result.estimate_usd = "0.001";
+    record.result.questions = [{ sent: true, completed: true, estimate_usd: "0.001" }, { sent: false, status: "send_unknown" }];
+    const page = await fingerprintPreview([record]);
+    const text = page.node("preview-fingerprint-result").textContent;
+    assert.match(text, /请求次数未知.*估算费用合计：未知.*0.001 USD.*第 2 题 · 发送情况未知/);
+    assert.doesNotMatch(text, /未发送/);
+  }
+});
+
+test("旁证历史分别显示不同首位，回看旧包不替换最新运行操作", async () => {
+  const first = savedFingerprint();
+  const second = savedFingerprint(53);
+  second.result.ranking[0].id = "delta";
+  const history = [first, second, { id: 55, work_id: 8, status: "running" }];
+  const page = await fingerprintPreview(history);
+  const choices = page.node("preview-fingerprint-history");
+  assert.match(choices.textContent, /第 1 次.*alpha.*第 2 次.*delta/);
+  choices.children[0].click();
+  assert.equal(page.node("preview-fingerprint-start").disabled, true);
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, false);
+  history[2].status = "error";
+  await page.refresh([run(8, primary), run(7, primary)]);
+  assert.equal(page.node("preview-fingerprint-package").textContent, "fixture-41");
+  assert.equal(page.node("preview-fingerprint-start").textContent, "再次发起旁证");
+  assert.equal(page.fingerprintSubmissions.length, 0);
+});
+
+test("旁证迟到提交不覆盖另一作品或触发另一作品重读", async () => {
+  const page = await fingerprintPreview([]);
+  const original = page.context.fetch;
+  const late = deferred();
+  let reads = 0;
+  page.context.fetch = (path, options) => {
+    if (path === "/api/model-fingerprint/runs") return late.promise;
+    if (path === "/api/model-fingerprint/runs?work_id=7") reads++;
+    return original(path, options);
+  };
+  page.node("preview-fingerprint-start").click();
+  page.node("preview-next").click();
+  await settle();
+  late.resolve(Response.json({ id: 77 }, { status: 202 }));
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(page.node("preview-fingerprint-message").hidden, true);
+  assert.equal(page.node("preview-fingerprint-details").open, false);
+  assert.equal(page.node("single-preview").src, "/api/runs/7/preview");
+});
+
 test("作品预览旁证默认只读历史，明确点击后才提交", async () => {
   const current = run(8, primary);
   const page = await generationPage([current], [primary]);
@@ -1775,4 +2021,38 @@ test("作品预览旁证显示运行中的当前题次和已记录事实", async
   assert.match(page.node("preview-fingerprint-status").textContent, /采样中/);
   assert.match(page.node("preview-fingerprint-result").textContent, /正在采样第 2\/3 题/);
   assert.match(page.node("preview-fingerprint-result").textContent, /gpt-5-nano/);
+});
+
+test("作品预览旁证可以取消排队中的运行", async () => {
+  const current = run(8, primary);
+  const page = await generationPage([current], [primary]);
+  const originalFetch = page.context.fetch;
+  const writes = [];
+  let active = { id: 11, work_id: 8, status: "queued", model: primary.model, created_at: new Date().toISOString() };
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/model-fingerprint/runs?work_id=8") return Response.json(active ? [active] : []);
+    if (path === "/api/model-fingerprint/runs") {
+      active = { ...active, status: "queued" };
+      return Response.json({ id: active.id }, { status: 202 });
+    }
+    const fingerprintCancel = /^\/api\/model-fingerprint\/runs\/(\d+)\/cancel$/.exec(path);
+    if (fingerprintCancel) {
+      writes.push({ id: Number(fingerprintCancel[1]), ...JSON.parse(options.body) });
+      active = { ...active, status: "error", error: "模型指纹运行已取消。" };
+      return Response.json({ id: Number(fingerprintCancel[1]) }, { status: 202 });
+    }
+    return originalFetch(path, options);
+  };
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(8).preview.click();
+  await settle();
+  page.node("preview-fingerprint-start").click();
+  await settle();
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, false);
+  page.node("preview-fingerprint-cancel").click();
+  await settle();
+  assert.deepEqual(writes, [{ id: 11, work_id: 8 }]);
+  assert.equal(page.node("preview-fingerprint-cancel").hidden, true);
 });

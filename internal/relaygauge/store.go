@@ -133,6 +133,8 @@ type runTask struct {
 	owner           *store
 	totalTimeout    time.Duration
 	idleTimeout     time.Duration
+	autoRetries     int
+	autoGeneration  uint64
 }
 
 type store struct {
@@ -159,6 +161,9 @@ type store struct {
 	schedulerWake            chan struct{}
 	pendingTasks             map[int64]runTask
 	fingerprintPackage       fingerprintPackage
+	fingerprintPackages      map[string]fingerprintPackage
+	fingerprintNodes         string
+	fingerprintVerifyMu      sync.Mutex
 	fingerprintPending       map[int64]fingerprintTask
 	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
@@ -242,9 +247,11 @@ func (s *store) start(ctx context.Context, database string) error {
 		err = s.ensureLegacyProxyNode(ctx)
 	}
 	if err == nil {
-		_, err = s.conn.ExecContext(ctx, `UPDATE auto_pelican_settings
-            SET next_check_ms = IF(enabled, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED)
-                + interval_minutes * 60000, 0) WHERE id = 1`)
+		_, err = s.conn.ExecContext(ctx, `UPDATE auto_pelican_settings a
+			JOIN auto_pelican_request_settings r ON r.id = a.id
+			SET a.next_check_ms = IF(a.enabled AND r.mode = 'time',
+				CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) + a.interval_minutes * 60000, 0)
+			WHERE a.id = 1`)
 	}
 	if err == nil {
 		err = releaseLock(ctx, s.conn, initializationLock)
@@ -258,6 +265,7 @@ func (s *store) start(ctx context.Context, database string) error {
 	s.billingWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
+	s.fingerprintPackages = make(map[string]fingerprintPackage)
 	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
@@ -638,6 +646,37 @@ func (s *store) initialize(ctx context.Context) error {
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_control (
+			id TINYINT NOT NULL PRIMARY KEY,
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			package_version VARCHAR(128) CHARACTER SET ascii NULL,
+			package_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+			updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO model_fingerprint_control (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_stops (
+ run_id BIGINT PRIMARY KEY,
+ reason VARCHAR(128) NOT NULL
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_releases (
+            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            nodes TEXT CHARACTER SET ascii NOT NULL,
+            previous_version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
+            activated BOOLEAN NOT NULL DEFAULT FALSE,
+            revoked BOOLEAN NOT NULL DEFAULT FALSE
+        ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_active_nodes (
+            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+        ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_ready (
+            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            rollback_vote BOOLEAN NOT NULL,
+            checked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+        ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,
             enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -645,6 +684,18 @@ func (s *store) initialize(ctx context.Context) error {
             next_check_ms BIGINT NOT NULL DEFAULT 0
         ) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO auto_pelican_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
+			id TINYINT NOT NULL PRIMARY KEY,
+			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',
+			request_threshold INT UNSIGNED NOT NULL DEFAULT 200,
+			retry_count INT UNSIGNED NOT NULL DEFAULT 0,
+			request_count BIGINT UNSIGNED NOT NULL DEFAULT 0
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS auto_pelican_counted_requests (
+			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO auto_pelican_request_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS workspace_notifications (
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			kind VARCHAR(40) CHARACTER SET ascii NOT NULL,
@@ -683,6 +734,11 @@ func (s *store) initialize(ctx context.Context) error {
 			group_name TEXT NOT NULL,
 			multiplier DECIMAL(18,8) NOT NULL DEFAULT 1
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS auto_pelican_generations (
+			id TINYINT NOT NULL PRIMARY KEY,
+			generation BIGINT UNSIGNED NOT NULL DEFAULT 0
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO auto_pelican_generations (id) VALUES (1)`,
 		// Keep the runs status enum compatible with installations using the existing database grants.
 		`CREATE TABLE IF NOT EXISTS run_request_details (
             run_id BIGINT NOT NULL PRIMARY KEY, automatic BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1128,6 +1184,12 @@ func (s *store) completeRun(task runTask) {
 		}
 	} else {
 		html, metrics, err = s.generateWithProgress(task)
+		for retry := 0; err != nil && retry < task.autoRetries && s.ctx.Err() == nil; retry++ {
+			if !s.prepareAutoPelicanRetry(task) {
+				break
+			}
+			html, metrics, err = s.generateWithProgress(task)
+		}
 	}
 	status := "success"
 	var output, message any = html, nil

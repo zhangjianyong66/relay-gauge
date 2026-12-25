@@ -34,7 +34,7 @@
 
 - **日常本机**：默认 `./scripts/test.sh affected`。选测通过且覆盖了改动风险时不重复跑 `full`；浏览器改动由该入口自动追加 `accept`。要先确认选择理由可运行 `affected --dry-run`，它只显示范围，不算测试通过。
 - **合并前本机**：一般需求由完整 CI 负责全量覆盖；需要本机合并前确认时运行 `full`，若改动涉及浏览器再运行 `accept`（或已由浏览器范围的 `affected` 完整执行）。测试基础设施/编排器、跨领域重大改动、数据库或并发核心逻辑，以及选测风险不明时，本机追加 `full`；落盘风险再选 `disk`，并发风险再选 `race`，不是默认把所有矩阵入口叠加。
-- **CI**：PR 包含最新 main 基线后并行运行 `quick`、`full` 和 `browser_accept`，另有独立安全检查。`quick` 与 `full` 的 Node/普通 Go 用例重叠，但保留为较早给出快速结果的独立 job；`full` 保证全 Node/Go 与隔离 MySQL，`browser_accept` 保证浏览器关键路径；过期 PR 上完整测试 job 被跳过不视为通过，更新基线后须等待重跑。
+- **CI**：推送到 `reg` 后，安全检查通过即并行运行 `quick`、`full` 和 `browser_accept`。`quick` 与 `full` 的 Node/普通 Go 用例重叠，但保留为较早给出快速结果的独立 job；`full` 保证全 Node/Go 与隔离 MySQL，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
 
 临时 MySQL 优先使用 tmpfs，不可用时自动选择本轮私有磁盘临时目录；`disk` 强制私有磁盘。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
 
@@ -46,7 +46,7 @@
 
 1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。
 2. 运行编排器回归及选中的 Node 测试。常规回归环境不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
-3. 按需创建并核验私有临时 MySQL，浏览器验收及手动调试另起本地模拟上游。
+3. 按需创建并核验私有临时 MySQL。`full`、`disk` 和全仓 `affected` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
 4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
 6. 任一检查失败时返回非零状态。
@@ -125,9 +125,22 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 ### 持续集成
 
-GitHub Actions 只在目标为 `main` 的 Pull Request 上运行。PR 先检查分支是否包含最新 `main` 基线；过期时仍运行 `Security checks`，但跳过 `quick`、`full` 与 `browser_accept`，提示更新分支，更新产生的 `synchronize` 事件再运行完整检查。合并后的 `main` push 不再重复启动这套 CI，因为合并前的 PR 检查已经作为 `main` 的合并门禁完成。`Security checks` 验证[公共扫描与本地钩子](deployment.md#敏感信息检查)，检查传入提交范围、提交信息及当前文件；不加载本机私有规则。每次 Pull Request 的 CI job 结束后，若仓库 Actions secret `FEISHU_WEBHOOK_URL` 已配置，则向飞书自定义机器人发送分支新鲜度、各 job 结果和运行链接；过期 PR 标为等待更新，不误报为测试失败。来自 fork 的 PR 不会获得仓库 secret，因此跳过飞书通知；通知发送失败不改变 CI 结果。`Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL` 和 `PR source branch is reg` 都是 `main` 的必需检查。`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
+2026-12-25 确认：`reg` 先集成、后验证，`main` 合并前必须通过验证。
 
-`PR source branch is reg` 独立使用 `pull_request_target`，只读取 PR 来源元数据，不检出或执行 PR 代码。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若来源检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径并修复策略，再编辑 PR 描述触发来源复查，无需重新推送或重跑完整回归。
+- **功能 PR → `reg`**：不触发 PR 测试，不要求等 CI 通过才能合并。合并或直接推送更新 `reg` 后触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。失败保留红色结果，不阻塞后续功能合入 `reg`。
+- **`reg` → `main`**：PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
+
+`Security checks` 先运行[公共扫描与本地钩子](deployment.md#敏感信息检查)自测，再用 `python3 -I -B` 逐个运行 `scripts/test_*_check.py` 和 `scripts/test_security_hooks*.py`，任一失败即停止。已纳入交付检查 `test_delivery_check.py` 和钩子修复 `test_security_hooks_repair.py`。工单与交付检查共用模拟 `gh`，钩子诊断和修复使用临时 Git 仓库，无需联网或登录，也不修改检出仓库的 Git 配置。
+
+随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
+
+`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
+
+编排器自测不允许跳过。各入口和 CI 都核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
+
+`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
+
+`PR source branch is reg` 独立使用 `pull_request_target`，校验来源为同仓库 `reg` 后，按 PR 的基线和源提交查询共同祖先，确认源提交包含基线。不检出或执行 PR 代码。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若来源检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径并修复策略，再编辑 PR 描述触发来源复查，无需重新推送或重跑完整回归。
 
 ### 测试成本与信号
 

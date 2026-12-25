@@ -12,6 +12,7 @@
 - .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
 - .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及模型指纹旁证的实现边界。
 - docs/model-fingerprint-design.md — 查看模型指纹旁证设计、离线特征包构建/校验工具、已接入的采样评分/取消运行和仍待完成的验收条件。
+- docs/model-fingerprint-acceptance.md — 复现双入口隔离整链与浏览器模拟验收，核对合成包摘要、失败和未验证项。
 - .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
 - .trellis/spec/guides/batch-generation.md — 查看自动批量生成鹈鹕测试图的触发条件与调度规则。
 - .trellis/spec/guides/go-project-layout.md — 查看已确认的 Go 目录规划、迁移范围和兼容边界。

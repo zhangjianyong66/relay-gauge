@@ -39,9 +39,6 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 		if n > 0 {
 			idle.received(receivedAt)
 		}
-		if ctx.Err() != nil {
-			return completion.requestError(ctx, ctx.Err(), true)
-		}
 		withinLimit := min(n, remaining)
 		finished := decoder.Decode(buf[:withinLimit], readErr != nil, func(frame []byte) bool {
 			if firstFrame {
@@ -50,7 +47,7 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 			}
 			kind, delta, err := completion.readEvent(frame, &output)
 			eventErr = err
-			if delta != "" {
+			if delta != "" && ctx.Err() == nil {
 				completion.Metrics.Characters += int64(utf8.RuneCountInString(delta))
 				lastOutput := receivedAt.UnixMilli()
 				completion.Metrics.LastOutputAtMS = &lastOutput
@@ -62,7 +59,7 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 					progress(completion.Metrics)
 				}
 			}
-			return kind == "response.completed" || err != nil || ctx.Err() != nil
+			return kind == "response.completed" || err != nil
 		})
 		if ctx.Err() != nil {
 			return completion.requestError(ctx, ctx.Err(), true)
@@ -87,6 +84,24 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 	}
 }
 
+type responsePart struct {
+	Type string `json:"type"`
+}
+
+type responseItem struct {
+	Type    string         `json:"type"`
+	Content []responsePart `json:"content"`
+}
+
+func (item responseItem) refused() bool {
+	for _, part := range item.Content {
+		if part.Type == "refusal" {
+			return true
+		}
+	}
+	return item.Type == "refusal"
+}
+
 func (completion *Completion) readEvent(frame []byte, output *strings.Builder) (kind, delta string, err error) {
 	name, data := sse.Fields(frame)
 	data = bytes.TrimSpace(data)
@@ -102,6 +117,8 @@ func (completion *Completion) readEvent(frame []byte, output *strings.Builder) (
 		Delta    *string         `json:"delta"`
 		Usage    json.RawMessage `json:"usage"`
 		Response json.RawMessage `json:"response"`
+		Part     json.RawMessage `json:"part"`
+		Item     json.RawMessage `json:"item"`
 	}
 	if !utf8.Valid(data) || json.Unmarshal(data, &event) != nil || event == nil {
 		return "", "", completion.fail("invalid_stream", errInvalidEvent)
@@ -117,6 +134,13 @@ func (completion *Completion) readEvent(frame []byte, output *strings.Builder) (
 		return name, *event.Delta, nil
 	}
 	completion.recordOutputTokens(event.Usage)
+	var item responseItem
+	var part responsePart
+	if name == "response.refusal.delta" || name == "response.refusal.done" ||
+		(len(event.Part) > 0 && json.Unmarshal(event.Part, &part) == nil && part.Type == "refusal") ||
+		(len(event.Item) > 0 && json.Unmarshal(event.Item, &item) == nil && item.refused()) {
+		completion.Refused = true
+	}
 	switch name {
 	case "response.completed", "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
 		return name, "", completion.terminalEvent(name, event.Response)
@@ -131,6 +155,7 @@ func (completion *Completion) terminalEvent(name string, raw json.RawMessage) er
 		Model             string          `json:"model"`
 		Error             json.RawMessage `json:"error"`
 		Usage             json.RawMessage `json:"usage"`
+		Output            json.RawMessage `json:"output"`
 		IncompleteDetails struct {
 			Reason string `json:"reason"`
 		} `json:"incomplete_details"`
@@ -140,6 +165,13 @@ func (completion *Completion) terminalEvent(name string, raw json.RawMessage) er
 	}
 	completion.ResponseModel = response.Model
 	completion.recordOutputTokens(response.Usage)
+	var items []responseItem
+	if len(response.Output) > 0 {
+		_ = json.Unmarshal(response.Output, &items)
+		for _, item := range items {
+			completion.Refused = completion.Refused || item.refused()
+		}
+	}
 	switch {
 	case name == "response.failed" || name == "error" || response.Status == "failed":
 		return completion.fail("failed", errFailed)

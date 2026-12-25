@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"embed"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -419,10 +420,39 @@ func SelfTest(sourceDir, packageDir string) error {
 	if !bytes.Equal(fullJSON, compactJSON) {
 		return errors.New("complete and compact package scores differ")
 	}
-	if fullAnalysis.ProbabilityStatus != "reference_calibrated" || len(fullAnalysis.Results) != ExpectedCandidates {
-		return fmt.Errorf("SDK self-test did not produce a calibrated ranking for all candidates (decision=%s, calibration=%s, candidates=%d)", fullAnalysis.Decision, fullAnalysis.ProbabilityStatus, len(fullAnalysis.Results))
+	var metadata manifest
+	data, err := os.ReadFile(filepath.Join(packageDir, ManifestName))
+	if err != nil || json.Unmarshal(data, &metadata) != nil {
+		return errors.New("SDK self-test requires a package manifest")
+	}
+	want := "reference_calibrated"
+	switch metadata.Calibration {
+	case "embedded in pinned detector; SDK self-test required":
+	case "uncalibrated ranking explicitly approved":
+		if !withoutCalibration(packageDir) {
+			return errors.New("ranking-only package must omit calibration and its binding")
+		}
+		want = "unavailable"
+	default:
+		return errors.New("unsupported package calibration policy")
+	}
+	if fullAnalysis.Decision != "scored" || fullAnalysis.ProbabilityStatus != want || len(fullAnalysis.Results) != ExpectedCandidates {
+		return fmt.Errorf("SDK self-test ranking does not match the manifest (decision=%s, calibration=%s, candidates=%d)", fullAnalysis.Decision, fullAnalysis.ProbabilityStatus, len(fullAnalysis.Results))
 	}
 	return nil
+}
+
+func withoutCalibration(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, DetectorName))
+	if err != nil || len(data) < 4 {
+		return false
+	}
+	size := int(binary.LittleEndian.Uint32(data))
+	var header struct {
+		Calibration *json.RawMessage `json:"calibration"`
+		Digest      *json.RawMessage `json:"calibration_sha256"`
+	}
+	return size > 0 && size <= len(data)-4 && json.Unmarshal(data[4:4+size], &header) == nil && header.Calibration == nil && header.Digest == nil
 }
 
 func deterministicOutputs() []lmfpd.Output {

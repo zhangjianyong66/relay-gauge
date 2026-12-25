@@ -33,7 +33,10 @@ def private_rules():
         if error.returncode == 1:
             return []  # Public checkout, no private list configured.
         raise
-    path = Path(name)
+    return [rule.lower().encode() for rule in read_private_settings(Path(name))]
+
+
+def read_private_settings(path):
     info = path.lstat()
     if (not path.is_absolute() or path.resolve().is_relative_to(ROOT) or
             not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
@@ -43,7 +46,7 @@ def private_rules():
     if not isinstance(rules, list) or not rules or not all(
             isinstance(s, str) and s.strip() and '\n' not in s for s in rules):
         raise ValueError('invalid private settings')
-    return [s.lower().encode() for s in rules]
+    return rules
 
 
 def read_file(path):

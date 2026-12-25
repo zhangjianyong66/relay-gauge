@@ -262,6 +262,39 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		}
 		runs, err := fingerprints.fingerprintRunsForWork(workID)
 		writeStoreResult(w, http.StatusOK, runs, err)
+	case "/api/model-fingerprint/status":
+		fingerprints, ok := h.store.(interface {
+			fingerprintAvailable() bool
+			previewFingerprintRoute(int64) (*fingerprintRouteSnapshot, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		status := map[string]any{"enabled": fingerprints.fingerprintAvailable()}
+		if r.URL.Query().Has("work_id") {
+			workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
+			if err != nil || workID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			route, err := fingerprints.previewFingerprintRoute(workID)
+			if err != nil {
+				writeStoreResult(w, http.StatusOK, nil, err)
+				return
+			}
+			status["current_route"] = route
+		}
+		writeJSON(w, http.StatusOK, status)
+	case "/api/model-fingerprint/package":
+		packages, ok := h.store.(interface {
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, packages.fingerprintPackageStatus())
 	case "/api/relays/browser/sites":
 		if h.relay == nil {
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
@@ -545,17 +578,40 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		var proxyURL string
 		var view detectionTimeoutSettingsView
 		var auto *autoPelicanSettings
-		if len(data) == 5 {
+		expectedFields := 3
+		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
+		retryRaw, hasRetry := data["auto_pelican_retry_count"]
+		if hasSchedule || hasRetry {
+			auto = &autoPelicanSettings{}
+		}
+		if hasSchedule {
+			expectedFields += 2
 			var enabled *bool
-			var minutes int
-			if json.Unmarshal(data["auto_pelican_enabled"], &enabled) != nil || enabled == nil ||
-				json.Unmarshal(data["auto_pelican_interval_minutes"], &minutes) != nil || (minutes < 5 || minutes > 1440) {
+			if json.Unmarshal(enabledRaw, &enabled) != nil || enabled == nil ||
+				json.Unmarshal(data["auto_pelican_interval_minutes"], &auto.IntervalMinutes) != nil || auto.IntervalMinutes < 5 || auto.IntervalMinutes > 1440 {
 				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关和 5–1440 分钟的检查间隔。")
 				return
 			}
-			auto = &autoPelicanSettings{Enabled: *enabled, IntervalMinutes: minutes}
+			auto.Enabled = *enabled
+			if mode, ok := data["auto_pelican_mode"]; ok {
+				expectedFields += 2
+				if json.Unmarshal(mode, &auto.Mode) != nil ||
+					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
+					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
+					return
+				}
+			}
 		}
-		if (len(data) != 3 && auto == nil) || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
+		if hasRetry {
+			expectedFields++
+			var retries *int
+			if json.Unmarshal(retryRaw, &retries) != nil || retries == nil || *retries < 0 || *retries > maxAutoPelicanRetryCount {
+				writeError(w, http.StatusBadRequest, "自动鹈鹕测试失败重试次数必须为 0–10 次。")
+				return
+			}
+			auto.RetryCount, auto.retryCountSet = *retries, true
+		}
+		if len(data) != expectedFields || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
 			json.Unmarshal(data["total_timeout_ms"], &view.TotalTimeoutMS) != nil ||
 			json.Unmarshal(data["idle_timeout_ms"], &view.IdleTimeoutMS) != nil {
 			writeError(w, http.StatusBadRequest, "工作台设置格式有误。")
@@ -711,6 +767,46 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeStoreResult(w, http.StatusOK, map[string]bool{"cancelled": true}, fingerprints.cancelFingerprintRun(input.WorkID, input.RunID))
+	case "/api/model-fingerprint/package":
+		var input struct {
+			Action  string `json:"action"`
+			Dir     string `json:"directory"`
+			Digest  string `json:"digest"`
+			Version string `json:"version"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || input.Action == "" {
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作无效。")
+			return
+		}
+		packages, ok := h.store.(interface {
+			switchFingerprintPackage(fingerprintPackage) error
+			rollbackFingerprintPackage() error
+			disableFingerprintPackage() error
+			revokeFingerprintPackage(string) error
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		var err error
+		switch input.Action {
+		case "activate":
+			err = packages.switchFingerprintPackage(fingerprintPackage{Directory: input.Dir, Digest: input.Digest, Version: input.Version})
+		case "rollback":
+			err = packages.rollbackFingerprintPackage()
+		case "revoke":
+			err = packages.revokeFingerprintPackage(input.Version)
+		case "disable":
+			err = packages.disableFingerprintPackage()
+		default:
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作不受支持。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, packages.fingerprintPackageStatus(), err)
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget
@@ -730,6 +826,36 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		ids, err := h.store.startRuns(stations)
 		writeStoreResult(w, http.StatusAccepted, map[string][]int64{"ids": ids}, err)
 	default:
+		fingerprintPath, hasFingerprintPrefix := strings.CutPrefix(path, "/api/model-fingerprint/runs/")
+		runID, hasCancelSuffix := strings.CutSuffix(fingerprintPath, "/cancel")
+		if hasFingerprintPrefix && hasCancelSuffix && runID != "" && strings.Trim(runID, "0123456789") == "" {
+			var input struct {
+				WorkID int64 `json:"work_id"`
+			}
+			if len(data) != 1 || json.Unmarshal(data["work_id"], &input.WorkID) != nil || input.WorkID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			id, err := strconv.ParseInt(runID, 10, 64)
+			if err != nil || id <= 0 {
+				writeError(w, http.StatusBadRequest, "运行编号无效。")
+				return
+			}
+			fingerprints, ok := h.store.(interface {
+				cancelFingerprintRun(int64, int64) error
+			})
+			if !ok {
+				writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+				return
+			}
+			err = fingerprints.cancelFingerprintRun(input.WorkID, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "作品或模型指纹运行不存在。")
+				return
+			}
+			writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+			return
+		}
 		runPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
 		id, hasSuffix := strings.CutSuffix(runPath, "/judgment")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {
