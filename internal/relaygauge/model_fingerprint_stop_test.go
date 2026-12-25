@@ -3,6 +3,10 @@ package relaygauge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -79,6 +83,55 @@ func TestGenerationFingerprintCancelBeforeScoreCommitMySQL(t *testing.T) {
 	}
 	if len(result.Questions) != 3 || result.EstimateUSD == nil || *result.EstimateUSD != "0.0015" {
 		t.Fatal("cancellation lost incurred costs")
+	}
+}
+
+type fingerprintBufferedBody struct {
+	io.ReadCloser
+	received chan struct{}
+	ctx      context.Context
+}
+
+func (body *fingerprintBufferedBody) Read(buffer []byte) (int, error) {
+	count, err := io.ReadFull(body.ReadCloser, buffer)
+	close(body.received)
+	select {
+	case <-body.ctx.Done():
+	case <-time.After(6 * time.Second):
+	}
+	return count, err
+}
+
+func TestGenerationFingerprintBufferedSSECancelMySQL(t *testing.T) {
+	received := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", numberSequence(296))
+		fmt.Fprint(writer, `data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":0},"output_tokens":30}}}`+"\n\n")
+	}))
+	defer upstream.Close()
+	_, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		target := fingerprintSampleTarget{BaseURL: upstream.URL, Model: task.Model, APIKey: task.APIKey, Cost: fingerprintCostSnapshot(task.Price), Authorize: task.authorize}
+		target.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			response, err := upstream.Client().Transport.RoundTrip(request)
+			if err == nil {
+				response.Body = &fingerprintBufferedBody{response.Body, received, request.Context()}
+			}
+			return response, err
+		})
+		var result fingerprintResult
+		sampleFingerprint(ctx, target, fingerprintQuestionRecorderFunc(func(record fingerprintQuestionRecord) {
+			result.Questions = append(result.Questions, record.question())
+		}))
+		return result, ctx.Err()
+	})
+	waitFingerprintRequest(t, received)
+	if err := peer.cancelFingerprintRun(work, id); err != nil {
+		t.Fatal(err)
+	}
+	_, result := fingerprintHistoryAt(t, peer, work, "cancelled")
+	if len(result.Questions) != 1 || result.Questions[0].Completed || result.Questions[0].Parsed != 0 || len(result.Ranking) != 0 || valueOrEmpty(result.EstimateUSD) != "0.0005" {
+		t.Fatal("cancellation discarded buffered SSE usage or accepted late text")
 	}
 }
 

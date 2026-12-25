@@ -39,9 +39,6 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 		if n > 0 {
 			idle.received(receivedAt)
 		}
-		if ctx.Err() != nil {
-			return completion.requestError(ctx, ctx.Err(), true)
-		}
 		withinLimit := min(n, remaining)
 		finished := decoder.Decode(buf[:withinLimit], readErr != nil, func(frame []byte) bool {
 			if firstFrame {
@@ -50,7 +47,7 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 			}
 			kind, delta, err := completion.readEvent(frame, &output)
 			eventErr = err
-			if delta != "" {
+			if delta != "" && ctx.Err() == nil {
 				completion.Metrics.Characters += int64(utf8.RuneCountInString(delta))
 				lastOutput := receivedAt.UnixMilli()
 				completion.Metrics.LastOutputAtMS = &lastOutput
@@ -62,7 +59,7 @@ func (completion *Completion) readStream(ctx context.Context, body io.Reader, st
 					progress(completion.Metrics)
 				}
 			}
-			return kind == "response.completed" || err != nil || ctx.Err() != nil
+			return kind == "response.completed" || err != nil
 		})
 		if ctx.Err() != nil {
 			return completion.requestError(ctx, ctx.Err(), true)
