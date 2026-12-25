@@ -46,7 +46,7 @@
 入口按以下顺序工作。
 
 1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。
-2. 运行编排器回归，再按范围检查脚本语法、执行 Python 专项和 Node 测试。常规回归环境不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
+2. 运行编排器回归，再按范围检查脚本语法、执行 Python 专项和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
 3. 按需创建并核验私有临时 MySQL。`full`、`disk` 和全仓 `affected` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
 4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
@@ -136,7 +136,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 - **功能 PR → `reg`**：不触发 PR 测试，不要求等 CI 通过才能合并。合并或直接推送更新 `reg` 后触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。失败保留红色结果，不阻塞后续功能合入 `reg`。
 - **`reg` → `main`**：PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
-`Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)，用 `python3 -I -B` 逐个执行全部专项，任一失败即停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
+`Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
 
 随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
 

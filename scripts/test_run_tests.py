@@ -634,7 +634,7 @@ class DeliverySelectionTests(unittest.TestCase):
         scripts = self.repo / "scripts"
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
-                     "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py"):
+                     "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
@@ -643,7 +643,11 @@ class DeliverySelectionTests(unittest.TestCase):
             target = self.repo / path
             if not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(f'print("executed {path}")\n')
+                target.write_text(f'''import unittest
+class Example(unittest.TestCase):
+    def test_selected(self):
+        print("executed {path}")
+''')
         self.git("add", "scripts")
         self.base = self.git("write-tree")
 
@@ -659,11 +663,15 @@ class DeliverySelectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         return json.loads(result.stdout.splitlines()[-1])
 
+    def assert_sample_selection(self, plan, expected):
+        sample = self.github | self.security
+        self.assertCountEqual([suite for suite in plan["python_tests"] if suite in sample], expected)
+
     def test_shared_github_changes_explain_both_suites_once(self):
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
-        self.assertCountEqual(plan["python_tests"], self.github)
+        self.assert_sample_selection(plan, self.github)
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             for suite in self.github:
                 self.assertTrue(any(source in reason and suite in reason for reason in plan["reasons"]))
@@ -671,7 +679,7 @@ class DeliverySelectionTests(unittest.TestCase):
     def test_rename_keeps_old_dependency_and_test_shared_by_repair(self):
         self.git("mv", "scripts/issue_check.py", "moved.py")
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
-        self.assertCountEqual(self.preview()["python_tests"], self.github | {
+        self.assert_sample_selection(self.preview(), self.github | {
             "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
 
     def test_affected_executes_preview_and_reports_failure(self):
@@ -679,7 +687,7 @@ class DeliverySelectionTests(unittest.TestCase):
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assertEqual(plan["python_tests"], [suite])
+        self.assert_sample_selection(plan, [suite])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -689,6 +697,25 @@ class DeliverySelectionTests(unittest.TestCase):
         stages = [stage for stage in report["stages"] if stage["name"] == suite]
         self.assertEqual([stage["status"] for stage in stages], ["fail"])
         self.assertGreaterEqual(stages[0]["duration_seconds"], 0)
+
+    def test_affected_and_ci_reject_skipped_cases(self):
+        suite = "scripts/test_delivery_check.py"
+        (self.repo / suite).write_text('''import unittest
+class Example(unittest.TestCase):
+    def test_unavailable(self):
+        self.skipTest("fixture")
+if __name__ == "__main__":
+    unittest.main()
+''')
+        self.gitleaks("8.30.1")
+        for args in (("affected", "--base", self.base), ("delivery",)):
+            with self.subTest(args=args):
+                output = self.repo / f"{args[0]}.json"
+                result = self.command(*args, "--report", str(output))
+                self.assertIn("skipped=1", result.stdout)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                report = json.loads(output.read_text())
+                self.assertIn((suite, "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
 
     def test_affected_and_ci_reject_unregistered_and_stale_suites(self):
         stale = "scripts/test_delivery_check.py"
@@ -703,6 +730,35 @@ class DeliverySelectionTests(unittest.TestCase):
                 for item in (stale, renamed, extra, "归属", "依赖"):
                     self.assertIn(item, result.stdout)
 
+    def test_registering_another_shared_suite_unblocks_selection_and_execution(self):
+        extra = "scripts/test_extra_guard.py"
+        (self.repo / extra).write_text('''import unittest
+class Extra(unittest.TestCase):
+    def test_extra(self):
+        print("executed scripts/test_extra_guard.py")
+''')
+        for args in (("affected", "--base", self.base), ("delivery",)):
+            result = self.command(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(extra, result.stdout)
+        with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
+            manifest.write(f'\nPYTHON_SUITES["{extra}"] = {{"scripts/gh_fixture.py"}}\n')
+        self.git("add", "scripts")
+        self.base = self.git("write-tree")
+        (self.repo / "scripts/gh_fixture.py").write_text("pass\n")
+        plan = self.preview()
+        self.assertTrue(self.github | {extra} <= set(plan["python_tests"]))
+        for args in (("affected", "--base", self.base), ("delivery",)):
+            self.gitleaks("8.30.1")
+            result = self.command(*args)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout.splitlines().count(f"executed {extra}"), 1)
+        shutil.copy2("scripts/test_run_tests.py", self.repo / "scripts/test_run_tests.py")
+        check = subprocess.run([sys.executable, "scripts/test_run_tests.py",
+                                "DeliverySelectionTests.test_shared_github_changes_explain_both_suites_once"],
+                               cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=20)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
     def gitleaks(self, version):
         tool = self.tools / "gitleaks"
         tool.write_text(f"#!/bin/sh\necho {version}\n")
@@ -716,11 +772,19 @@ class DeliverySelectionTests(unittest.TestCase):
         self.assertTrue(self.github | self.security <= set(executed))
         self.assertEqual(len(executed), len(set(executed)))
 
+    def test_version_probe_uses_filtered_test_environment(self):
+        self.env.update(MYSQL_HOST="fixture", HTTPS_PROXY="fixture", RELAYGAUGE_LIVE_PRICE_TEST="fixture")
+        self.gitleaks("8.30.1")
+        with (self.tools / "gitleaks").open("a") as tool:
+            tool.write('test -z "$MYSQL_HOST$HTTPS_PROXY$RELAYGAUGE_LIVE_PRICE_TEST"\n')
+        result = self.command("delivery")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_scanner_dependencies_require_pinned_tool_only_at_execution(self):
         for source in ("scripts/check_sensitive.py", ".gitleaks.toml", "scripts/reviewed-lines.json"):
             (self.repo / source).write_text("\n")
         plan = self.preview()
-        self.assertCountEqual(plan["python_tests"], self.security)
+        self.assert_sample_selection(plan, self.security)
         for version in (None, "8.30.0"):
             if version:
                 self.gitleaks(version)

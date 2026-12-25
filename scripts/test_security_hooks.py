@@ -65,6 +65,26 @@ class HookFixture(unittest.TestCase):
 
 
 class HookTests(HookFixture):
+    def test_preflight_requires_the_original_hook_startup_environment(self):
+        self.install()
+        tools = self.home / 'tools'
+        tools.mkdir()
+        local = self.home / '.local/bin'
+        local.mkdir(parents=True)
+        for name in ('git', 'dirname', 'python3', 'gitleaks'):
+            (tools / name).symlink_to(shutil.which(name, path=self.env['PATH']))
+        (local / 'bash').symlink_to(shutil.which('bash'))
+        self.env['PATH'] = str(tools)
+        for missing in ('bash', 'HOME'):
+            with self.subTest(missing=missing):
+                if missing == 'HOME':
+                    (tools / 'bash').symlink_to(shutil.which('bash'))
+                    del self.env['HOME']
+                hook = subprocess.run(['.githooks/pre-commit'], cwd=self.repo, env=self.env,
+                                      capture_output=True, timeout=30)
+                self.assertNotEqual(hook.returncode, 0)
+                self.preflight('runtime=missing')
+
     def test_preflight_rechecks_both_hooks_without_running_them(self):
         self.install()
         self.preflight('pre-commit=ok', 'commit-msg=ok', status=0)

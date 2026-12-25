@@ -54,9 +54,9 @@ class DeliveryTests(GitHubFixture):
         self.run_info = {"id": 81, "run_attempt": 2, "repository": {"full_name": REPO},
                          "event": "push", "head_branch": "reg", "head_sha": MERGE,
                          "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
-        self.jobs = [{"name": name, "head_sha": MERGE, "run_id": 81, "run_attempt": 2,
+        self.jobs = [{"id": number, "name": name, "head_sha": MERGE, "run_id": 81, "run_attempt": 2,
                       "head_branch": "reg", "status": "completed", "conclusion": "success"}
-                     for name in NAMES]
+                     for number, name in enumerate(NAMES, 1)]
         self.data[EXACT] = [{"total_count": 1, "workflow_runs": [self.run_info]}]
         self.data[SINCE_MERGE] = self.data[EXACT]
         self.data[JOBS] = [{"total_count": 4, "jobs": self.jobs}]
@@ -78,7 +78,7 @@ class DeliveryTests(GitHubFixture):
 
     def test_ci_only_proves_exact_attempt_without_issue_or_comment_access(self):
         self.pr.pop("body_html")
-        notice = dict(self.jobs[0], name="Notification", conclusion="skipped")
+        notice = dict(self.jobs[0], id=5, name="Notification", conclusion="skipped")
         self.data[JOBS] = [{"total_count": 5, "jobs": self.jobs[:2]},
                            {"total_count": 5, "jobs": self.jobs[2:] + [notice]}]
         report = self.ci(0, "--json")
@@ -111,6 +111,17 @@ class DeliveryTests(GitHubFixture):
         self.data[compare] = {"status": "ahead"}
         self.assertIsNone(self.ci(2, "--json")["contains_merge"])
 
+    def test_ci_only_does_not_infer_branch_membership_from_conflicting_evidence(self):
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        compare = f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"
+        for status, ancestor in (("ahead", "c" * 40), ("diverged", MERGE), ("behind", MERGE)):
+            with self.subTest(status=status):
+                self.data[compare] = {"status": status, "base_commit": {"sha": MERGE},
+                                      "merge_base_commit": {"sha": ancestor}}
+                report = self.ci(2, "--json")
+                self.assertIsNone(report["contains_merge"])
+                self.assertEqual(report["result"], "unverified")
+
     def test_ci_only_rejects_invalid_sources_or_incomplete_results_without_echoing_data(self):
         for change in ({"id": True}, {"run_attempt": 0}, {"event": "pull_request"}, {"head_sha": HEAD},
                        {"head_branch": "main"}, {"path": "other"}, {"repository": {"full_name": "other/project"}},
@@ -130,6 +141,16 @@ class DeliveryTests(GitHubFixture):
         for response in ("denied", "truncated", [{"total_count": 5, "jobs": self.jobs}]):
             self.data[JOBS] = response
             self.assertTrue(self.ci(2, "--json")["reasons"])
+
+    def test_ci_only_requires_named_distinct_job_entities_across_pages(self):
+        unnamed = dict(self.jobs[0], id=5, conclusion="failure")
+        del unnamed["name"]
+        for extra in ([unnamed], [dict(unnamed, name=" ")], []):
+            jobs = self.jobs + extra if extra else [dict(job, id=1) for job in self.jobs]
+            self.data[JOBS] = [{"total_count": len(jobs), "jobs": jobs[:1]},
+                               {"total_count": len(jobs), "jobs": jobs[1:]}]
+            with self.subTest(count=len(jobs)):
+                self.assertEqual(self.ci(2, "--json")["result"], "unverified")
 
     def test_ci_only_rechecks_identity_and_discards_all_jobs_on_attempt_change(self):
         first = runs(self.run_info)
@@ -210,6 +231,50 @@ class DeliveryTests(GitHubFixture):
             report = self.ci(1, "--wait", "--json")
             self.assertEqual((report["jobs"][NAMES[0]], report["elapsed_seconds"]), (conclusion, 0))
 
+    def test_ci_only_does_not_retry_after_observing_a_terminal_failure(self):
+        jobs = self.data[JOBS]
+        options = ("--wait", "--timeout-minutes", "1", "--json")
+        for source in ("run", "job"):
+            with self.subTest(source=source):
+                if source == "run":
+                    self.data[EXACT] = runs(dict(self.run_info, conclusion="cancelled"))
+                    self.data[JOBS] = "network"
+                else:
+                    active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+                    self.data[EXACT] = {"sequence": [active, "network"]}
+                    self.jobs[0]["conclusion"] = "failure"
+                    self.data[JOBS] = jobs
+                report = self.ci(2, *options)
+                self.assertEqual((report["elapsed_seconds"], report["retries"]), (0, 0))
+                if source == "run":
+                    self.assertEqual(report["conclusion"], "cancelled")
+                else:
+                    self.assertEqual(report["jobs"][NAMES[0]], "failure")
+                self.assertIn("网络", "".join(report["reasons"]))
+
+    def test_ci_only_keeps_same_attempt_failures_and_invalid_evidence(self):
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        success = runs(self.run_info)
+        green = self.data[JOBS]
+        for conclusion in ("failure", "cancelled", "skipped", None):
+            with self.subTest(conclusion=conclusion):
+                job = dict(self.jobs[0], conclusion=conclusion)
+                if conclusion is None:
+                    del job["status"]
+                self.data[EXACT] = {"sequence": [active, success]}
+                self.data[JOBS] = {"sequence": [[{"total_count": 1, "jobs": [job]}], green]}
+                report = self.ci(1 if conclusion else 2, "--wait", "--json")
+                self.assertEqual(report["elapsed_seconds"], 0)
+                if conclusion:
+                    self.assertEqual(report["jobs"][NAMES[0]], conclusion)
+        self.data[JOBS] = green
+        failed = runs(dict(self.run_info, conclusion="failure"))
+        for transitions in ([failed, active, success], [failed, success], [success, active, success]):
+            with self.subTest(rollback=len(transitions)):
+                self.data[EXACT] = {"sequence": transitions}
+                report = self.ci(1, "--wait", "--json")
+                self.assertEqual(report["elapsed_seconds"], 0)
+
     def test_ci_only_does_not_reuse_a_success_that_changed_status_during_verification(self):
         active = runs(dict(self.run_info, status="in_progress", conclusion=None))
         self.data[EXACT] = {"sequence": [runs(self.run_info), active]}
@@ -221,6 +286,13 @@ class DeliveryTests(GitHubFixture):
         report = self.ci(0, "--wait", "--json")
         self.assertEqual(report["elapsed_seconds"], 0)
         self.assertEqual(report["jobs"], dict.fromkeys(NAMES, "success"))
+
+    def test_argument_errors_do_not_echo_private_input(self):
+        for args in (("--pr", "private-input"), ("--wait", "--timeout-minutes", "private-input"),
+                     ("--phase", "private-input"), ("--private-option",)):
+            with self.subTest(option=args[0]):
+                self.run_check(2, self.prepare_gh({}), SCRIPT, "--ci-only", *args)
+                self.assertIn("--pr", self.stderr)
 
     def test_ci_only_rejects_mixed_arguments_before_querying_and_supports_other_targets(self):
         for args in (("--ci-only",), ("--ci-only", "--pr", "0"), ("--ci-only", "--pr", "325", "--phase", "after"),

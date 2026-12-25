@@ -226,9 +226,15 @@ def require_success(label, item, result):
         result.blockers.append(message)
 
 
-def required_jobs(run, path, api=read_api):
+def required_jobs(run, path, api=read_api, *, strict=False):
     jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
+    seen = set()
     for job in jobs:
+        if strict:
+            if (not isinstance(job.get("name"), str) or not job["name"].strip()
+                    or not positive(job.get("id")) or job["id"] in seen):
+                raise VerificationError("CI 任务名称或 ID 无效，或任务 ID 重复")
+            seen.add(job["id"])
         if (job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
                 or not positive(job.get("run_id")) or job["run_id"] != run["id"]
                 or not positive(job.get("run_attempt")) or job["run_attempt"] != run["run_attempt"]):
@@ -251,7 +257,10 @@ def contains_merge(merge, commit, api=read_api, *, strict=False):
         if strict:
             raise VerificationError("目标分支比较数据不完整或来源异常")
         return False
-    return comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == merge
+    ancestor = comparison["merge_base_commit"]["sha"]
+    if strict and comparison["status"] != {merge: "ahead", commit: "behind"}.get(ancestor, "diverged"):
+        raise VerificationError("目标分支比较状态与共同祖先矛盾")
+    return comparison["status"] == "ahead" and ancestor == merge
 
 
 def branch_tip(branch, api=read_api):
@@ -322,16 +331,32 @@ def check_ci(repository, branch, merge, merged_at, result):
         print(f"分支最新提交 CI：未运行 {tip}")
 
 
+@dataclass(frozen=True)
+class RunSnapshot:
+    run_id: Optional[int] = None
+    run_attempt: Optional[int] = None
+    status: Optional[str] = None
+    conclusion: Optional[str] = None
+
+    def transition(self, previous):
+        if previous.run_id is None:
+            return "first"
+        if self.run_id != previous.run_id or self.run_attempt < previous.run_attempt:
+            raise VerificationError("CI 运行 ID 变化或轮次倒退")
+        if self.run_attempt != previous.run_attempt:
+            return "new_attempt"
+        if self == previous:
+            return "stable"
+        return "conflict" if previous.status == "completed" else "advanced"
+
+
 @dataclass
 class CIReport:
     pr: int
     branch: str
     merge_sha: Optional[str] = None
     contains_merge: Optional[bool] = None
-    run_id: Optional[int] = None
-    run_attempt: Optional[int] = None
-    status: Optional[str] = None
-    conclusion: Optional[str] = None
+    run: RunSnapshot = field(default_factory=RunSnapshot)
     url: Optional[str] = None
     jobs: dict = field(default_factory=lambda: dict.fromkeys(REQUIRED, "unknown"))
     result: str = "blocked"
@@ -340,19 +365,35 @@ class CIReport:
     retries: int = 0
     elapsed_seconds: float = 0
 
+    def observe(self, run, url):
+        snapshot = RunSnapshot(run["id"], run["run_attempt"], run["status"], run["conclusion"])
+        transition = snapshot.transition(self.run)
+        if transition == "new_attempt":
+            self.jobs = dict.fromkeys(REQUIRED, "unknown")
+        if transition == "conflict":
+            self.reasons.append(f"同轮已完成的 CI 状态或结论变化：{OUTCOMES[self.run.conclusion]} → {OUTCOMES[outcome(run)]}")
+            self.jobs = {name: "unknown" if state == "success" else state for name, state in self.jobs.items()}
+            if self.run.conclusion != "success":
+                return transition
+        self.run = snapshot
+        self.url = url
+        return transition
+
     def progress(self):
-        if not self.run_id:
+        if not self.run.run_id:
             return "等待 CI：未出现"
         jobs = "，".join(f"{name}：{OUTCOMES[state]}" for name, state in self.jobs.items())
-        return f"等待 CI：{self.url} {self.status}；{jobs}"
+        return f"等待 CI：{self.url} {self.run.status}；{jobs}"
 
     def output(self, machine):
         if machine:
-            print(json.dumps(asdict(self), ensure_ascii=False))
+            fields = asdict(self)
+            fields.update(fields.pop("run"))
+            print(json.dumps(fields, ensure_ascii=False))
         else:
             relation = {None: "未知", True: "是", False: "否"}[self.contains_merge]
             print(f"PR #{self.pr} → {self.branch}，合并提交：{self.merge_sha or '未知'}，目标分支包含：{relation}")
-            print(f"CI：{self.url or '无'} {self.status or ''} {self.conclusion or ''}")
+            print(f"CI：{self.url or '无'} {self.run.status or ''} {self.run.conclusion or ''}")
             for name, state in self.jobs.items():
                 print(f"{name}：{OUTCOMES[state]}")
             print(f"查询 {self.query_count} 次，网络重试 {self.retries} 次，耗时 {self.elapsed_seconds} 秒")
@@ -379,15 +420,19 @@ class CIQuery:
         time.sleep(min(30, self.remaining()))
         self.remaining()
 
+    def once(self, endpoint, *options):
+        try:
+            return read_api(endpoint, *options, timeout=min(60, self.remaining()))
+        finally:
+            self.remaining()
+
     def __call__(self, endpoint, *options):
         while True:
             try:
-                return read_api(endpoint, *options, timeout=min(60, self.remaining()))
+                return self.once(endpoint, *options)
             except NetworkError:
                 if self.deadline is None or self.retries >= 3:
                     raise
-            finally:
-                self.remaining()
             self.pause()
             self.retries += 1
 
@@ -405,6 +450,7 @@ def inspect_ci(args, report, api):
     previous = None
     while True:
         tip = branch_tip(args.branch, api)
+        report.contains_merge = None
         report.contains_merge = tip == report.merge_sha or contains_merge(report.merge_sha, tip, api, strict=True)
         if not report.contains_merge:
             report.reasons.append("目标分支不包含合并提交")
@@ -424,19 +470,13 @@ def inspect_ci(args, report, api):
 def read_run(repository, report, api):
     run = exact_run(workflow(report.branch), report.merge_sha, api)
     if run is None:
-        if report.run_id is not None:
+        if report.run.run_id is not None:
             raise VerificationError("合并提交 CI 运行消失")
         return
     path = run_path(run, repository, report.branch, report.merge_sha)
     verified_outcome(run, "合并提交 CI")
-    if report.run_id is not None and (run["id"] != report.run_id or run["run_attempt"] < report.run_attempt):
-        raise VerificationError("CI 运行 ID 变化或轮次倒退")
-    if (report.run_attempt, report.status, report.conclusion) != (run["run_attempt"], run["status"], run["conclusion"]):
-        report.jobs = dict.fromkeys(REQUIRED, "unknown")
-    report.url = f"https://github.com/{repository}/{path}"
-    report.run_id, report.run_attempt = run["id"], run["run_attempt"]
-    report.status, report.conclusion = run["status"], run["conclusion"]
-    return run, path
+    transition = report.observe(run, f"https://github.com/{repository}/{path}")
+    return run, path, transition
 
 
 def inspect_run(repository, report, api):
@@ -444,25 +484,34 @@ def inspect_run(repository, report, api):
     if not current:
         report.reasons.append("合并提交 CI 未出现")
         return True
-    initial_attempt = report.run_attempt
+    initial_attempt = report.run.run_attempt
     while True:
-        run, path = current
-        jobs = required_jobs(run, path, api)
-        current = read_run(repository, report, api)
-        if run["run_attempt"] != report.run_attempt:
+        run, path, _ = current
+        failed_run = report.run.conclusion not in (None, "success")
+        jobs = required_jobs(run, path, api.once if failed_run else api, strict=True)
+        report.jobs = {name: verified_outcome(job, name) if job else "missing" for name, job in jobs.items()}
+        failures = [f"{name}：{OUTCOMES[state]}" for name, state in report.jobs.items()
+                    if state not in ("success", "missing", "in_progress", "waiting")]
+        current = read_run(repository, report, api.once if failed_run or failures else api)
+        transition = current[2]
+        if transition == "new_attempt":
             if api.deadline is None and run["run_attempt"] != initial_attempt:
                 report.reasons.append("CI 轮次连续变化，请重新检查")
                 return False
             continue
-        if (run["status"], run["conclusion"]) != (report.status, report.conclusion):
-            if run["status"] != "completed" and report.conclusion == "success" and api.deadline is not None:
+        if transition == "conflict":
+            return False
+        if transition == "advanced":
+            if failures:
+                report.reasons.extend(failures)
+                return False
+            if report.run.conclusion == "success" and api.deadline is not None:
                 continue
             report.reasons.append(f"复查时 CI 状态或结论变化：{OUTCOMES[outcome(current[0])]}")
-            return report.status != "completed"
+            return report.run.status != "completed"
         break
-    report.jobs = {name: verified_outcome(job, name) if job else "missing" for name, job in jobs.items()}
     for name, state in report.jobs.items():
-        if state == "missing" and report.status == "completed":
+        if state == "missing" and report.run.status == "completed":
             raise VerificationError(f"缺少必需任务：{name}")
     state = outcome(run)
     if state != "success":
@@ -472,8 +521,7 @@ def inspect_run(repository, report, api):
             report.reasons.append(f"{name}：{OUTCOMES[state]}")
     if not report.reasons:
         report.result = "passed"
-    return report.status != "completed" and all(
-        state in ("success", "missing", "in_progress", "waiting") for state in report.jobs.values())
+    return report.run.status != "completed" and not failures
 
 
 def ci_only(args):
@@ -617,8 +665,16 @@ def audit(args):
     return result.report(args.phase)
 
 
+class DeliveryParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("参数无效，请用 --help 核对参数名称和取值")
+
+    def invalid(self, message):
+        super().error(message)
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = DeliveryParser(description=__doc__)
     parser.add_argument("parent", type=int, nargs="?", help="父工单编号")
     parser.add_argument("pr", type=int, nargs="?", help="PR 编号")
     parser.add_argument("--phase", choices=("before", "after"))
@@ -631,17 +687,17 @@ if __name__ == "__main__":
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
     args = parser.parse_args()
     if args.timeout_minutes is not None and (not args.wait or not 1 <= args.timeout_minutes <= sys.maxsize):
-        parser.error("--timeout-minutes 仅限 --wait，须为正整数")
+        parser.invalid("--timeout-minutes 仅限 --wait，须为正整数")
     if args.ci_only:
         if args.ci_pr is None or any(value is not None for value in (args.parent, args.phase, args.closing)):
-            parser.error("--ci-only 需要 --pr，不接受工单和阶段参数")
+            parser.invalid("--ci-only 需要 --pr，不接受工单和阶段参数")
         args.pr = args.ci_pr
     elif args.pr is None or not args.phase or args.ci_pr is not None or args.json or args.wait:
-        parser.error("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
+        parser.invalid("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
     if args.closing is not None and (args.phase != "before" or args.closing < 1):
-        parser.error("--closing 仅限关单前的正整数编号")
+        parser.invalid("--closing 仅限关单前的正整数编号")
     if args.pr < 1 or not re.fullmatch(r"[\w./-]+", args.branch):
-        parser.error("PR 编号或分支名无效")
+        parser.invalid("PR 编号或分支名无效")
     try:
         raise SystemExit(ci_only(args) if args.ci_only else audit(args))
     except VerificationError as error:

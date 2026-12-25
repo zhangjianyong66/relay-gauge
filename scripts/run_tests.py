@@ -862,17 +862,17 @@ def execute(args, selection, env, report):
         report["orchestrator_passed"] = run_framework_tests()
     if args.mode in ("affected", "delivery"):
         if args.mode == "affected" and selection["tooling"]:
-            check_changed_scripts(selection["paths"])
+            check_changed_scripts(selection["paths"], env)
         if GITLEAKS_SUITES.keys() & set(selection["python_tests"]):
             from security_hooks import tool_status
             with measured_stage(report, "gitleaks_version"):
-                status = tool_status()
+                status = tool_status(env)
                 if status != "ok":
                     raise RuntimeError(f"安全专项需要 Gitleaks 8.30.1（{status}），请核对 PATH，按 docs/deployment.md 的敏感信息检查说明准备工具。")
         for suite in selection["python_tests"]:
             with measured_stage(report, suite):
                 print(f"运行 Python 专项 {suite}", flush=True)
-                subprocess.run([sys.executable, "-I", "-B", suite], env=env, check=True)
+                subprocess.run([sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite], env=env, check=True)
         if args.mode == "delivery":
             return
     if args.mode == "db-traffic":
@@ -933,15 +933,15 @@ def run_framework_tests():
     return passed
 
 
-def check_changed_scripts(paths):
+def check_changed_scripts(paths, env):
     for path in paths:
         file = Path(path)
         if not file.is_file() or not file.parts or file.parts[0] != "scripts":
             continue
         if file.suffix == ".py":
-            subprocess.run([sys.executable, "-m", "py_compile", str(file)], check=True)
+            subprocess.run([sys.executable, "-m", "py_compile", str(file)], env=env, check=True)
         elif file.suffix == ".sh":
-            subprocess.run(["bash", "-n", str(file)], check=True)
+            subprocess.run(["bash", "-n", str(file)], env=env, check=True)
 
 
 def interrupt(signum, frame):
