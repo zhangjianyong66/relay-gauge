@@ -460,15 +460,15 @@ test("workspace settings save retry-only changes and share the limit across peli
   page.node("detection-timeout-open").click();
   await settle();
   const retries = page.node("auto-pelican-retry-count");
-  assert.equal(retries.value, "0");
+  assert.equal(retries.value, "3");
   const save = async () => {
     page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
     await settle();
     return page.workspaceSaves.at(-1);
   };
-  retries.value = "3";
+  retries.value = "2";
   const updated = await save();
-  assert.equal(updated.auto_pelican_retry_count, 3);
+  assert.equal(updated.auto_pelican_retry_count, 2);
   assert.deepEqual(Object.keys(updated).sort(), ["auto_pelican_retry_count", "idle_timeout_ms", "proxy_url", "total_timeout_ms"]);
   assert.equal((await save()).auto_pelican_retry_count, undefined);
   page.node("detection-timeout-close").click();
@@ -486,6 +486,11 @@ test("workspace settings save retry-only changes and share the limit across peli
   const disabled = await save();
   assert.equal(disabled.auto_pelican_retry_count, 0);
   assert.equal(disabled.auto_pelican_request_threshold, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_retry_count = 0;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(retries.value, "0");
 });
 
 test("workspace settings can select request-count pelican checks", async () => {
