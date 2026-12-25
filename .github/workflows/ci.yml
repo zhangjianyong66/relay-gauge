@@ -1,9 +1,9 @@
 name: CI
 
 on:
-  pull_request:
+  push:
     branches:
-      - main
+      - reg
 
 permissions:
   contents: read
@@ -13,37 +13,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pr_freshness:
-    name: PR branch freshness
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
-    steps:
-      - name: Check out source history
-        uses: actions/checkout@v6
-        with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check whether the PR contains the current base
-        id: check
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-            echo "PR branch contains the current base commit."
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "PR branch is behind the current base; full checks will wait until the branch is updated."
-          fi
-
   security:
     name: Security checks
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -61,19 +33,15 @@ jobs:
       - name: Test scanner and local hooks
         run: python3 -I scripts/test_check_sensitive.py
 
-      - name: Check incoming commits and current files
+      - name: Check all commits pending for main and current files
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          ./scripts/check-sensitive.sh range "$BASE_SHA" "$HEAD_SHA"
+          ./scripts/check-sensitive.sh range refs/remotes/origin/main "$HEAD_SHA"
           ./scripts/check-sensitive.sh working
 
   quick:
-    needs:
-      - security
-      - pr_freshness
-    if: needs.pr_freshness.outputs.ready == 'true'
+    needs: security
     name: Quick checks
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -99,10 +67,7 @@ jobs:
         run: ./scripts/test.sh quick
 
   full:
-    needs:
-      - security
-      - pr_freshness
-    if: needs.pr_freshness.outputs.ready == 'true'
+    needs: security
     name: Full suite with isolated MySQL
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -142,10 +107,7 @@ jobs:
           retention-days: 14
 
   browser_accept:
-    needs:
-      - security
-      - pr_freshness
-    if: needs.pr_freshness.outputs.ready == 'true'
+    needs: security
     name: Browser acceptance with isolated MySQL
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -194,12 +156,11 @@ jobs:
 
   notify_feishu:
     needs:
-      - pr_freshness
       - security
       - quick
       - full
       - browser_accept
-    if: always()
+    if: ${{ !cancelled() && !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -208,8 +169,6 @@ jobs:
         continue-on-error: true
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
-          FRESHNESS_RESULT: ${{ needs.pr_freshness.result }}
-          FRESHNESS_READY: ${{ needs.pr_freshness.outputs.ready }}
           SECURITY_RESULT: ${{ needs.security.result }}
           QUICK_RESULT: ${{ needs.quick.result }}
           FULL_RESULT: ${{ needs.full.result }}
@@ -222,26 +181,13 @@ jobs:
           import json
           import os
 
-          ready = os.environ["FRESHNESS_READY"]
           results = {
-              "分支新鲜度": "已包含最新基线" if ready == "true" else "等待更新主分支" if ready == "false" else os.environ["FRESHNESS_RESULT"],
               "安全检查": os.environ["SECURITY_RESULT"],
               "快速检查": os.environ["QUICK_RESULT"],
               "全量测试": os.environ["FULL_RESULT"],
               "浏览器验收": os.environ["BROWSER_RESULT"],
           }
-          if os.environ["SECURITY_RESULT"] != "success" or os.environ["FRESHNESS_RESULT"] != "success":
-              overall = "失败"
-          elif ready == "false":
-              overall = "等待更新"
-          else:
-              job_results = (
-                  os.environ["SECURITY_RESULT"],
-                  os.environ["QUICK_RESULT"],
-                  os.environ["FULL_RESULT"],
-                  os.environ["BROWSER_RESULT"],
-              )
-              overall = "成功" if all(value == "success" for value in job_results) else "失败"
+          overall = "成功" if all(value == "success" for value in results.values()) else "失败"
           details = "\n".join(f"{name}：{value}" for name, value in results.items())
           text = (
               f"GitHub Actions CI {overall}\n"
