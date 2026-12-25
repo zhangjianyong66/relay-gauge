@@ -38,6 +38,7 @@ func (s *store) scheduleGenerations() {
 			_ = s.reapStoppedInstances()
 			continue
 		case <-autoCheck.C:
+			_ = s.processReviewReminders(time.Time{})
 			_ = s.processAutoPelican(time.Time{})
 		case <-retry.C:
 			_ = s.drainAutoPelican()

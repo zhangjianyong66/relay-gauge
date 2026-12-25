@@ -706,6 +706,9 @@ func (s *store) initialize(ctx context.Context) error {
 			enabled BOOLEAN NOT NULL,
 			events_json TEXT NOT NULL
 		) ENGINE=InnoDB`,
+		reviewReminderQueueSchema,
+		reviewReminderSettingsSchema,
+		`INSERT IGNORE INTO review_reminder_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS notification_triggers (
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			reason VARCHAR(16) CHARACTER SET ascii NOT NULL
@@ -1290,6 +1293,11 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
 			VALUES ('detection', ?, ?)`, id, outcome); err != nil {
 			return err
+		}
+		if outcome == "success" {
+			if err := scheduleReviewReminder(ctx, tx, id); err != nil {
+				return err
+			}
 		}
 		if err := finishPelicanRun(ctx, tx, id, outcome); err != nil {
 			return err
