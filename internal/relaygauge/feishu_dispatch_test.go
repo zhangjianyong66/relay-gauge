@@ -189,11 +189,16 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	received := make(chan string, 8)
 	resume := make(chan struct{})
 	mockRobot(t, func(w http.ResponseWriter, req *http.Request) {
-		received <- robotText(t, req, true)
+		text := robotText(t, req, true)
+		received <- text
 		select {
 		case <-resume:
 		case <-req.Context().Done():
 			t.Error("review or detection blocked by notification delivery")
+		}
+		if strings.Contains(text, "分组7") {
+			io.WriteString(w, `{"code":0}`)
+			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, `{"msg":"fixture-signature"}`)
@@ -212,6 +217,17 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	}
 	entry := open()
 	admin := robotAdmin(t, entry)
+	waitForResult := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if strings.Contains(admin(robotPath, "", 200).LastResult, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("push result %q not recorded", want)
+			}
+		}
+	}
 	admin(robotPath, robotConfig, 200)
 	admin(subscriptionsPath, robotSubscription, 200)
 	robotWork(t, entry, 1, "first", "timeout")
@@ -230,14 +246,7 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	robotWork(t, entry, 3, "expired", "success")
 	robotWork(t, entry, 3, "manual", "success")
 	close(resume)
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if strings.Contains(admin(robotPath, "", 200).LastResult, "503") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("push failure not recorded")
-		}
-	}
+	waitForResult("503")
 	entry.close()
 	restarted := open()
 	admin = robotAdmin(t, restarted)
@@ -253,4 +262,5 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	if !strings.Contains(nextRobotText(t, received), "分组7") {
 		t.Fatal("re-enabling replayed history or ignored the new subscription")
 	}
+	waitForResult("发送成功")
 }
