@@ -610,13 +610,22 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
 		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
-		if hasSchedule || hasRetry || hasValidity {
+		cooldownRaw, hasCooldown := data["auto_pelican_cooldown_minutes"]
+		if hasSchedule || hasRetry || hasValidity || hasCooldown {
 			auto = &autoPelicanSettings{}
 		}
 		if hasValidity {
 			expectedFields++
 			if json.Unmarshal(validityRaw, &auto.ValidityMinutes) != nil || auto.ValidityMinutes < 5 || auto.ValidityMinutes > 1440 {
 				writeError(w, http.StatusBadRequest, "检测有效期必须为 5–1440 分钟。")
+				return
+			}
+		}
+		if hasCooldown {
+			expectedFields++
+			if json.Unmarshal(cooldownRaw, &auto.CooldownMinutes) != nil || auto.CooldownMinutes < 1 || auto.CooldownMinutes > 1440 ||
+				hasValidity && auto.CooldownMinutes > auto.ValidityMinutes {
+				writeError(w, http.StatusBadRequest, "最小冷却时间须至少为 1 分钟且不能超过检测有效期。")
 				return
 			}
 		}

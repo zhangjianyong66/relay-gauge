@@ -189,7 +189,7 @@ func TestPelicanValiditySettingsMySQL(t *testing.T) {
 	}
 	check(first, combinedPelicanFields, 120)
 	for _, minutes := range []int{5, 1440} {
-		check(first, fmt.Sprintf(`,"auto_pelican_validity_minutes":%d`, minutes), float64(minutes))
+		check(first, fmt.Sprintf(`,"auto_pelican_validity_minutes":%d,"auto_pelican_cooldown_minutes":5`, minutes), float64(minutes))
 		check(second, `,"auto_pelican_retry_count":1`, float64(minutes))
 	}
 	handler := newHandler(second, false)

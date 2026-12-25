@@ -483,6 +483,35 @@ test("combined checks show rolling validity without sending a legacy timer", asy
   assert.equal(validity.value, "60");
 });
 
+test("combined checks share a base threshold and cap cooldown at the current validity", async () => {
+  const page = await generationPage();
+  page.workspaceSettings.auto_pelican_mode = "combined";
+  page.node("detection-timeout-open").click();
+  await settle();
+  const threshold = page.node("auto-pelican-request-threshold");
+  const cooldown = page.node("auto-pelican-cooldown");
+  assert.equal(threshold.disabled, false);
+  assert.equal(threshold.value, "200");
+  assert.equal(cooldown.required, true);
+  assert.equal(cooldown.value, "15");
+  assert.equal(cooldown.max, "120");
+  const validity = page.node("auto-pelican-validity");
+  validity.value = "5";
+  validity.dispatchEvent(new Event("input"));
+  assert.equal(cooldown.max, "5");
+  threshold.value = "4294967295";
+  cooldown.value = "5";
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 4294967295);
+  assert.equal(page.workspaceSaves[0].auto_pelican_cooldown_minutes, 5);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_cooldown_minutes = 5;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(cooldown.value, "5");
+});
+
 test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();

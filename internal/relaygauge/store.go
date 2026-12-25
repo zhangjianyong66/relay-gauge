@@ -691,7 +691,8 @@ func (s *store) initialize(ctx context.Context) error {
 		`INSERT IGNORE INTO auto_pelican_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS pelican_trigger_settings (
 			id TINYINT NOT NULL PRIMARY KEY,
-			validity_minutes INT NOT NULL DEFAULT 120
+			validity_minutes INT NOT NULL DEFAULT 120,
+			cooldown_minutes INT NOT NULL DEFAULT 15
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO pelican_trigger_settings (id) VALUES (1)`,
 		pelicanProgressSchema,

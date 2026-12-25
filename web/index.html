@@ -552,12 +552,15 @@
           <label for="auto-pelican-request-threshold" id="auto-pelican-request-threshold-field" hidden>请求次数阈值
             <span class="settings-input-unit"><input id="auto-pelican-request-threshold" type="number" min="1" max="4294967295" step="1" placeholder="正整数"><span>次</span></span>
           </label>
+          <label for="auto-pelican-cooldown" id="auto-pelican-cooldown-field" hidden>最小冷却时间
+            <span class="settings-input-unit"><input id="auto-pelican-cooldown" type="number" min="1" max="120" step="1" disabled><span>分钟</span></span>
+          </label>
           <label for="auto-pelican-retry-count">失败后最多重试
             <span class="settings-input-unit"><input id="auto-pelican-retry-count" type="number" min="0" max="10" step="1" required><span>次</span></span>
           </label>
         </div>
         <small class="field-note" id="auto-pelican-legacy-note">固定时间可自定义 5–1440 分钟，开启、调整间隔或重启后等待一个完整间隔。请求次数按成功的 Codex CLI 请求累计，切换模式或修改阈值后重新累计。</small>
-        <small class="field-note" id="auto-pelican-validity-note" hidden>有效期为 5–1440 分钟，从最近一次成功生成起算。首次使用或过期后，Codex CLI 选定渠道即并行检测，不等待评审。即使业务失败也可能产生检测费用。</small>
+        <small class="field-note" id="auto-pelican-validity-note" hidden>有效期为 5–1440 分钟，冷却为 1 分钟至有效期，均从最近一次成功生成起算。首次使用或过期后，Codex CLI 选定渠道即并行检测，不等待评审。即使业务失败也可能产生检测费用。成功请求按站点、分组、模型分别累计；冷却内达标，冷却结束后下次使用再测。</small>
         <small class="field-note">失败或超时后最多重试 0–10 次，0 表示不重试。关闭后取消排队任务，当前尝试可完成，但不再重试。</small>
       </section>
       <p class="action-message" id="detection-timeout-message" role="status" hidden></p>

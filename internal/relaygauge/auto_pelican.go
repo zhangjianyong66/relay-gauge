@@ -10,6 +10,7 @@ type autoPelicanSettings struct {
 	Enabled          bool   `json:"auto_pelican_enabled"`
 	IntervalMinutes  int    `json:"auto_pelican_interval_minutes"`
 	ValidityMinutes  int    `json:"auto_pelican_validity_minutes"`
+	CooldownMinutes  int    `json:"auto_pelican_cooldown_minutes"`
 	NextCheckMS      int64  `json:"auto_pelican_next_check_ms"`
 	Mode             string `json:"auto_pelican_mode"`
 	RequestThreshold uint32 `json:"auto_pelican_request_threshold"`
@@ -37,12 +38,13 @@ func (settings autoPelicanSettings) intervalMS() int64 {
 func lockAutoPelican(ctx context.Context, tx *sql.Tx) (autoPelicanSettings, error) {
 	var settings autoPelicanSettings
 	err := tx.QueryRowContext(ctx, `SELECT a.enabled, a.interval_minutes, a.next_check_ms,
-  r.mode, r.request_threshold, r.retry_count, r.request_count, g.generation, p.validity_minutes
+  r.mode, r.request_threshold, r.retry_count, r.request_count, g.generation, p.validity_minutes, p.cooldown_minutes
   FROM auto_pelican_settings a JOIN auto_pelican_request_settings r ON r.id = 1
 	  JOIN auto_pelican_generations g ON g.id = 1
 	  JOIN pelican_trigger_settings p ON p.id = 1
   WHERE a.id = 1 FOR UPDATE`).Scan(&settings.Enabled, &settings.IntervalMinutes, &settings.NextCheckMS,
-		&settings.Mode, &settings.RequestThreshold, &settings.RetryCount, &settings.requestCount, &settings.Generation, &settings.ValidityMinutes)
+		&settings.Mode, &settings.RequestThreshold, &settings.RetryCount, &settings.requestCount, &settings.Generation,
+		&settings.ValidityMinutes, &settings.CooldownMinutes)
 	return settings, err
 }
 
@@ -56,7 +58,7 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	}
 	if settings.Mode == autoPelicanModeCombined && settings.IntervalMinutes == 0 {
 		settings.IntervalMinutes = previous.IntervalMinutes
-	} else if (settings.retryCountSet || settings.ValidityMinutes != 0) && settings.IntervalMinutes == 0 {
+	} else if (settings.retryCountSet || settings.ValidityMinutes != 0 || settings.CooldownMinutes != 0) && settings.IntervalMinutes == 0 {
 		settings.Enabled = previous.Enabled
 		settings.IntervalMinutes = previous.IntervalMinutes
 	}
@@ -76,11 +78,21 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	if !settings.validTrigger() {
 		return validationError("请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
 	}
-	if settings.ValidityMinutes != 0 && settings.ValidityMinutes != previous.ValidityMinutes {
-		if settings.ValidityMinutes < 5 || settings.ValidityMinutes > 1440 {
-			return validationError("检测有效期必须为 5–1440 分钟。")
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE pelican_trigger_settings SET validity_minutes=? WHERE id=1`, settings.ValidityMinutes); err != nil {
+	if settings.ValidityMinutes == 0 {
+		settings.ValidityMinutes = previous.ValidityMinutes
+	}
+	if settings.CooldownMinutes == 0 {
+		settings.CooldownMinutes = previous.CooldownMinutes
+	}
+	if settings.ValidityMinutes < 5 || settings.ValidityMinutes > 1440 {
+		return validationError("检测有效期必须为 5–1440 分钟。")
+	}
+	if settings.CooldownMinutes < 1 || settings.CooldownMinutes > settings.ValidityMinutes {
+		return validationError("最小冷却时间须至少为 1 分钟且不能超过检测有效期。")
+	}
+	if settings.ValidityMinutes != previous.ValidityMinutes || settings.CooldownMinutes != previous.CooldownMinutes {
+		if _, err := tx.ExecContext(ctx, `UPDATE pelican_trigger_settings SET validity_minutes=?, cooldown_minutes=? WHERE id=1`,
+			settings.ValidityMinutes, settings.CooldownMinutes); err != nil {
 			return err
 		}
 	}
