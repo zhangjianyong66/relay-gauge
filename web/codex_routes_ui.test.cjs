@@ -296,7 +296,8 @@ async function routePage({
           if (quality && !options.method) {
             return Response.json({ quality, routes: [{ model: primaryModel, group_id: primaryGroup.id,
               quality_status: quality.policy === "strict" ? "paused" : "fail", strict_paused: true,
-              channels: [{ group_id: primaryGroup.id, judgment: "fail", status: "available" }] }] });
+              channels: [{ station_id: 1, station_name: "主站", group_id: primaryGroup.id, group_name: primaryGroup.name,
+                judgment: "fail", status: "available" }] }] });
           }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
@@ -863,6 +864,25 @@ test("升级预览严格模式影响，确认后暂停并可立即复测或修�
   await settle();
   assert.equal(page.node("history-ranking-model").value, primaryModel);
   assert.deepEqual(page.mutations, []);
+});
+
+test("暂停提示拒绝无效时长，取消临时放行不提交", async () => {
+  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+    quality: { policy: "strict", needs_confirmation: false } });
+  await page.open();
+  const status = page.row(primaryModel).status;
+  const duration = status.querySelector("select");
+  const action = status.querySelector("button");
+  assert.match(action.getAttribute("aria-label"), /临时放行.*主站.*主分组.*gpt-5/);
+  duration.value = "45";
+  action.click();
+  assert.match(page.node("codex-relay-message").textContent, /有效的临时放行时长/);
+  duration.value = "60";
+  page.answerConfirmation(false);
+  action.click();
+  await settle();
+  assert.equal(page.requests.includes("/api/codex/quality/override"), false);
+  assert.match(status.textContent, /无过关渠道/);
 });
 
 test("an unavailable saved route can be rebound and requires confirmation to delete", async () => {

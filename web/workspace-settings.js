@@ -490,6 +490,10 @@
   byId("egress-refresh").addEventListener("click", () => void readEgress());
   window.setInterval(() => {
     if (!document.hidden && egressData?.sites.some(s => s.mode === "auto")) void readEgress();
+    if (!document.hidden && currentPage === "models" && !routeDialog.open &&
+        [...routeDetails.values()].some(channel => Date.parse(channel.override_until) <= Date.now())) {
+      void readRelaySettings();
+    }
   }, 5000);
 
   function qualityPreview() {
@@ -501,7 +505,7 @@
     byId("route-quality").hidden = !qualitySettings;
     if (!qualitySettings) return;
     const hints = {
-      strict: "优先过关渠道，其次允许未评审的历史渠道；没有合格渠道时暂停转发。",
+      strict: "优先过关渠道，其次允许未评审的历史渠道，最后才使用临时放行的不过关渠道；否则暂停转发。",
       prefer_pass: "优先过关渠道；没有可用的过关渠道时按原顺序转发。",
       notify_only: "仅提示评审结果，按原顺序转发。",
     };
@@ -537,6 +541,45 @@
     });
   });
 
+  const overrideMinutes = [15, 30, 60, 120];
+
+  function renderQualityOverride(parent, model, channel, buttons) {
+    const ending = Boolean(channel.override_until);
+    if (!ending && (qualitySettings?.policy !== "strict" || channel.judgment !== "fail" || channel.status !== "available")) return;
+    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
+    const controls = element("div", "route-override");
+    const duration = element("select");
+    if (ending) {
+      controls.append(element("small", "", `放行至 ${clock(Date.parse(channel.override_until))}`));
+    } else {
+      duration.setAttribute("aria-label", `放行时长 ${label}`);
+      duration.append(...overrideMinutes.map(minutes => new Option(`${minutes} 分钟`, String(minutes))));
+      duration.value = "30";
+      controls.append(duration);
+      buttons.push(duration);
+    }
+    const action = routeButton(ending ? "提前结束" : "临时放行", label, () => {
+      const target = { station_id: channel.station_id, group_id: channel.group_id, model };
+      if (!ending) {
+        if (!overrideMinutes.some(minutes => String(minutes) === duration.value)) {
+          setMessage(relayMessage, "请选择有效的临时放行时长。", true);
+          return;
+        }
+        target.minutes = Number(duration.value);
+        if (!window.confirm(`临时放行「${label}」${target.minutes} 分钟？仅在没有过关或未评审渠道时使用，不改变人工结论、技术限制和恢复计划。`)) return;
+      }
+      void runRelayAction(async () => {
+        await request("/api/codex/quality/override", target, { method: ending ? "DELETE" : "POST" });
+        applyRouteOverview(await request(routesPath));
+        renderRoutes();
+        setMessage(relayMessage, `${label} 已${ending ? "结束临时放行" : "临时放行"}，仅影响新请求。`);
+      });
+    });
+    buttons.push(action);
+    controls.append(action);
+    parent.append(controls);
+  }
+
   function renderRoutes() {
     const groups = new Map(settings.groups.map(group => [group.id, group]));
     const known = new Map(stations.flatMap(station => stationGroups(station)
@@ -562,6 +605,7 @@
       const available = testChannel && route?.quality_status !== "unavailable";
       const judgment = route?.quality_status || (group && detectionConclusions.get(historyRowKey(group.station_id, group.id, model))?.judgment);
       const [label, tone] = judgment === "paused" ? ["无过关渠道", "warn"] :
+        judgment === "override" ? ["临时放行中", "warn"] :
         !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
         judgment === "fail" ? ["复测不过关", "warn"] : ["未评审", "pending"];
       const tr = element("tr");
@@ -571,7 +615,8 @@
       }
       const status = element("td");
       status.append(element("span", "route-tag " + tone, label));
-      if (judgment === "paused") status.append(element("small", "", "已暂停，请复测或修改路由"));
+      if (judgment === "paused") status.append(element("small", "", "已暂停，请复测、修改路由或临时放行"));
+      else if (judgment === "override") status.append(element("small", "", "评审不过关，应急转发中"));
       else if (available && judgment !== "pass") status.append(element("small", "", "仍在转发，请复测"));
       if (selected && selected !== primary) status.append(element("small", "", `当前使用渠道 ${selected.position}`));
       const actions = element("div", "route-actions");
@@ -610,6 +655,7 @@
             channel.status === "egress_unavailable" ? "出口不可用" : channel.status === "unavailable" ? "不可用" : "状态未知";
           item.append(element("small", channel.judgment === "fail" ? "route-channel-frozen" : "route-channel-available", detail));
         }
+        renderQualityOverride(channels.length === 1 ? status : item, model, channel, buttons);
         channelDetails.append(item);
       });
       if (channels.length > 1 || channels.some(channel => channel.status === "frozen")) routeCell.append(channelDetails);

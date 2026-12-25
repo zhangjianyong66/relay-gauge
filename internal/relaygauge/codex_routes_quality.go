@@ -21,6 +21,13 @@ type codexQualitySettings struct {
 }
 
 func (s *store) initCodexQuality(ctx context.Context) error {
+	if _, err := s.conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS codex_quality_overrides (
+		station_id BIGINT NOT NULL, group_id BIGINT NOT NULL,
+		model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+		expires_at DATETIME(3) NOT NULL, PRIMARY KEY (station_id, group_id, model)
+	) ENGINE=InnoDB`); err != nil {
+		return err
+	}
 	if _, err := s.conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS codex_quality_settings (
 		id TINYINT PRIMARY KEY, policy VARCHAR(16) CHARACTER SET ascii NOT NULL,
 		needs_confirmation BOOLEAN NOT NULL
@@ -59,18 +66,19 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT saved.group_id, COALESCE(s.id,0), COALESCE(s.name,''),
-		COALESCE(g.name,''), h.frozen_until, COALESCE(h.freeze_reason,''), k.ciphertext, m.models_json,
+		COALESCE(g.name,''), h.frozen_until, COALESCE(h.freeze_reason,''), o.expires_at, k.ciphertext, m.models_json,
 		COALESCE(e.blocked,0) OR (COALESCE(e.current_proxy_node_id,'')<>'' AND COALESCE(n.available,0)=0)
 		FROM JSON_TABLE(?, '$[*]' COLUMNS (pos FOR ORDINALITY, group_id BIGINT PATH '$')) saved
 		LEFT JOIN station_groups g ON g.id=saved.group_id
 		LEFT JOIN stations s ON s.id=g.station_id
 		LEFT JOIN codex_model_route_health h ON h.model=? AND h.group_id=g.id
+		LEFT JOIN codex_quality_overrides o ON o.station_id=s.id AND o.group_id=g.id AND o.model=? AND o.expires_at>UTC_TIMESTAMP(3)
 		LEFT JOIN relay_group_bindings b ON b.group_id=g.id AND g.active=1 AND b.unavailable=0 AND b.remote_key_id<>''
 		LEFT JOIN station_group_secrets k ON k.group_id=b.group_id
 		LEFT JOIN station_group_models m ON m.group_id=b.group_id AND BINARY m.base_url=BINARY s.base_url
 		LEFT JOIN station_egress_settings e ON e.node_id=? AND e.station_id=s.id
 		LEFT JOIN proxy_nodes n ON n.node_id=e.node_id AND n.id=e.current_proxy_node_id
-		ORDER BY saved.pos`, data, model, s.nodeID)
+		ORDER BY saved.pos`, data, model, model, s.nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -79,12 +87,15 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 	now := time.Now()
 	for rows.Next() {
 		channel := responsesRouteGroup{Position: len(channels) + 1, Status: "unavailable"}
-		var frozen sql.NullTime
+		var frozen, override sql.NullTime
 		var blocked bool
 		var sealed, cached []byte
 		if err := rows.Scan(&channel.GroupID, &channel.StationID, &channel.StationName, &channel.GroupName,
-			&frozen, &channel.FreezeReason, &sealed, &cached, &blocked); err != nil {
+			&frozen, &channel.FreezeReason, &override, &sealed, &cached, &blocked); err != nil {
 			return nil, err
+		}
+		if override.Valid {
+			channel.OverrideUntil = override.Time.UTC().Format(time.RFC3339Nano)
 		}
 		conclusion := judgments[detectionTarget{channel.StationID, channel.GroupID, model}]
 		if conclusion.Judgment != nil && conclusion.JudgedRunID != nil {
@@ -111,7 +122,7 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 }
 
 func chooseCodexRoute(channels []responsesRouteGroup, policy string) (responsesRouteGroup, string) {
-	var original, unreviewed responsesRouteGroup
+	var original, unreviewed, override responsesRouteGroup
 	for _, candidate := range channels {
 		if candidate.Status != "available" {
 			continue
@@ -125,6 +136,9 @@ func chooseCodexRoute(channels []responsesRouteGroup, policy string) (responsesR
 		if candidate.Judgment == "" && unreviewed.GroupID == 0 {
 			unreviewed = candidate
 		}
+		if candidate.Judgment == "fail" && candidate.OverrideUntil != "" && override.GroupID == 0 {
+			override = candidate
+		}
 		if policy == qualityNotify {
 			break
 		}
@@ -135,6 +149,9 @@ func chooseCodexRoute(channels []responsesRouteGroup, policy string) (responsesR
 	if policy == qualityStrict {
 		if unreviewed.GroupID != 0 {
 			return unreviewed, "unreviewed"
+		}
+		if override.GroupID != 0 {
+			return override, "override"
 		}
 		return responsesRouteGroup{}, "paused"
 	}
