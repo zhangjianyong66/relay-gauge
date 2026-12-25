@@ -6,6 +6,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -557,7 +558,7 @@ Path(sys.argv[2]).touch()
 
     def test_real_mysql_faults_run_on_full_suites_only(self):
         for mode, path, expected in (("quick", None, False), ("full", None, True), ("disk", None, True),
-                                     ("affected", "scripts/test_mysql_lifecycle.py", True),
+                                     ("affected", "go.mod", True),
                                      ("affected", "internal/relaygauge/group_rankings.go", False)):
             selection = run_tests.affected_selection([path]) if path else None
             with self.subTest(mode=mode, path=path), patch.object(run_tests, "run_framework_tests"), \
@@ -586,7 +587,7 @@ Path(sys.argv[2]).touch()
         self.assertIn(("mysql_fault_tests", "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
 
     def test_framework_suite_runs_once_for_each_non_dry_run_entry(self):
-        selection = {"node": False, "go": False, "tooling": False, "paths": []}
+        selection = run_tests.affected_selection([])
         with patch.object(run_tests, "run_framework_tests") as framework_tests:
             run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
             run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
@@ -611,6 +612,146 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                 capture_output=True, text=True, timeout=5)
         self.assertIn("skipped=1", result.stderr)
         self.assertNotEqual(result.returncode, 0)
+
+
+class DeliverySelectionTests(unittest.TestCase):
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py"}
+    security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
+                "scripts/test_security_hooks_repair.py"}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PYTHONDONTWRITEBYTECODE="1")
+        self.git("init", "-q")
+        self.tools = self.repo / ".git/bin"
+        self.tools.mkdir()
+        for tool in ("bash", "dirname", "git", "python3"):
+            (self.tools / tool).symlink_to(shutil.which(tool))
+        self.env["PATH"] = str(self.tools)
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
+                     "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py"):
+            shutil.copy2(Path("scripts") / name, scripts / name)
+        (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
+        for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
+            (scripts / name).touch()
+        for path in Path("scripts").rglob("test_*.py"):
+            target = self.repo / path
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f'print("executed {path}")\n')
+        self.git("add", "scripts")
+        self.base = self.git("write-tree")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True).strip()
+
+    def command(self, *args):
+        return subprocess.run(["./scripts/test.sh", *args], cwd=self.repo, env=self.env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+
+    def preview(self):
+        result = self.command("affected", "--base", self.base, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_shared_github_changes_explain_both_suites_once(self):
+        for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
+            (self.repo / source).unlink()
+        plan = self.preview()
+        self.assertCountEqual(plan["python_tests"], self.github)
+        for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
+            for suite in self.github:
+                self.assertTrue(any(source in reason and suite in reason for reason in plan["reasons"]))
+
+    def test_rename_keeps_old_dependency_and_test_shared_by_repair(self):
+        self.git("mv", "scripts/issue_check.py", "moved.py")
+        (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
+        self.assertCountEqual(self.preview()["python_tests"], self.github | {
+            "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
+
+    def test_affected_executes_preview_and_reports_failure(self):
+        suite = "scripts/test_delivery_check.py"
+        (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
+        (self.repo / "scripts/delivery_check.py").unlink()
+        plan = self.preview()
+        self.assertEqual(plan["python_tests"], [suite])
+        result = self.command("affected", "--base", self.base, "--report", "result.json")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
+        report = json.loads((self.repo / "result.json").read_text())
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["selection"]["python_tests"], plan["python_tests"])
+        stages = [stage for stage in report["stages"] if stage["name"] == suite]
+        self.assertEqual([stage["status"] for stage in stages], ["fail"])
+        self.assertGreaterEqual(stages[0]["duration_seconds"], 0)
+
+    def test_affected_and_ci_reject_unregistered_and_stale_suites(self):
+        stale = "scripts/test_delivery_check.py"
+        renamed = "scripts/test_new_delivery.py"
+        extra = "scripts/test_new_guard.py"
+        (self.repo / stale).rename(self.repo / renamed)
+        (self.repo / extra).write_text("pass\n")
+        for args in (("affected", "--base", self.base, "--dry-run"), ("delivery",)):
+            with self.subTest(args=args):
+                result = self.command(*args)
+                self.assertNotEqual(result.returncode, 0)
+                for item in (stale, renamed, extra, "归属", "依赖"):
+                    self.assertIn(item, result.stdout)
+
+    def gitleaks(self, version):
+        tool = self.tools / "gitleaks"
+        tool.write_text(f"#!/bin/sh\necho {version}\n")
+        tool.chmod(0o700)
+
+    def test_ci_executes_all_delivery_suites_once(self):
+        self.gitleaks("8.30.1")
+        result = self.command("delivery")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        executed = [line.removeprefix("executed ") for line in result.stdout.splitlines() if line.startswith("executed ")]
+        self.assertTrue(self.github | self.security <= set(executed))
+        self.assertEqual(len(executed), len(set(executed)))
+
+    def test_scanner_dependencies_require_pinned_tool_only_at_execution(self):
+        for source in ("scripts/check_sensitive.py", ".gitleaks.toml", "scripts/reviewed-lines.json"):
+            (self.repo / source).write_text("\n")
+        plan = self.preview()
+        self.assertCountEqual(plan["python_tests"], self.security)
+        for version in (None, "8.30.0"):
+            if version:
+                self.gitleaks(version)
+            with self.subTest(version=version):
+                result = self.command("affected", "--base", self.base)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Gitleaks 8.30.1", result.stdout)
+                self.assertIn("docs/deployment.md", result.stdout)
+                self.assertNotIn("executed ", result.stdout)
+                self.assertEqual((self.tools / "gitleaks").exists(), bool(version))
+
+    def test_only_runner_fallback_includes_full_browser_regression(self):
+        helper = self.repo / "scripts/codex-catalog.py"
+        helper.write_text("pass\n")
+        self.assertEqual(self.preview()["python_tests"], [])
+        result = self.command("affected", "--base", self.base)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for name, full in (("release_guard.sh", False), ("test_manifest.py", True),
+                           ("run_tests.py", True), ("test_mysql_lifecycle.py", True)):
+            path = self.repo / "scripts" / name
+            with self.subTest(name=name):
+                with path.open("a") as script:
+                    script.write("\n")
+                plan = self.preview()
+                self.assertTrue(self.github | self.security <= set(plan["python_tests"]))
+                self.assertEqual(plan["full"], full)
+                self.assertEqual(plan["accept"], full)
+            if full:
+                self.git("restore", str(path))
+            else:
+                path.unlink()
 
 
 class AffectedSelectionTests(unittest.TestCase):

@@ -25,7 +25,8 @@ import time
 import db_traffic
 from check_mysql_faults import verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN
-from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path
+from test_manifest import (FULL_RUNNER_PATHS, GITLEAKS_SUITES, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
+                           PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -60,16 +61,16 @@ def measured_stage(report, name):
 def git_changed_files(base):
     target = base or "HEAD"
     result = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=ACMRTUXBD", target, "--"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", target, "--"],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
     )
-    files = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    files = set(result.stdout.split("\0"))
     result = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
     )
-    files.update(line.strip() for line in result.stdout.splitlines() if line.strip())
-    return sorted(files)
+    files.update(result.stdout.split("\0"))
+    return sorted(files - {""})
 
 
 def join_test_regex(parts):
@@ -103,6 +104,7 @@ def node_companion_test(path):
 
 def affected_selection(paths):
     whole_package = False
+    python_tests = set()
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
         "go_packages": set(), "go_regex": [], "go_test_files": set(),
@@ -116,6 +118,17 @@ def affected_selection(paths):
 
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
+        suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
+        if path in FULL_RUNNER_PATHS or path == ".github/workflows/ci.yml":
+            reason(f"{path} 编排或 CI 改动 → 全部 Python 专项")
+            python_tests.update(PYTHON_SUITES)
+        elif suites:
+            for suite in sorted(suites):
+                reason(f"{path} → Python 专项 {suite}")
+            python_tests.update(suites)
+        elif path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
+            reason(f"{path} 未归类 → 全部 Python 专项")
+            python_tests.update(PYTHON_SUITES)
         if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
                             "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
                 path.startswith("internal/relaygauge/") and re.search(
@@ -224,6 +237,7 @@ def affected_selection(paths):
         selection["needs_mysql"] = True
     if whole_package:
         selection["go_test_files"].clear()
+    selection["python_tests"] = sorted(python_tests)
     return selection
 
 
@@ -772,12 +786,12 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="./scripts/test.sh")
-    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve", "db-traffic"])
+    parser.add_argument("mode", choices=["quick", "affected", "delivery", *FILTERS, "full", "disk", "race", "accept", "serve", "db-traffic"])
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
-    parser.add_argument("--report", type=Path, help="保存 Go 用例状态和计时到新 JSON 文件")
+    parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     parser.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     args = parser.parse_args(argv)
@@ -798,6 +812,10 @@ def main():
     run_started_at = timestamp()
     env = test_environment(os.environ, args.mode)
     selection = None
+    if args.mode in ("affected", "delivery"):
+        verify_python_suites()
+    if args.mode == "delivery":
+        selection = {"python_tests": sorted(PYTHON_SUITES)}
     if args.mode == "affected":
         selection = affected_selection(git_changed_files(args.base))
         selection["go_packages"] = sorted(selection["go_packages"])
@@ -842,6 +860,21 @@ def main():
 def execute(args, selection, env, report):
     with measured_stage(report, "orchestrator_tests"):
         report["orchestrator_passed"] = run_framework_tests()
+    if args.mode in ("affected", "delivery"):
+        if args.mode == "affected" and selection["tooling"]:
+            check_changed_scripts(selection["paths"])
+        if GITLEAKS_SUITES.keys() & set(selection["python_tests"]):
+            from security_hooks import tool_status
+            with measured_stage(report, "gitleaks_version"):
+                status = tool_status()
+                if status != "ok":
+                    raise RuntimeError(f"安全专项需要 Gitleaks 8.30.1（{status}），请核对 PATH，按 docs/deployment.md 的敏感信息检查说明准备工具。")
+        for suite in selection["python_tests"]:
+            with measured_stage(report, suite):
+                print(f"运行 Python 专项 {suite}", flush=True)
+                subprocess.run([sys.executable, "-I", "-B", suite], env=env, check=True)
+        if args.mode == "delivery":
+            return
     if args.mode == "db-traffic":
         def invoke(binary, environment, test):
             entry = dict(build=binary.name, test=test)
@@ -884,9 +917,7 @@ def execute(args, selection, env, report):
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"):
                 run_go(args, env, selection, report)
-    if args.mode == "affected" and selection["tooling"]:
-        check_changed_scripts(selection["paths"])
-    if args.mode == "affected" and not run_node and not run_go_tests and not selection["tooling"]:
+    if args.mode == "affected" and not (run_node or run_go_tests or selection["tooling"] or selection["python_tests"]):
         print("affected 未发现需要执行的代码测试。")
 
 
