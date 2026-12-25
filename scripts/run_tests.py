@@ -28,7 +28,7 @@ import runner_preflight
 from check_mysql_faults import verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, pidfd_call, storage_root
 from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
-                           PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, verify_python_suites)
+                           PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, go_packages, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -647,9 +647,9 @@ def local_upstream(env, mode):
             raise
 
 
-def unexpected_skips(tests):
+def unexpected_skips(tests, mode="full", inputs=()):
     return [name for name, result in tests.items() if result["status"] == "skip"
-            and name.removeprefix("relaygauge/internal/relaygauge/") not in OPTIONAL]
+            and (not evidence.expected_skip(name, mode, inputs) or result.get("reason") == "unexpected_skip")]
 
 
 def run_go(args, env, selection, report):
@@ -669,12 +669,7 @@ def run_go(args, env, selection, report):
         command.extend(["-run", selection["go_regex"][0]])
     if args.shuffle:
         command.append("-shuffle=on")
-    if args.mode in ("race", "route", "serve", "accept"):
-        command.append("./internal/relaygauge")
-    elif args.mode == "affected" and selection:
-        command.extend(selection["go_packages"])
-    else:
-        command.append("./...")
+    command.extend(go_packages(args.mode, selection))
     print(" ".join(command), flush=True)
     execute_go(command, args, env, selection, report)
 
@@ -745,9 +740,10 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
                 if name in timings:
                     tests[name]["phases"] = {k: v / 1e6 for k, v in timings[name].items()}
                 if action == "skip":
-                    category = OPTIONAL_TESTS.get(name.removeprefix("relaygauge/internal/relaygauge/"))
-                    if not category and args.mode == "quick" and any("disposable MySQL" in line for line in logs[name]):
-                        category = "quick_mysql"
+                    category = evidence.expected_skip(name, args.mode, report.get("optional_inputs", ()))
+                    if category == "quick_mysql" and not any(line.strip().endswith(
+                            "run ./scripts/test.sh full for a disposable MySQL instance") for line in logs[name]):
+                        category = None
                     reason = "基准测试不允许跳过" if compiled_test else (category or "unexpected_skip")
                     tests[name]["reason"] = reason
                     if category:
@@ -797,7 +793,7 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
         print("测试准备和清理累计秒数（含并行）", seconds)
     if ddl is not None:
         print(f"其中 CREATE TABLE 累计 {ddl} 秒")
-    unexpected = unexpected_skips(tests)
+    inputs = report.get("optional_inputs", ())
     if env.get("RELAYGAUGE_TEST_SESSION") == "accept":
         report["accept"] = tests.get("relaygauge/internal/relaygauge/" + WORKSPACE, {}).get("status", "not_run")
         report["browser"]["status"] = report["accept"]
@@ -806,8 +802,11 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
     if status or not tests:
         raise RuntimeError(f"Go 测试未通过或没有执行用例 ({status})")
     requires_database = args.mode not in ("quick",) and not (args.mode == "affected" and selection and not selection["needs_mysql"])
-    if requires_database and (unexpected or not phases["create_database"]):
-        raise RuntimeError(f"MySQL 未执行或有非预期跳过项 {unexpected}")
+    if unexpected_skips(tests, args.mode, inputs) or not all(
+            evidence.consistent_condition(name, tests, args.mode, inputs) for name in tests if tests[name]["status"] != "skip"):
+        raise RuntimeError("Go 用例执行条件不符或有非预期跳过项")
+    if requires_database and not phases["create_database"]:
+        raise RuntimeError("MySQL 未执行")
 
 
 def parse_args(argv=None):
@@ -892,7 +891,7 @@ def main():
                   evidence=dict(valid=False, reasons=[] if args.formal else ["development"]), checkpoints=[],
                   mode=args.mode, parallel=args.parallel, shuffle=args.shuffle, base=None, baseline=None,
                   python_counts={}, checked_scripts=[], stages=[], planned_stages=[], preflight={},
-                  optional_inputs=evidence.optional_inputs(env),
+                  optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env),
                   selection=None, status="fail", cleanup="not_started",
                   preflight_only=args.preflight,
                   host_os=platform.system(), python_version=platform.python_version())
@@ -957,6 +956,24 @@ def main():
     print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
+def run_node(files, env, report):
+    counts = Counter()
+    report.update(node="fail", node_files=files, node_results=[], node_counts=counts)
+    for path in files:
+        node = subprocess.run(["node", "--test", "--test-reporter=tap", path], env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        summary = re.findall(r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)
+        totals = {key: int(value) for key, value in summary}
+        names = re.findall(r"^\s*ok \d+ - (.+)$", node.stdout, re.MULTILINE)
+        cases = sum(name not in (path, './' + path, os.path.abspath(path)) for name in names)
+        counts.update(totals)
+        report["node_results"].append(dict(file=path, exit=node.returncode, counts=totals, cases=cases))
+        if len(summary) != 6 or not evidence.node_passed(report["node_results"][-1]):
+            raise RuntimeError(f"Node 失败、空跑、跳过或缺少完整结果：{path}")
+    report["node"] = "pass"
+    print(f"Node 通过 {counts['pass']} 项，覆盖 {len(files)} 个文件", flush=True)
+
+
 def execute(args, selection, env, report):
     if args.mode == "mysql-repeat":
         deadline = time.monotonic() + args.batch_timeout
@@ -1014,19 +1031,7 @@ def execute(args, selection, env, report):
                 files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
             if not files:
                 raise RuntimeError("affected 选中了 Node 测试但没有可运行的测试文件")
-            report["node_files"] = files
-            reporter = ["--test-reporter=tap"] if report.get("formal") else []
-            node = subprocess.run(["node", "--test", *reporter, *files], env=env, text=True, stdout=subprocess.PIPE)
-            report["node_counts"] = {key: int(value) for key, value in re.findall(
-                r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)}
-            report["node"] = "fail" if node.returncode else "pass"
-            if node.returncode:
-                print(node.stdout)
-                node.check_returncode()
-            if report.get("formal") and not evidence.node_passed(report["node_counts"]):
-                report["node"] = "fail"
-                raise RuntimeError("Node 用例空跑、跳过或缺少完整结果")
-            print("\n".join(node.stdout.splitlines()[-8:]), flush=True)
+            run_node(files, env, report)
     if plan["go"]:
         db_mode = args.mode if plan["needs_mysql"] else "quick"
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)

@@ -64,6 +64,21 @@ TRAFFIC_PACKAGE = "./internal/relaygauge"
 TRAFFIC_CALIBRATIONS = ("TestDBTrafficMySQL", "TestDBTrafficLogMySQL", "TestDBTrafficRankingFallbackMySQL")
 TRAFFIC_WINDOW = "TestDBTrafficWindowMySQL"
 
+
+def go_packages(mode, selection):
+    if mode == "affected":
+        return selection["go_packages"]
+    return [TRAFFIC_PACKAGE] if mode in ("race", "route", "serve", "accept") else ["./..."]
+
+
+DATABASE_TESTS_WITHOUT_SUFFIX = frozenset({
+    "TestBoundMissingProxyNodeFailsClosed", "TestBrowserRelaySyncUsesProductionProtocolWithoutFactory",
+    "TestCodexOrderedChannelsSkipFrozenPrimary", "TestCreateProxySubscriptionKeepsSavedViewAfterInitialRefreshFailure",
+    "TestDiscoverSavedStationUsesDirect", "TestResponsesLegacyGroupAfterRouteRemoval", "TestSaveRelayQuoteRefreshesTimeAndKeepsZero",
+    "TestBrowserQuotaMySQLSerializesSensitiveReservations", "TestNekoSyncWithMySQLLatency",
+    "TestSharedRelayStationWritesRejectLostMySQLLock", "TestProxyManagementReadsRefreshTimeWithRuntimeMySQLConfig",
+})
+
 OPTIONAL_TESTS = {
     TRAFFIC_WINDOW: "benchmark",
     "TestGroupRankingsWriteGateMySQL": "benchmark",

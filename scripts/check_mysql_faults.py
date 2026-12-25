@@ -6,6 +6,12 @@ import sys
 
 
 REQUIRED_SELF_TESTS = frozenset({
+    "test_node_each_file_needs_a_real_test",
+    "test_quick_mysql_needs_fixture_evidence_including_subtests",
+    "test_quick_rejects_unexpected_skips_and_impossible_passes",
+    "test_conditional_skip_cannot_be_promoted_or_hide_missing_cli",
+    "test_effective_options_and_cli_are_bound_to_actual_execution",
+    "test_traffic_rebuilds_raw_windows_and_contributions",
     "test_invalid_arguments_do_not_echo_values",
     "test_preflight_requires_tap_and_all_baseline_calibrations",
     "test_mysql_repeat_preflight_limits_scope_and_arguments",

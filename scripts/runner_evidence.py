@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import db_traffic
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
-from test_manifest import OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW, heavy_run
+from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
+                           TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW, go_packages, heavy_run)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -131,7 +132,16 @@ class Snapshot:
 def optional_inputs(env):
     names = ["RELAYGAUGE_TEST_CODEX", "RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES",
              *("PELICAN_TEST_WORKBENCH_" + name for name in runner_preflight.WORKBENCHES)]
-    return [name for name in names if env.get(name)]
+    flags = {"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_WRITES"}
+    return [name for name in names if env.get(name) and (name not in flags or env[name] == "1")]
+
+
+def ranking_rows(env):
+    value = env.get("RELAYGAUGE_RANKING_ROWS", "")
+    digits = value.lstrip("+").lstrip("0")
+    if re.fullmatch(r"\+?[0-9]+", value) and len(digits) <= 7 and 1000 <= int(digits or 0) <= 1000000:
+        return int(digits)
+    return None
 
 
 def stages(mode, selection, preflight_only=False):
@@ -189,8 +199,13 @@ def verify_stages(report, selection, source):
 
 def verify_preflight(report, selection, source):
     inputs = report["optional_inputs"]
-    env = dict.fromkeys(inputs, "configured")
+    env = dict.fromkeys(inputs, "1")
     require(optional_inputs(env) == inputs, "可选配置摘要无效")
+    rows = report["ranking_rows"]
+    require((type(rows) is int and 1000 <= rows <= 1000000) if "RELAYGAUGE_RANKING_ROWS" in inputs else rows is None,
+            "排名规模配置摘要无效")
+    if "PELICAN_TEST_WORKBENCH_LEGACY" in inputs or {"PELICAN_TEST_WORKBENCH_A", "PELICAN_TEST_WORKBENCH_B"} & env.keys():
+        require({"PELICAN_TEST_WORKBENCH_A", "PELICAN_TEST_WORKBENCH_B"} <= env.keys(), "历史程序组合不完整")
     require(report["mode"] == "full" or not any(key.startswith("PELICAN_") or key == "RELAYGAUGE_TEST_CODEX"
                                                 for key in inputs), "可选程序不适用于该模式")
     args = SimpleNamespace(mode=report["mode"], baseline=report["baseline"])
@@ -219,19 +234,21 @@ def verify_preflight(report, selection, source):
         require(checks["gitleaks"]["version"] == "8.30.1", "Gitleaks 版本不符")
 
 
-def node_passed(counts):
+def node_passed(result):
+    counts = result["counts"]
     total = counts.get("tests")
-    return (type(total) is int and total > 0 and all(type(value) is int for value in counts.values())
+    return (type(result["exit"]) is int and result["exit"] == 0 and type(result["cases"]) is int
+            and type(total) is int and result["cases"] >= total > 0 and all(type(value) is int for value in counts.values())
             and counts == {"tests": total, "pass": total, "fail": 0, "skipped": 0, "cancelled": 0, "todo": 0})
 
 
 def expected_go(mode, selection, source):
     if mode == "accept":
         return {GO_PREFIX + WORKSPACE}
-    packages = ["./internal/relaygauge"] if mode in ("race", "route") else ["./..."]
+    packages = go_packages(mode, selection)
     patterns = [domain["regex"] for domain in TEST_DOMAINS if domain["name"] == mode]
     if selection:
-        packages, patterns = selection["go_packages"], selection["go_regex"]
+        patterns = selection["go_regex"]
     definitions = git("grep", "-z", "-E", r"^func Test[A-Z0-9_][a-zA-Z0-9_]*\(", source.commit, "--", "*_test.go")
     names = set()
     for line in definitions.splitlines():
@@ -243,6 +260,44 @@ def expected_go(mode, selection, source):
         if not patterns or re.search(patterns[0], test):
             names.add(f"relaygauge/{directory}/{test}")
     return names
+
+
+def expected_skip(name, mode, inputs):
+    if not name.startswith(GO_PREFIX):
+        return None
+    test, child, _ = name.removeprefix(GO_PREFIX).partition("/")
+    category = OPTIONAL_TESTS.get(test)
+    if not category:
+        if mode == "quick" and (test.endswith("MySQL") or test in DATABASE_TESTS_WITHOUT_SUFFIX):
+            return "quick_mysql"
+        return None
+    if child:
+        return None
+    conditions = {"TestStreamingUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_STREAMING",
+                  "TestSharedDatabaseUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_LEGACY",
+                  "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_RETIREMENT",
+                  "TestGroupRankingsScaleMySQL": "RELAYGAUGE_RANKING_ROWS",
+                  "TestGroupRankingsWriteGateMySQL": "RELAYGAUGE_RANKING_WRITES"}
+    if test == TRAFFIC_WINDOW:
+        enabled = mode == "db-traffic"
+    elif test == "TestGroupRankingsIncrementalMySQL":
+        enabled = mode != "quick"
+    elif category == "external_cli":
+        enabled = mode == "full" and "RELAYGAUGE_TEST_CODEX" in inputs
+    else:
+        enabled = mode != "quick" and conditions.get(test) in inputs
+    return None if enabled else category
+
+
+def consistent_condition(name, tests, mode, inputs):
+    result = tests[name]
+    category = expected_skip(name, mode, inputs)
+    if result["status"] == "skip":
+        return category and result.get("reason") == result.get("skip_category") == category
+    if category == "quick_mysql" and "/" not in name.removeprefix(GO_PREFIX):
+        if not any(key.startswith(name + "/") and item["status"] == "skip" for key, item in tests.items()):
+            return False
+    return (category in (None, "quick_mysql") and "skip_category" not in result and "reason" not in result)
 
 
 def verify_go(entry, expected, report):
@@ -264,26 +319,10 @@ def verify_go(entry, expected, report):
         while root and root not in expected:
             root = root.rpartition("/")[0]
         require(root and duration(result["seconds"]), "用例与选测不符")
-        if result["status"] == "pass":
-            require("skip_category" not in result and "reason" not in result, "通过状态与跳过记录冲突")
-            passed |= name == root
-            continue
-        category = result.get("skip_category")
-        require(result["status"] == "skip" and category and result.get("reason") == category, "用例失败或异常跳过")
-        if mode == "quick" and category == "quick_mysql" and name.startswith(GO_PREFIX):
-            continue
-        test = name.removeprefix(GO_PREFIX)
-        require(category == OPTIONAL_TESTS.get(test) and mode not in ("accept", "db-traffic"), "未授权跳过")
-        if category == "external_cli":
-            require("RELAYGAUGE_TEST_CODEX" not in inputs, "指定 CLI 未执行")
-        if mode != "quick":
-            conditions = {"TestStreamingUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_STREAMING",
-                          "TestSharedDatabaseUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_LEGACY",
-                          "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_RETIREMENT",
-                          "TestGroupRankingsScaleMySQL": "RELAYGAUGE_RANKING_ROWS",
-                          "TestGroupRankingsWriteGateMySQL": "RELAYGAUGE_RANKING_WRITES"}
-            require(test != "TestGroupRankingsIncrementalMySQL" and conditions.get(test) not in inputs,
-                    "已具备条件的用例被跳过")
+        require(result["status"] in ("pass", "skip") and consistent_condition(name, tests, mode, inputs),
+                "用例失败或执行条件不符")
+        require(name == root or tests[root]["status"] == "pass", "跳过的顶层用例包含执行记录")
+        passed |= name == root and result["status"] == "pass"
     require(passed, "没有通过的 Go 顶层用例")
 
 
@@ -313,6 +352,32 @@ def verify_mysql(report):
         verify_database_phases(report, report["mode"] == "disk")
 
 
+def verify_window(window, discarded):
+    counters = {"SQL", "Failed", "Affected", "BatchRows", "Connect", "Prepare", "Close", "Quit", "Ping", "Turns",
+                "Sent", "Received"}
+    server = {"Questions", "Received", "Sent", "Connections", "Flush", "Uptime"}
+
+    def check(values, keys):
+        require(set(values) == keys and all(type(values[key]) is int and values[key] >= 0 for key in keys),
+                "流量计数器缺失或无效")
+
+    require(window["Start"] and duration(window["Seconds"]) and len(window["Nodes"]) == 2, "采样窗口或节点无效")
+    for field in ("Before", "After"):
+        check(window[field], server)
+    for field in ("Checks", "total"):
+        check(window[field], counters)
+    for node in window["Nodes"]:
+        check(node["Total"], counters)
+        for row in node["Rows"] or []:
+            check({key: row[key] for key in counters}, counters)
+            require(all(isinstance(row[key], str) for key in ("Pool", "Business", "Kind")), "流量贡献维度无效")
+    total, missing = db_traffic.reconcile(window, False)
+    require(total == window["total"] and missing == window["gaps"] and bool(missing) == discarded,
+            "流量原始计数与窗口结论不符")
+    if discarded:
+        require(not db_traffic.validate_work(window, False), "业务失败不得丢弃重采")
+
+
 def verify_traffic(report):
     traffic = report["traffic"]
     baseline = report["baseline"]
@@ -323,9 +388,13 @@ def verify_traffic(report):
     builds = traffic["builds"]
     require(set(builds) == {"A", "B"} and all(re.fullmatch("[a-f0-9]{64}", digest) for digest in builds.values())
             and (baseline or builds["A"] == builds["B"]), "流量构建凭证异常")
+    for field in ("windows", "discarded"):
+        for window in traffic[field]:
+            verify_window(window, field == "discarded")
     actual = dict(traffic, errors=[])
     verdict = db_traffic.evaluate(actual)
     require(traffic["verdict"] == verdict and verdict in ("同版基线", "整体及空闲流量达标"), "流量未达标或不可判定")
+    require(all(actual[key] == traffic[key] for key in ("comparisons", "write_p95_ms")), "贡献表或配对耗时与原始窗口不符")
     plan = [(arm, test) for arm in ("AB" if baseline else "B") for test in TRAFFIC_CALIBRATIONS]
     discarded = list(traffic["discarded"])
     for scenario, pair, arm in db_traffic.schedule(False):
@@ -354,8 +423,12 @@ def verify_execution(report, selection, source):
     if scope["node"]:
         files = (sorted(path for path in source.files if re.fullmatch(r"(?:web|browser-extension)/[^/]*\.test\.cjs", path))
                  if not selection or selection["node_all"] else selection["node_files"])
-        require(files and sorted(report["node_files"]) == files and report["node"] == "pass"
-                and node_passed(report["node_counts"]), "Node 未执行或覆盖不全")
+        results = report["node_results"]
+        require(files and sorted(report["node_files"]) == files == sorted(item["file"] for item in results)
+                and report["node"] == "pass" and all(node_passed(item) for item in results), "Node 未执行或覆盖不全")
+        totals = {key: sum(item["counts"][key] for item in results) for key in results[0]["counts"]}
+        require(report["node_counts"] == totals and all(type(value) is int for value in report["node_counts"].values()),
+                "Node 逐文件结果与汇总不一致")
     if scope["go"] and mode != "db-traffic":
         verify_go(report, expected_go(mode, selection, source), report)
     if scope["needs_mysql"]:

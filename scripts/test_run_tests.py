@@ -789,7 +789,7 @@ class Example(unittest.TestCase):
         (self.repo / "go.mod").write_text("module relaygauge\n\ngo 1.25.7\n")
         package = self.repo / "internal/relaygauge"
         package.mkdir(parents=True)
-        tests = {item["Test"] for item in events if "Test" in item}
+        tests = {item["Test"] for item in events if "Test" in item and "/" not in item["Test"]}
         (package / "fixture_test.go").write_text("".join(f"func {test}(t *testing.T) {{}}\n" for test in sorted(tests)))
         data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
         self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
@@ -797,7 +797,13 @@ printf '%s\\n' '{data}' ''')
         (self.repo / "web").mkdir()
         (self.repo / "web/fixture.test.cjs").touch()
         self.tool("node", '''case "$1" in
---test) test "$2" = --help || echo '# tests 2
+--test) test "$3" = --help || echo 'TAP version 13
+# Subtest: first
+ok 1 - first
+# Subtest: second
+ok 2 - second
+1..2
+# tests 2
 # pass 2
 # fail 0
 # skipped 0
@@ -805,15 +811,43 @@ printf '%s\\n' '{data}' ''')
 # todo 0';;
 *) echo v24.0.0;; esac''')
 
+    def test_node_each_file_needs_a_real_test(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"), dict(Action="pass")])
+        for name in ("second", "third"):
+            (self.repo / f"web/{name}.test.cjs").touch()
+        self.commit()
+        self.tool("node", '''case "$*" in
+*--help) exit 0;;
+--test*) name="$3"; test "$3" != web/fixture.test.cjs || name=example
+echo "TAP version 13
+# Subtest: $name
+ok 1 - $name
+1..1
+# tests 1
+# pass 1
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0";;
+*) echo v24.0.0;; esac''')
+        for flags in ((), ("--formal",)):
+            result, report = self.reported("quick", *flags)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(report["node"], "fail")
+            self.assertNotIn("go_started", report)
+
     def test_formal_requires_actual_go_and_node_results(self):
         self.go_fixture([dict(Action="output", Output="-test.shuffle 1234\n"),
                          dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
                          dict(Action="run", Test="TestSecond"), dict(Action="pass", Test="TestSecond"),
                          dict(Action="pass")])
+        (self.repo / "web/second.test.cjs").touch()
         commit = self.commit()
         result, report = self.reported("quick", "--formal", "--shuffle")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.verify(report, commit, "--shuffle")
+        self.verify(dict(report, node_results=report["node_results"][:1]), commit, code=1)
+        self.verify(dict(report, node_counts=dict(report["node_counts"], tests=1, **{"pass": 1})), commit, code=1)
         self.assertEqual(report["shuffle_seeds"], {"relaygauge/internal/relaygauge": 1234})
         invalid_go = dict(report["preflight"]["go"], version="1.0.0")
         self.verify(dict(report, preflight=dict(report["preflight"], go=invalid_go)), commit, code=1)
@@ -841,10 +875,79 @@ printf '%s\\n' '{data}' ''')
         item = report["tests"]["relaygauge/internal/relaygauge/" + name]
         item["status"] = "pass"
         self.verify(report, "HEAD", code=1)
+        item.clear()
+        item.update(status="pass", seconds=0)
+        self.verify(report, "HEAD", code=1)
 
-    def mysql_report(self):
+    def test_quick_rejects_unexpected_skips_and_impossible_passes(self):
+        parser, live = "TestParseOfficialPrices", "TestFetchOfficialPricesLive"
+        self.go_fixture([dict(Action="run", Test=parser), dict(Action="pass", Test=parser),
+                         dict(Action="run", Test=live), dict(Action="skip", Test=live), dict(Action="pass")])
+        self.commit()
+        result, report = self.reported("quick", "--formal")
+        self.assertEqual(result.returncode, 0)
+        self.verify(report, "HEAD")
+        tests = report["tests"]
+        tests[run_tests.evidence.GO_PREFIX + live] = dict(status="pass", seconds=0)
+        self.verify(report, "HEAD", code=1)
+        tests[run_tests.evidence.GO_PREFIX + parser] = dict(status="skip", seconds=0, reason="quick_mysql",
+                                                           skip_category="quick_mysql")
+        self.verify(report, "HEAD", code=1)
+        tool = self.tools / "go"
+        tool.write_text(tool.read_text().replace('"Action": "pass", "Test"', '"Action": "skip", "Test"'))
+        result, report = self.reported("quick")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["tests"][run_tests.evidence.GO_PREFIX + parser]["reason"], "unexpected_skip")
+
+    def test_effective_options_and_cli_are_bound_to_actual_execution(self):
+        self.mysql_tools()
+        self.env.update(RELAYGAUGE_TEST_INTERPOLATE="0", RELAYGAUGE_RANKING_WRITES="0", RELAYGAUGE_RANKING_ROWS="1000")
+        result, small = self.reported("full", "--preflight")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(small["optional_inputs"], ["RELAYGAUGE_RANKING_ROWS"])
+        self.assertEqual(small["ranking_rows"], 1000)
+        self.env.update(RELAYGAUGE_TEST_INTERPOLATE="1", RELAYGAUGE_RANKING_ROWS="100000")
+        self.env["RELAYGAUGE_TEST_CODEX"] = self.tool("private-marker", "echo codex-cli 0.179.0")
+        result, large = self.reported("full", "--preflight")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(large["ranking_rows"], 100000)
+        self.assertIn("RELAYGAUGE_TEST_INTERPOLATE", large["optional_inputs"])
+        self.assertNotIn("private-marker", json.dumps(large))
+        report = self.mysql_report(extra=("TestAstraCLI", "TestGroupRankingsWriteGateMySQL"))
+        report.update(optional_inputs=large["optional_inputs"], ranking_rows=large["ranking_rows"])
+        report["preflight"]["codex"] = large["preflight"]["codex"]
+        self.verify(report, "HEAD", code=1)
+        item = report["tests"][run_tests.evidence.GO_PREFIX + "TestAstraCLI"]
+        item.clear()
+        item.update(status="pass", seconds=1)
+        self.verify(report, "HEAD")
+        self.verify(dict(report, ranking_rows=None), "HEAD", code=1)
+        self.verify(dict(report, optional_inputs=[*report["optional_inputs"], "RELAYGAUGE_RANKING_WRITES"]), "HEAD", code=1)
+
+    def test_quick_mysql_needs_fixture_evidence_including_subtests(self):
+        sql = "TestCodexModelRouteMigrationMySQL"
+        other = "TestDiscoverSavedStationUsesDirect"
+        events = [dict(Action="run", Test=sql)]
+        for name in (sql + "/database", other):
+            events.extend([dict(Action="run", Test=name), dict(Action="output", Test=name,
+                           Output="    fixture.go:1: run ./scripts/test.sh full for a disposable MySQL instance\n"),
+                           dict(Action="skip", Test=name)])
+        self.go_fixture([*events, dict(Action="pass", Test=sql), dict(Action="pass")])
+        self.commit()
+        result, report = self.reported("quick", "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.verify(report, "HEAD")
+        report["tests"][run_tests.evidence.GO_PREFIX + other] = dict(status="pass", seconds=0)
+        self.verify(report, "HEAD", code=1)
+
+    def mysql_report(self, extra=()):
         name = "TestLocalWorkspaceMySQL"
-        self.go_fixture([dict(Action="run", Test=name), dict(Action="pass", Test=name), dict(Action="pass")])
+        events = [dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                  dict(Action="run", Test=name), dict(Action="output", Test=name,
+                       Output="run ./scripts/test.sh full for a disposable MySQL instance"), dict(Action="skip", Test=name)]
+        for test in extra:
+            events.extend([dict(Action="run", Test=test), dict(Action="skip", Test=test)])
+        self.go_fixture([*events, dict(Action="pass")])
         (self.repo / "requirements.txt").write_text("playwright==1.66.1\n")
         self.commit()
         result, report = self.reported("quick", "--formal")
@@ -855,7 +958,7 @@ printf '%s\\n' '{data}' ''')
                                         previous_cleanup_unverified=False),
                       phases=phases, create_table_seconds=0.0, mysql_faults=["initialize", "running", "guard"],
                       mysql_fault_cleanup="pass")
-        report["tests"]["relaygauge/internal/relaygauge/" + name]["phases"] = phases
+        report["tests"]["relaygauge/internal/relaygauge/" + name] = dict(status="pass", seconds=1, phases=phases)
         report["mysql_fault_evidence"] = [ExecutionPolicyTests.receipt(phase) for phase in report["mysql_faults"]]
         probe = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01)
         report["preflight"].update(mysql=dict(probe, version="8.4.0"), mysqld=dict(probe, version="8.4.0"),
@@ -897,6 +1000,8 @@ printf '%s\\n' '{data}' ''')
                                                cleanup="pass", channel="chromium", **versions)
         scenarios = [dict(scenario=name, **versions) for name in ("workspace", "route")]
         report.update(mode="accept", accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
+        report["go_started"].remove(run_tests.evidence.GO_PREFIX + "TestFirst")
+        del report["tests"][run_tests.evidence.GO_PREFIX + "TestFirst"]
         self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "go_tests", "mysql_cleanup"])
         self.verify(report, "HEAD", "--require-browser")
         for change in (dict(accept="not_run"), dict(browser=dict(report["browser"], scenarios=scenarios[:1])),
@@ -915,6 +1020,66 @@ printf '%s\\n' '{data}' ''')
                                                               paired_versions=False, verdict="同版基线"))
         self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "db_traffic", "mysql_cleanup"])
         self.verify(report, "HEAD", code=1)
+
+    def test_traffic_rebuilds_raw_windows_and_contributions(self):
+        report = self.mysql_report()
+        del report["preflight"]["node"]
+        traffic = dict(smoke=False, windows=[], errors=[], discarded=[], paired_versions=False,
+                       builds=dict(A="a" * 64, B="a" * 64), verdict="同版基线")
+        report.update(mode="db-traffic", go_runs=[], traffic=traffic)
+        self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "db_traffic", "mysql_cleanup"])
+
+        def run(name):
+            key = run_tests.evidence.GO_PREFIX + name
+            report["go_runs"].append(dict(test=name, build="B", stages=[dict(report["stages"][0], name="go_tests")],
+                                          go_started=[key], tests={key: dict(status="pass", seconds=1, phases=report["phases"])},
+                                          **{field: report[field] for field in ("phases", "create_table_seconds", "go_packages",
+                                             "go_parallel", "go_seconds", "go_exit", "shuffle_seeds")}))
+            report["checkpoints"].insert(-3, dict(report["checkpoints"][0], point="traffic_run"))
+
+        for name in test_manifest.TRAFFIC_CALIBRATIONS:
+            run(name)
+        for scenario, pair, arm in db_traffic.schedule(False):
+            run(test_manifest.TRAFFIC_WINDOW)
+            counts = dict(SQL=2, Quit=1, Connect=1, Sent=10, Received=20, Failed=0, Affected=0,
+                          BatchRows=0, Prepare=0, Close=0, Ping=0, Turns=0)
+            node = dict(Total=counts, Rows=[dict(counts, Pool="main", Business="lease", Kind="read")])
+            window = dict(scenario=scenario, pair=pair, arm=arm, Start="2026-01-01T00:00:00Z", Seconds=300,
+                          Before=dict(Questions=1, Received=2, Sent=3, Connections=1, Flush=0, Uptime=10),
+                          After=dict(Questions=10, Received=32, Sent=63, Connections=4, Flush=0, Uptime=310),
+                          Nodes=[node, node], Checks=counts, gaps=[], total={key: value * 2 for key, value in counts.items()})
+            history = 16000
+            for phase, seconds in (("Warmup", 120), ("Work", 300)):
+                relay, reads, subscriptions, due, watch = db_traffic.expected(scenario, seconds)
+                work = dict(History=history, Terminal=relay, TerminalErrors=0, Queued=relay, Matched=relay,
+                            Due=due, Generated=due, GenerationErrors=0, WatchMS=watch, Drained=True,
+                            BacklogBefore=0, BacklogAfter=0)
+                for operation in db_traffic.OPERATIONS:
+                    count = {"Workspace": reads, "Subscriptions": subscriptions}.get(operation, relay)
+                    work[operation] = dict(Started=count, Completed=count, Errors=0, P95MS=1 if count else 0)
+                window[phase] = work
+                history += relay
+            traffic["windows"].append(window)
+        self.assertEqual(db_traffic.evaluate(traffic), "同版基线")
+        self.verify(report, "HEAD")
+        window = traffic["windows"][0]
+        for key, value in (("Seconds", 1), ("Nodes", []), ("After", dict(window["After"], Questions=11)),
+                           ("Checks", dict(counts, SQL=1)), ("total", dict(window["total"], Sent=30))):
+            with self.subTest(key=key), patch.dict(window, {key: value}):
+                self.verify(report, "HEAD", code=1)
+        with patch.dict(window["Nodes"][0]["Rows"][0], Received=2):
+            self.verify(report, "HEAD", code=1)
+        with patch.dict(traffic, comparisons={}):
+            self.verify(report, "HEAD", code=1)
+        for key in ("Before", "After", "Checks"):
+            with patch.dict(window):
+                del window[key]
+                self.verify(report, "HEAD", code=2)
+        run(test_manifest.TRAFFIC_WINDOW)
+        traffic["discarded"] = [dict(window, gaps=["Questions"])]
+        self.verify(report, "HEAD", code=1)
+        traffic["discarded"][0]["After"] = dict(window["After"], Questions=11)
+        self.verify(report, "HEAD")
 
     def test_formal_git_states_and_development_warning(self):
         self.gitleaks("8.30.1")
@@ -1677,7 +1842,7 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(selected["go_packages"], {"./..."})
 
     def test_framework_test_change_forces_full_regression(self):
-        for path in ("scripts/test_run_tests.py", "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py"):
+        for path in test_manifest.FULL_RUNNER_PATHS:
             selected = self.select(path)
             self.assertTrue(selected["full"])
             self.assertTrue(selected["needs_mysql"])

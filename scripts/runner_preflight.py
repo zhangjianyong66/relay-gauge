@@ -279,7 +279,7 @@ def probes(args, selection, env):
     if selection and GITLEAKS_SUITES.keys() & set(selection["python_tests"]):
         yield "gitleaks", gitleaks, "请按 docs/deployment.md 在 PATH 中准备 Gitleaks 8.30.1"
     if plan["node"]:
-        yield "node", node_version, "请在 PATH 中准备支持 --test 和 node:test 的 Node"
+        yield "node", node_version, "请在 PATH 中准备支持 --test --test-reporter=tap 和 node:test 的 Node"
     if plan["go"]:
         offline = dict(env, GOPROXY="off", GOSUMDB="off", GOVCS="*:off")
         yield "go", partial(go_version, offline), "请准备满足 go.mod 的本地 Go 工具链"

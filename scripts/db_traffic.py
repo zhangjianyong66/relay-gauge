@@ -77,6 +77,12 @@ def capture(invoke, binary, env, scenario, pair, arm, smoke):
                                  RELAYGAUGE_TEST_TRAFFIC_SMOKE=str(int(smoke))), TRAFFIC_WINDOW)
     payload, = [line.split('DB_TRAFFIC ', 1)[1] for line in output.splitlines() if 'DB_TRAFFIC ' in line]
     window = json.loads(payload)
+    total, missing = reconcile(window, smoke)
+    window.update(arm=arm, scenario=scenario, pair=pair, gaps=missing, total=total)
+    return window
+
+
+def reconcile(window, smoke):
     total = Counter()
     for node in window['Nodes']:
         total.update(node['Total'])
@@ -90,8 +96,7 @@ def capture(invoke, binary, env, scenario, pair, arm, smoke):
             missing.append(f'node.{index}.contributions')
     if not (5 if smoke else 300) <= window['Seconds'] <= (6 if smoke else 301):
         missing.append('duration')
-    window.update(arm=arm, scenario=scenario, pair=pair, gaps=missing, total=total)
-    return window
+    return dict(total), missing
 
 
 def summarize(windows):
