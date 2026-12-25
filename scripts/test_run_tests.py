@@ -1,15 +1,343 @@
 #!/usr/bin/env python3
 """Regression tests for the test runner's affected-file and safety decisions."""
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+import errno
+import json
 import os
+from pathlib import Path
+import signal
 import socket
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+from check_mysql_faults import REQUIRED_SELF_TESTS
 import run_tests
 import test_manifest
+import test_mysql_lifecycle as faults
+
+
+class MySQLLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        parent = next(path for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")
+                      if os.access(path, os.W_OK | os.X_OK) and not os.statvfs(path).f_flag & os.ST_NOEXEC)
+        directory = tempfile.TemporaryDirectory(dir=parent)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        binary = self.root / "mysqld"
+        binary.write_text(f"#!{sys.executable}\n" + '''
+import signal, socket, sys, time
+from pathlib import Path
+
+options = dict(arg.split("=", 1) for arg in sys.argv if "=" in arg)
+if "--log-error" in options:
+    Path(options["--log-error"]).write_bytes(b"x" * 262144)
+else:
+    sys.stderr.buffer.write(b"x" * 262144)
+if "--initialize-insecure" in sys.argv:
+    if Path(__file__).with_name("stall").exists():
+        time.sleep(5)
+    sys.exit(0)
+
+def stop(signum, frame):
+    time.sleep(0.1)
+    if Path(options["--datadir"]).is_dir():
+        Path(__file__).with_name("stopped").touch()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN if Path(__file__).with_name("ignore").exists() else stop)
+server = socket.socket(socket.AF_UNIX)
+server.bind(options["--socket"])
+server.listen()
+time.sleep(5)
+''')
+        binary.chmod(0o700)
+        self.env = {"PATH": str(self.root)}
+        storage = patch.object(run_tests, "storage_root", return_value=(self.root, "磁盘"))
+        storage.start()
+        self.addCleanup(storage.stop)
+        client = patch.object(run_tests, "mysql")
+        client.start()
+        self.addCleanup(client.stop)
+        output = patch("builtins.print")
+        output.start()
+        self.addCleanup(output.stop)
+
+    def test_repeated_interrupt_waits_before_removing_directory(self):
+        previous = signal.signal(signal.SIGTERM, run_tests.interrupt)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        terminate = run_tests.MySQLProcess.terminate
+
+        def interrupt_shutdown(process):
+            terminate(process)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        with patch.object(run_tests.MySQLProcess, "terminate", interrupt_shutdown), self.assertRaises(KeyboardInterrupt):
+            with run_tests.temporary_mysql(self.env, True) as (data, pid):
+                os.kill(os.getpid(), signal.SIGTERM)
+        self.assertTrue((self.root / "stopped").exists())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertFalse(data.parent.exists())
+
+    def test_error_flood_does_not_create_disk_log(self):
+        instance = run_tests.MySQLProcess()
+        with patch.object(run_tests, "MySQLProcess", return_value=instance), \
+                run_tests.temporary_mysql(self.env, True) as (data, pid):
+            self.assertFalse((data.parent / "mysqld.log").exists())
+        self.assertEqual(instance.tail, b"x" * 2000)
+
+    def test_diagnostics_only_emit_error_codes(self):
+        def fail(instance, *args):
+            instance.tail = b"[MY-010119] synthetic private detail"
+            raise RuntimeError("fixture")
+
+        with patch.object(run_tests, "initialize_mysql", fail), patch("builtins.print") as output, \
+                self.assertRaisesRegex(RuntimeError, "fixture"), run_tests.temporary_mysql(self.env, True):
+            self.fail("初始化失败后不应继续")
+        output.assert_called_once_with("临时 MySQL 错误码:", "MY-010119", file=sys.stderr)
+
+    def test_interrupts_deferred_through_pid_handoff(self):
+        receive_pid = run_tests.MySQLProcess.receive_pid
+        masks = []
+
+        def receive(process):
+            receive_pid(process)
+            masks.append(signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+
+        with patch.object(run_tests.MySQLProcess, "receive_pid", receive), run_tests.temporary_mysql(self.env, True):
+            self.assertEqual(len(masks), 2)
+            self.assertTrue(all({signal.SIGINT, signal.SIGTERM, signal.SIGHUP} <= mask for mask in masks))
+
+    def test_shutdown_timeout_kills_and_reaps_before_cleanup(self):
+        (self.root / "ignore").touch()
+        instance = run_tests.MySQLProcess()
+        wait = subprocess.Popen.wait
+        killed = []
+
+        def timeout_shutdown(process, timeout=None):
+            if timeout == 20:
+                killed.append(process)
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            return wait(process, timeout)
+
+        with patch.object(run_tests, "MySQLProcess", return_value=instance), \
+                patch.object(subprocess.Popen, "wait", timeout_shutdown), self.assertRaises(subprocess.TimeoutExpired):
+            with run_tests.temporary_mysql(self.env, True) as (data, pid):
+                started = time.monotonic()
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(instance.tail, b"x" * 2000)
+        self.assertEqual(killed[0].returncode, 0)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertFalse(data.parent.exists())
+
+    def test_unconfirmed_exit_preserves_directory(self):
+        instance = run_tests.MySQLProcess()
+        with patch.object(run_tests, "MySQLProcess", return_value=instance), \
+                patch.object(instance, "shutdown_confirmed", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "保留本轮目录"):
+            with run_tests.temporary_mysql(self.env, True) as (data, pid):
+                pass
+        self.assertTrue(data.is_dir())
+
+    def test_stalled_guard_is_reaped_without_disk_retry(self):
+        (self.root / "stall").touch()
+        wait = subprocess.Popen.wait
+        stalled = []
+
+        def shorten_timeout(process, timeout=None):
+            if timeout == 60 and not stalled:
+                process.send_signal(signal.SIGSTOP)
+                os.waitpid(process.pid, os.WUNTRACED)
+                stalled.append(process)
+            if stalled and process is stalled[0] and timeout in (60, 10):
+                timeout = 0.2
+            return wait(process, timeout)
+
+        try:
+            with patch.object(run_tests, "storage_root", side_effect=[(self.root, "tmpfs"), (self.root, "磁盘")]), \
+                    patch.object(subprocess.Popen, "wait", shorten_timeout), self.assertRaises(RuntimeError):
+                with run_tests.temporary_mysql(self.env, False):
+                    self.fail("清理超时不能回退到磁盘")
+            self.assertIsNotNone(stalled[0].poll())
+            self.assertFalse(list(self.root.glob("relaygauge-test-*")))
+        finally:
+            for guard in stalled:
+                guard.kill()
+                guard.wait(timeout=3)
+
+    def test_stopped_guard_before_pid_handoff_processes_disconnect(self):
+        launch = subprocess.Popen
+        wait = launch.wait
+        guards = []
+
+        def pause_before_handoff(*args, **kwargs):
+            guard = launch(*args, **kwargs)
+            guards.append(guard)
+            guard.send_signal(signal.SIGSTOP)
+            os.waitpid(guard.pid, os.WUNTRACED)
+            return guard
+
+        try:
+            with patch.object(launch, "wait", lambda proc, timeout=None: wait(proc, 0.1 if timeout == 10 else timeout)), \
+                    patch.object(subprocess, "Popen", pause_before_handoff), patch("select.select", return_value=([], [], [])), \
+                    self.assertRaises(RuntimeError), run_tests.temporary_mysql(self.env, True):
+                self.fail("PID 未交接不能启动测试")
+            self.assertEqual(guards[0].poll(), 0)
+            self.assertFalse(list(self.root.glob("relaygauge-test-*")))
+        finally:
+            for guard in guards:
+                guard.send_signal(signal.SIGCONT)
+                guard.wait(timeout=3)
+
+    def test_unexpected_clean_exit_fails(self):
+        instance = run_tests.MySQLProcess()
+        with patch.object(run_tests, "MySQLProcess", return_value=instance), \
+                self.assertRaisesRegex(RuntimeError, "异常退出"):
+            with run_tests.temporary_mysql(self.env, True) as (data, pid):
+                os.kill(pid, signal.SIGTERM)
+                instance.guard.wait(timeout=3)
+        self.assertFalse(data.parent.exists())
+
+    def test_guard_interruption_reaps_server(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            instance = run_tests.MySQLProcess()
+            with self.subTest(signal=signum), patch.object(run_tests, "MySQLProcess", return_value=instance), \
+                    self.assertRaisesRegex(RuntimeError, "异常退出"):
+                with run_tests.temporary_mysql(self.env, True) as (data, pid):
+                    instance.guard.send_signal(signum)
+                    instance.guard.wait(timeout=3)
+                    self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_tmpfs_directory_full_retries_on_disk(self):
+        create = tempfile.mkdtemp
+        with patch.object(run_tests, "storage_root", side_effect=[(self.root, "tmpfs"), (self.root, "磁盘")]), \
+                patch.object(tempfile, "mkdtemp", side_effect=[OSError(errno.ENOSPC, "full"), create(dir=self.root)]), \
+                run_tests.temporary_mysql(self.env, False):
+            self.assertEqual(self.env["RELAYGAUGE_TEST_MYSQL_STORAGE"], "磁盘")
+
+    def test_tmpfs_failed_cleanup_prevents_disk_start(self):
+        with patch.object(run_tests, "storage_root", side_effect=[(self.root, "tmpfs"), (self.root, "磁盘")]), \
+                patch.object(run_tests, "initialize_mysql", side_effect=[False, True]), \
+                patch("shutil.rmtree", side_effect=OSError(errno.EIO, "fixture")), self.assertRaises(OSError):
+            with run_tests.temporary_mysql(self.env, False):
+                self.fail("原目录尚未清理就启动了磁盘实例")
+        self.assertEqual(self.env["RELAYGAUGE_TEST_MYSQL_STORAGE"], "tmpfs")
+
+    def run_checker(self, setup, phase="guard", disk=True):
+        client = self.root / "mysql"
+        client.write_text(f"#!{sys.executable}\n" + '''
+import os, socket, sys
+sql = sys.stdin.read()
+if "@@hostname" in sql:
+    print(socket.gethostname(), sys.argv[sys.argv.index("-S")+1], "fixture",
+          sys.argv[-1]+"@localhost", os.environ["TMPDIR"]+"/data", "1", sep="\\t")
+elif "@@log_error" in sql:
+    print("stderr")
+''')
+        client.chmod(0o700)
+        script = '''
+import os, sys, signal, time, run_tests, test_mysql_lifecycle as faults
+from pathlib import Path
+root = Path(sys.argv[1])
+run_tests.storage_root = lambda disk: (root, "磁盘")
+''' + setup + f"\nfaults.check({phase!r}, {disk!r})"
+        return subprocess.run([sys.executable, "-c", script, str(self.root)], env=self.env,
+                              cwd=Path(__file__).parent, capture_output=True, text=True, timeout=15)
+
+    def test_guard_recovery_deadline_starts_at_injection(self):
+        result = self.run_checker('''
+parent = os.getpid()
+clock = time.monotonic
+time.monotonic = lambda: clock() - (6 if os.getpid() != parent else 0)
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("回收超时", result.stderr)
+        self.assertFalse(list(self.root.glob("rg-fault-*")))
+
+    def test_faults_cannot_silently_change_storage(self):
+        result = self.run_checker("", disk=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("介质", result.stderr)
+        self.assertFalse(list(self.root.glob("rg-fault-*")))
+
+    def test_checker_rejects_silently_skipped_directory_cleanup(self):
+        result = self.run_checker("import shutil; shutil.rmtree = lambda path: None", phase="running")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("目录残留", result.stderr)
+
+    def test_interrupted_final_cleanup_cannot_issue_success(self):
+        result = self.run_checker('''
+import shutil
+signal.pthread_sigmask(signal.SIG_BLOCK, run_tests.INTERRUPTS)
+remove = shutil.rmtree
+def interrupt_cleanup(path):
+    remove(path)
+    if Path(path).name.startswith("rg-fault-"):
+        os.kill(os.getpid(), signal.SIGHUP)
+shutil.rmtree = interrupt_cleanup
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("故障注入通过", result.stdout)
+        self.assertFalse(list(self.root.glob("rg-fault-*")))
+
+    def test_interrupted_checker_removes_private_directory(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signum=signum):
+                result = self.run_checker(f'''
+fork = os.fork
+def interrupt_at_fork():
+    os.kill(os.getpid(), {int(signum)})
+    return fork()
+os.fork = interrupt_at_fork
+''')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(list(self.root.glob("rg-fault-*")))
+
+    def test_killed_runner_does_not_leave_running_server(self):
+        runner = '''
+import os, signal, sys, run_tests
+from pathlib import Path
+root = Path(sys.argv[1])
+run_tests.storage_root = lambda disk: (root, "磁盘")
+run_tests.mysql = lambda *args, **kwargs: None
+with run_tests.temporary_mysql({"PATH": str(root)}, True) as (data, pid):
+    (root / "server.pid").write_text(str(pid))
+    os.kill(os.getpid(), signal.SIGKILL)
+'''
+        result = subprocess.run([sys.executable, "-c", runner, str(self.root)], cwd=Path(__file__).parent,
+                                env=self.env, stdout=subprocess.DEVNULL, timeout=10)
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        pid = int((self.root / "server.pid").read_text())
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if not Path(f"/proc/{pid}").exists():
+                return
+            time.sleep(0.02)
+        self.fail("编排器被强杀后临时实例仍在运行")
+
+
+class FaultInjectionTests(unittest.TestCase):
+    def test_completed_initialization_is_not_a_successful_injection(self):
+        with tempfile.TemporaryDirectory() as work, subprocess.Popen(
+                [sys.executable, "-c", "pass", "--initialize-insecure"]) as server:
+            root = Path(work)
+            data = root / "data"
+            data.mkdir()
+            (data / "started").touch()
+            descriptor = run_tests.pidfd_call("pidfd_open", server.pid, 0)
+            self.addCleanup(os.close, descriptor)
+            os.waitid(os.P_PID, server.pid, os.WEXITED | os.WNOWAIT)
+            instance = SimpleNamespace(pid=server.pid, pidfd=descriptor)
+            with patch.object(Path, "read_bytes", return_value=b"--initialize-insecure\0"), \
+                    patch("os.kill") as kill, self.assertRaises(RuntimeError):
+                faults.inject(root, "initialize", instance, data)
+            kill.assert_not_called()
+            self.assertFalse((root / "injection.json").exists())
 
 
 class ArgumentTests(unittest.TestCase):
@@ -48,12 +376,154 @@ class StageTimingTests(unittest.TestCase):
 
 
 class ExecutionPolicyTests(unittest.TestCase):
+    @staticmethod
+    def receipt(phase):
+        guard = phase == "guard"
+        return dict(phase=phase, storage="磁盘", state="T", cleanup="pass", recovery_ms=75,
+                    runner_exit=0 if guard else -9, guard_exit=-9 if guard else 0, server_exit=-9 if guard else None)
+
+    def test_ci_requires_verified_faults_not_just_phase_names(self):
+        phases = ["initialize", "running", "guard"]
+        receipts = [self.receipt(phase) for phase in phases]
+        report = dict(mode="full", status="pass", cleanup="pass", mysql_storage="磁盘", mysql_faults=phases,
+                      mysql_fault_evidence=receipts, mysql_fault_cleanup="pass",
+                      orchestrator_passed=sorted(REQUIRED_SELF_TESTS),
+                      stages=[dict(name="orchestrator_tests", status="pass"), dict(name="mysql_fault_tests", status="pass")])
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "report.json"
+            command = [sys.executable, "-I", str(Path(__file__).with_name("check_mysql_faults.py")), str(path)]
+
+            def gate(**changes):
+                path.write_text(json.dumps({**report, **changes}))
+                return subprocess.run(command, capture_output=True, timeout=5).returncode
+
+            self.assertEqual(gate(), 0)
+            self.assertNotEqual(gate(stages=report["stages"][1:]), 0)
+            self.assertNotEqual(gate(orchestrator_passed=[]), 0)
+            self.assertNotEqual(gate(orchestrator_passed=sorted(REQUIRED_SELF_TESTS - {"test_error_flood_does_not_create_disk_log"})), 0)
+            for index, key, value in ((0, "server_exit", 7), (1, "server_exit", 7),
+                                      (1, "guard_exit", False), (2, "runner_exit", False), (2, "server_exit", -9.0)):
+                with self.subTest(index=index, key=key):
+                    invalid = [item.copy() for item in receipts]
+                    del invalid[index][key]
+                    self.assertNotEqual(gate(mysql_fault_evidence=invalid), 0)
+                    invalid[index][key] = value
+                    self.assertNotEqual(gate(mysql_fault_evidence=invalid), 0)
+            for key, value in (("mysql_faults", phases[:2]), ("mysql_fault_evidence", []),
+                               ("mysql_fault_evidence", receipts[::-1]), ("stages", []),
+                               ("cleanup", "unverified"), ("mysql_fault_cleanup", "unverified")):
+                with self.subTest(key=key, value=value):
+                    self.assertNotEqual(gate(**{key: value}), 0)
+            for key, value in (("recovery_ms", 5001), ("state", "Z"), ("storage", "tmpfs"),
+                               ("server_exit", 0), ("guard_exit", 0), ("cleanup", "unverified")):
+                with self.subTest(key=key):
+                    invalid = [*receipts[:2], {**receipts[2], key: value}]
+                    self.assertNotEqual(gate(mysql_fault_evidence=invalid), 0)
+
+    def test_empty_successful_checker_is_not_coverage(self):
+        run = subprocess.run
+        report = {}
+        with patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                patch.object(run_tests, "snapshot", return_value="baseline"), \
+                patch.object(subprocess, "run", side_effect=lambda args, **opts: run([sys.executable, "-c", "pass"], **opts)), \
+                self.assertRaisesRegex(RuntimeError, "凭证"), \
+                run_tests.database("full", {"RELAYGAUGE_TEST_MYSQL_STORAGE": "磁盘"}, report, fault_tests=True):
+            self.fail("零退出码不能证明执行了故障注入")
+        self.assertEqual(report["mysql_faults"], [])
+        self.assertEqual(report["cleanup"], "unverified")
+
+    def test_failed_checker_cannot_claim_clean_database(self):
+        report = {}
+        with patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                patch.object(run_tests, "snapshot", return_value="baseline"), \
+                patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["checker", "private-fixture"])), \
+                self.assertRaises(subprocess.CalledProcessError) as failure, run_tests.database("full", {}, report, fault_tests=True):
+            self.fail("故障实例清理失败后不应继续")
+        self.assertEqual(report["cleanup"], "unverified")
+        self.assertNotIn("private-fixture", str(failure.exception))
+        self.assertIn("initialize", str(failure.exception))
+
+    def test_interrupted_orchestrator_waits_for_checker_cleanup(self):
+        previous = signal.signal(signal.SIGTERM, run_tests.interrupt)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        run = subprocess.run
+        checker = '''
+import os, signal, sys, time
+from pathlib import Path
+assert os.getppid() == int(sys.argv[1])
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(0.35)
+Path(sys.argv[2]).touch()
+'''
+        with tempfile.TemporaryDirectory() as work:
+            cleaned = Path(work) / "cleaned"
+            command = [sys.executable, "-c", checker, str(os.getpid()), str(cleaned)]
+            with patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                    patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                    patch.object(run_tests, "snapshot", return_value="baseline"), \
+                    patch.object(subprocess, "run", side_effect=lambda args, **opts: run(command, **opts)), \
+                    self.assertRaises(KeyboardInterrupt), run_tests.database("full", {}, {}, fault_tests=True):
+                self.fail("中断后不能继续执行测试")
+            self.assertTrue(cleaned.exists())
+
+    def test_real_mysql_faults_run_on_full_suites_only(self):
+        for mode, path, expected in (("quick", None, False), ("full", None, True), ("disk", None, True),
+                                     ("affected", "scripts/test_mysql_lifecycle.py", True),
+                                     ("affected", "internal/relaygauge/group_rankings.go", False)):
+            selection = run_tests.affected_selection([path]) if path else None
+            with self.subTest(mode=mode, path=path), patch.object(run_tests, "run_framework_tests"), \
+                    patch.object(run_tests, "database") as database, patch.object(run_tests, "local_upstream"), \
+                    patch.object(run_tests, "run_go"), patch.object(run_tests, "check_changed_scripts"), \
+                    patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")):
+                run_tests.execute(SimpleNamespace(mode=mode), selection, {}, {})
+                self.assertEqual(database.call_args.kwargs["fault_tests"], expected)
+
+    def test_fault_injection_checks_control_instance_after_each_phase(self):
+        report = {}
+        env = {"RELAYGAUGE_TEST_MYSQL_STORAGE": "磁盘"}
+
+        def produce_receipt(command, **opts):
+            Path(command[command.index("--receipt") + 1]).write_text(json.dumps(self.receipt(command[2])))
+
+        with patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                patch.object(run_tests, "snapshot", side_effect=["baseline"] * 3 + ["changed", "baseline"]), \
+                patch.object(subprocess, "run", side_effect=produce_receipt) as run, self.assertRaisesRegex(RuntimeError, "并行实例"), \
+                run_tests.database("full", env, report, fault_tests=True):
+            self.fail("故障注入失败后不应执行项目测试")
+        self.assertEqual([call.args[0][2] for call in run.call_args_list], ["initialize", "running", "guard"])
+        self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+        self.assertEqual(report["mysql_faults"], ["initialize", "running"])
+        self.assertIn(("mysql_fault_tests", "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
+
     def test_framework_suite_runs_once_for_each_non_dry_run_entry(self):
         selection = {"node": False, "go": False, "tooling": False, "paths": []}
         with patch.object(run_tests, "run_framework_tests") as framework_tests:
             run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
             run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
         self.assertEqual(framework_tests.call_count, 2)
+
+    def test_successful_empty_framework_suite_is_rejected(self):
+        run = subprocess.run
+        with patch.object(subprocess, "run", side_effect=lambda args, **opts: run([sys.executable, "-c", "pass"], **opts)), \
+                self.assertRaisesRegex(RuntimeError, "自测"):
+            run_tests.run_framework_tests()
+
+    def test_framework_rejects_unexpected_skips(self):
+        script = '''
+import runpy, sys, unittest
+def skip_fixture(self):
+    self.skipTest("fixture")
+unittest.TestCase.setUp = skip_fixture
+sys.argv = ["test_run_tests.py", "ArgumentTests.test_default_and_explicit_parallelism"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+        result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parent,
+                                capture_output=True, text=True, timeout=5)
+        self.assertIn("skipped=1", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
 
 
 class AffectedSelectionTests(unittest.TestCase):
@@ -152,7 +622,8 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_browser_coverage_and_full_package_are_not_lost(self):
         for path in ("web/index.html", "browser-extension/worker.js", "scripts/accept-route.py",
                      "scripts/seed-codex-overview-fixture.py", "internal/relaygauge/site_egress.go",
-                     "scripts/run_tests.py", "cmd/relaygauge/main.go"):
+                     "scripts/run_tests.py", "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py",
+                     "scripts/check_mysql_faults.py", "cmd/relaygauge/main.go"):
             with self.subTest(path=path):
                 self.assertTrue(self.select(path)["accept"])
                 self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
@@ -204,13 +675,13 @@ class AffectedSelectionTests(unittest.TestCase):
             self.assertNotEqual(report["cleanup"], "pass")
 
     def test_tmpfs_initialization_failures_allow_private_disk_fallback(self):
-        with patch("subprocess.run", side_effect=__import__("subprocess").TimeoutExpired(["mysqld"], 60)):
-            self.assertFalse(run_tests.initialize_mysql([], {}, __import__("pathlib").Path("/tmp"), "tmpfs"))
-        with patch("subprocess.run", side_effect=OSError("fixture")):
-            self.assertFalse(run_tests.initialize_mysql([], {}, __import__("pathlib").Path("/tmp"), "tmpfs"))
-        with patch("subprocess.run", side_effect=OSError("fixture")):
+        instance = run_tests.MySQLProcess()
+        with patch.object(instance, "run", side_effect=subprocess.TimeoutExpired(["mysqld"], 60)):
+            self.assertFalse(run_tests.initialize_mysql(instance, [], {}, "tmpfs"))
+        with patch.object(instance, "run", side_effect=OSError("fixture")):
+            self.assertFalse(run_tests.initialize_mysql(instance, [], {}, "tmpfs"))
             with self.assertRaises(OSError):
-                run_tests.initialize_mysql([], {}, __import__("pathlib").Path("/tmp"), "磁盘")
+                run_tests.initialize_mysql(instance, [], {}, "磁盘")
 
     def test_storage_prefers_executable_tmpfs_unless_disk_requested(self):
         with patch("os.access", return_value=True), patch("os.statvfs", return_value=SimpleNamespace(f_flag=0)), \
@@ -268,5 +739,22 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(selected["needs_mysql"])
 
 
+class CoverageResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed = []
+
+    def addSuccess(self, test):
+        self.passed.append(test.id().rsplit(".", 1)[-1])
+        super().addSuccess(test)
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=CoverageResult)
+    with redirect_stdout(sys.stderr):
+        result = unittest.main(testRunner=runner, exit=False).result
+    if result.skipped:
+        sys.exit("编排器自测不允许跳过")
+    if not result.wasSuccessful():
+        sys.exit(1)
+    json.dump(result.passed, sys.stdout)

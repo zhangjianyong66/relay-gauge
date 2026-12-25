@@ -70,6 +70,7 @@ OPTIONAL_TESTS = {
 
 FULL_RUNNER_PATHS = frozenset({
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",
+    "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py", "scripts/check_mysql_faults.py",
 })
 
 
