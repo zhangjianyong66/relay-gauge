@@ -1,0 +1,450 @@
+package relaygauge
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"relaygauge/internal/dbtraffic"
+	"relaygauge/internal/relayprotocol"
+	"relaygauge/internal/responses"
+	"relaygauge/internal/testupstream"
+)
+
+type trafficOperations struct {
+	Started, Completed, Errors int
+	P95MS                      float64
+}
+
+type trafficWork struct {
+	Relay, Workspace, Subscriptions            trafficOperations
+	StartWrite, RouteWrite, FinishWrite        trafficOperations
+	History, Terminal, TerminalErrors          int
+	Queued, Matched                            int
+	Due, Generated, GenerationErrors           int
+	BacklogBefore, BacklogAtStop, BacklogAfter int
+	Drained                                    bool
+	DrainMS, WatchMS                           int64
+}
+
+type trafficWorkload struct {
+	t          *testing.T
+	checkMeter *dbtraffic.Meter
+	check      *sql.DB
+	nodes      [2]*benchmarkHandler
+	cookies    [2]*http.Cookie
+	clientKey  string
+	upstream   *httptest.Server
+	closeOnce  sync.Once
+}
+
+type trafficTimings struct {
+	mu      sync.Mutex
+	started int
+	samples []time.Duration
+	errors  int
+}
+
+func (times *trafficTimings) begin() time.Time {
+	times.mu.Lock()
+	times.started++
+	times.mu.Unlock()
+	return time.Now()
+}
+
+func (times *trafficTimings) record(start time.Time, ok bool) {
+	elapsed := time.Since(start)
+	times.mu.Lock()
+	defer times.mu.Unlock()
+	times.samples = append(times.samples, elapsed)
+	if !ok {
+		times.errors++
+	}
+}
+
+func (times *trafficTimings) summary() trafficOperations {
+	count := len(times.samples)
+	stats := trafficOperations{Started: times.started, Completed: count - times.errors, Errors: times.errors}
+	if count > 0 {
+		slices.Sort(times.samples)
+		stats.P95MS = float64(times.samples[(95*count-1)/100]) / float64(time.Millisecond)
+	}
+	return stats
+}
+
+const (
+	trafficModel = "gpt-5.5"
+	trafficSlow  = "gpt-6.2-astra"
+)
+
+func newTrafficWorkload(t *testing.T, meters [2]*dbtraffic.Meter) *trafficWorkload {
+	t.Helper()
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	config := preflightTestTarget(t, db)
+	config.Target = enrollTestDatabase(t, db, key)
+	work := &trafficWorkload{t: t, checkMeter: new(dbtraffic.Meter)}
+	t.Cleanup(work.close)
+	config.meter = work.checkMeter
+	var err error
+	work.check, err = config.openPool(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work.check.SetMaxOpenConns(1)
+	usage := testupstream.Usage{InputTokens: 128, OutputTokens: 16, TotalTokens: 144}
+	upstream, err := testupstream.NewHandler(testupstream.Config{
+		APIKeys:         []string{"traffic-secret", "fixture"},
+		DefaultScenario: "stream",
+		Models: []testupstream.ModelRoute{
+			{ID: trafficModel, Scenario: "stream"}, {ID: trafficSlow, Scenario: "stall"}, {ID: "gpt-5", Scenario: "generation"},
+		},
+		Scenarios: map[string]testupstream.Scenario{
+			"stream":     {Chunks: []string{"one", "two", "three", "four"}, DelayMS: 125, Usage: usage},
+			"stall":      {Text: "done", InitialDelayMS: 600, DelayMS: 350, Usage: usage},
+			"generation": {Text: "<html><svg>pelican</svg></html>", Usage: usage},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work.upstream = httptest.NewServer(upstream)
+	loopback, err := testupstream.NewLoopbackTransport(work.upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := relayTestTransport(func(req *http.Request) (*http.Response, error) {
+		response, err := loopback.RoundTrip(req)
+		if err == nil {
+			response.Header.Set(responses.NewAPIRequestIDHeader, response.Header.Get("X-Request-Id"))
+		}
+		return response, err
+	})
+	for index, label := range []string{"node-a", "node-b"} {
+		config.meter = meters[index]
+		pool, err := config.openPool(false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storage, err := startTestStoreOnNode(t, pool, config.Target, key, label)
+		if err != nil {
+			pool.Close()
+			t.Fatal(err)
+		}
+		storage.node = label
+		handler := newHandler(storage, false)
+		work.nodes[index] = handler
+		storage.rankingDB, err = storage.openRankingPool(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler.responses.SetTransportOverride(transport)
+		handler.relay.factory = func(string, string) (relayprotocol.Protocol, error) {
+			return &billingWorkerProtocol{billingWorkerQuerier: &billingWorkerQuerier{}}, nil
+		}
+		work.cookies[index] = &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	}
+	work.seed(db)
+	for _, handler := range work.nodes {
+		storage := handler.workspace
+		storage.priceWake = make(chan struct{}, 1)
+		storage.group.Add(2)
+		go storage.schedulePrices()
+		go storage.recoverCodexRequests()
+	}
+	return work
+}
+
+func (work *trafficWorkload) close() {
+	work.closeOnce.Do(func() {
+		for _, handler := range work.nodes {
+			if handler != nil {
+				storage := handler.workspace
+				storage.close()
+				if storage.rankingDB != nil {
+					storage.rankingDB.Close()
+				}
+				storage.db.Close()
+			}
+		}
+		if work.upstream != nil {
+			work.upstream.Close()
+		}
+		if work.check != nil {
+			work.check.Close()
+		}
+	})
+}
+
+func (work *trafficWorkload) seed(db *sql.DB) {
+	t := work.t
+	storage := work.nodes[0].workspace
+	models := []string{trafficModel, trafficSlow}
+	groupID := saveCodexFixtureGroup(t, storage, "traffic", models...)
+	connections, err := storage.listRelayConnections()
+	if err != nil || len(connections) != 1 {
+		t.Fatal("expected one fixture connection")
+	}
+	connection := connections[0]
+	session, err := json.Marshal(relayprotocol.Session{AccountID: connection.AccountID, AccessToken: fakeRelayAccess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.updateRelaySession(t.Context(), connection.ID, connection.Revision, session); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range models {
+		saveCodexRoutePassingWork(t, storage, db, groupID, model)
+		if err := storage.saveCodexModelRoute(model, groupID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work.clientKey, _, err = storage.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const size = 15999
+	now := time.Now().UTC().Truncate(time.Second)
+	for first := 0; first < size; first += 1000 {
+		exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,finished_at,status)
+ WITH RECURSIVE nums AS (SELECT ? AS n UNION ALL SELECT n+1 FROM nums WHERE n<?)
+ SELECT CONCAT('history-',LPAD(n,8,'0')),?,?,'traffic',
+ TIMESTAMPADD(SECOND,-2-n*37,?),TIMESTAMPADD(SECOND,-1-n*37,?),'success' FROM nums`,
+			first, min(size, first+1000)-1, trafficModel, groupID, now, now)
+	}
+	exec(`INSERT INTO codex_relay_request_stations(request_id,station_id,station_name)
+ SELECT id,?,'traffic' FROM codex_relay_requests`, connection.StationID)
+	exec(`INSERT INTO codex_relay_request_details(request_id,protocol,node,first_byte_at,input_tokens,output_tokens,cached_tokens)
+ SELECT id,'responses',IF(MOD(RIGHT(id,1),2)=0,'node-a','node-b'),started_at,1000,100,0 FROM codex_relay_requests`)
+	exec(`INSERT INTO codex_relay_request_costs(request_id,currency,input_price_per_million,output_price_per_million,group_multiplier,standard_amount,estimate_amount,estimate_recorded)
+ SELECT id,'USD',5,30,1,'0.008','0.008',1 FROM codex_relay_requests`)
+	exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at)
+ SELECT id,'{"version":2,"cached_price":"0.5"}',finished_at FROM codex_relay_requests`)
+	saved, err := storage.saveStation(StationInput{Name: "generation", BaseURL: work.upstream.URL + "/v1", Model: "gpt-5", APIKey: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	if err := storage.recordCodexRequest(responses.RequestRecord{
+		ID: "generation-source", CodexCLI: true, StationID: station.ID, GroupID: station.Groups[0].ID,
+		Model: "gpt-5", Protocol: "responses", StartedAt: now.Add(-2 * time.Second), FinishedAt: now.Add(-time.Second), Status: "success",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY,fill=0 WHERE id=1`)
+}
+
+type trafficSnapshot struct {
+	terminal, failed, queued, matched, generated, generationErrors int
+}
+
+func (work *trafficWorkload) snapshot() trafficSnapshot {
+	var snapshot trafficSnapshot
+	err := work.check.QueryRowContext(work.t.Context(), `SELECT
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status<>'running' AND finished_at IS NOT NULL),
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status IN ('error','disconnected')),
+ (SELECT COUNT(*) FROM codex_relay_billing),
+ (SELECT COUNT(*) FROM codex_relay_billing WHERE status='matched'),
+ (SELECT COUNT(*) FROM runs WHERE status='success'),
+ (SELECT COUNT(*) FROM runs WHERE status='error')`).Scan(
+		&snapshot.terminal, &snapshot.failed, &snapshot.queued, &snapshot.matched, &snapshot.generated, &snapshot.generationErrors)
+	if err != nil {
+		work.t.Fatal(err)
+	}
+	return snapshot
+}
+
+func (work *trafficWorkload) backlog() int {
+	var count int
+	err := work.check.QueryRowContext(work.t.Context(), `SELECT
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status='running') +
+ (SELECT COUNT(*) FROM codex_relay_active_progress p WHERE NOT EXISTS
+   (SELECT 1 FROM codex_relay_requests r WHERE r.id=p.request_id AND r.status='running')) +
+ (SELECT COUNT(*) FROM codex_relay_billing WHERE status IN ('pending','retrying')) +
+ (SELECT COUNT(*) FROM generation_jobs WHERE phase<>'finished') +
+ (SELECT COUNT(*) FROM auto_pelican_targets WHERE run_id IS NULL) +
+ (SELECT COUNT(*) FROM auto_pelican_settings WHERE enabled AND next_check_ms<=UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000)`).Scan(&count)
+	if err != nil {
+		work.t.Fatal(err)
+	}
+	return count
+}
+
+func (work *trafficWorkload) relay(index int, model string) bool {
+	request := httptest.NewRequestWithContext(work.t.Context(), http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"`+model+`","input":"synthetic prompt","stream":true}`))
+	request.Header.Set("Authorization", "Bearer "+work.clientKey)
+	request.Header.Set("Content-Type", "application/json")
+	response := callWeb(work.nodes[index], request, nil)
+	return response.Code == http.StatusOK && bytes.Contains(response.Body.Bytes(), []byte(`"response.completed"`))
+}
+
+func (work *trafficWorkload) read(ctx context.Context, index int, path string) bool {
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+	response := callWeb(work.nodes[index], request, work.cookies[index])
+	if response.Code != http.StatusOK {
+		return false
+	}
+	if strings.HasPrefix(path, "/api/codex/active-requests/events") {
+		return ctx.Err() == context.DeadlineExceeded && response.Flushed &&
+			bytes.HasPrefix(response.Body.Bytes(), []byte("event: snapshot\n")) &&
+			!bytes.Contains(response.Body.Bytes(), []byte(`"partial":true`))
+	}
+	return validTrafficRead(request.URL.Path, response.Body.Bytes())
+}
+
+func validTrafficRead(path string, data []byte) bool {
+	switch path {
+	case "/api/codex/overview":
+		var overview codexOverview
+		return json.Unmarshal(data, &overview) == nil && overview.Total >= 16000 &&
+			len(overview.Requests) == 10 && len(overview.Trend) == 60
+	case "/api/codex/requests":
+		var page codexRequestListResult
+		return json.Unmarshal(data, &page) == nil && page.Total >= 16000 && len(page.Requests) == 10
+	case "/api/state":
+		var state benchmarkState
+		return json.Unmarshal(data, &state) == nil && len(state.Stations) >= 2
+	case "/api/codex/channel-stats":
+		var stats codexChannelStatsResult
+		return json.Unmarshal(data, &stats) == nil && slices.ContainsFunc(stats.Channels, func(channel codexChannelView) bool {
+			return channel.Requests > 0 && channel.Success > 0
+		})
+	case "/api/group-rankings":
+		var ranking groupRankings
+		return json.Unmarshal(data, &ranking) == nil && slices.ContainsFunc(ranking.Groups, func(group groupRanking) bool {
+			return group.Total >= 15999
+		})
+	}
+	return false
+}
+
+func TestTrafficReadRejectsEmptyData(t *testing.T) {
+	for _, path := range []string{"/api/codex/overview", "/api/codex/requests", "/api/state", "/api/codex/channel-stats", "/api/group-rankings"} {
+		if validTrafficRead(path, []byte(`{}`)) {
+			t.Fatalf("empty data accepted: %s", path)
+		}
+	}
+}
+
+func (work *trafficWorkload) watch(start, end time.Time, reads, subscriptions *trafficTimings) {
+	ctx, cancel := context.WithDeadline(work.t.Context(), end)
+	defer cancel()
+	var viewers sync.WaitGroup
+	for index, scope := range []string{"current", "all"} {
+		viewers.Go(func() {
+			began := subscriptions.begin()
+			subscriptions.record(began, work.read(ctx, index, "/api/codex/active-requests/events?scope="+scope))
+		})
+	}
+	for tick := 0; time.Duration(tick)*time.Second < end.Sub(start); tick++ {
+		time.Sleep(time.Until(start.Add(time.Duration(tick) * time.Second)))
+		paths := []string{"/api/codex/overview?scope=all"}
+		if tick%5 == 0 {
+			paths = append(paths, "/api/state", "/api/codex/requests?page_size=10", "/api/codex/channel-stats", "/api/group-rankings?period=7d")
+		}
+		for index, path := range paths {
+			viewers.Go(func() {
+				began := reads.begin()
+				reads.record(began, work.read(work.t.Context(), (index+tick)%2, path))
+			})
+		}
+	}
+	viewers.Wait()
+}
+
+func (work *trafficWorkload) run(scenario string, duration time.Duration) trafficWork {
+	watch := scenario == "workspace" || scenario == "mixed"
+	relay := scenario == "relay" || scenario == "mixed"
+	if (!watch && !relay && scenario != "idle") || duration <= 0 {
+		work.t.Fatal("invalid traffic scenario or duration")
+	}
+	var relayTimes, reads, subscriptions, starts, routes, finishes trafficTimings
+	for _, handler := range work.nodes {
+		handler.responses.SetRecorder(func(record responses.RequestRecord) error {
+			phase := &starts
+			if record.Status != "running" {
+				phase = &finishes
+			} else if record.Model != "" {
+				phase = &routes
+			}
+			start := phase.begin()
+			err := handler.workspace.recordCodexRequest(record)
+			phase.record(start, err == nil)
+			return err
+		})
+	}
+	before := work.snapshot()
+	result := trafficWork{History: before.terminal, BacklogBefore: work.backlog()}
+	if scenario == "mixed" {
+		_, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1,interval_minutes=1440,
+ next_check_ms=CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) WHERE id=1`)
+		if err != nil {
+			work.t.Fatal(err)
+		}
+		result.Due = 1
+		work.nodes[0].workspace.wakeScheduler()
+	}
+	var active, viewers sync.WaitGroup
+	start := time.Now()
+	end := start.Add(duration)
+	if watch {
+		result.WatchMS = duration.Milliseconds()
+		viewers.Go(func() { work.watch(start, end, &reads, &subscriptions) })
+	}
+	stop := end
+	if relay {
+		const drainReserve = 4 * time.Second
+		stop = start.Add(max(duration-drainReserve, min(duration, time.Second)))
+		for at := start; at.Before(stop); at = at.Add(time.Second) {
+			time.Sleep(time.Until(at))
+			for index, model := range []string{trafficModel, trafficSlow} {
+				active.Go(func() {
+					began := relayTimes.begin()
+					relayTimes.record(began, work.relay(index, model))
+				})
+			}
+		}
+	}
+	time.Sleep(time.Until(stop))
+	result.BacklogAtStop = work.backlog()
+	if relay || result.BacklogAtStop != 0 {
+		active.Wait()
+		for work.backlog() > 0 && time.Since(end) < 15*time.Second {
+			time.Sleep(100 * time.Millisecond)
+		}
+		result.DrainMS = time.Since(stop).Milliseconds()
+	}
+	time.Sleep(time.Until(end))
+	viewers.Wait()
+	result.BacklogAfter = work.backlog()
+	result.Drained = result.BacklogAfter == 0
+	for _, handler := range work.nodes {
+		select {
+		case <-handler.workspace.lost():
+			work.t.Fatal("traffic node lost its working session")
+		default:
+		}
+	}
+	after := work.snapshot()
+	result.Terminal, result.TerminalErrors = after.terminal-before.terminal, after.failed-before.failed
+	result.Queued, result.Matched = after.queued-before.queued, after.matched-before.matched
+	result.Generated, result.GenerationErrors = after.generated-before.generated, after.generationErrors-before.generationErrors
+	result.Relay, result.Workspace, result.Subscriptions = relayTimes.summary(), reads.summary(), subscriptions.summary()
+	result.StartWrite, result.RouteWrite, result.FinishWrite = starts.summary(), routes.summary(), finishes.summary()
+	return result
+}

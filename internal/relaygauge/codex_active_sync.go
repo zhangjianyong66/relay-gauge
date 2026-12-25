@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
 )
 
@@ -96,6 +97,7 @@ func (r *remoteActiveRequests) refresh() {
 // Match lock owners instead of hostnames. Two processes may have the same
 // hostname, and the local hub has fresher progress than the database.
 func (s *store) remoteActiveSnapshot(ctx context.Context) (map[string]codexRelayRequestView, error) {
+	ctx = dbtraffic.Progress.Context(ctx)
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id, d.protocol, d.node, r.model,
 		reasoning.reasoning_effort,reasoning.request_id IS NOT NULL,
 		`+codexRequestStationID+`,`+codexRequestStationName+`,`+codexRequestGroupID+`,r.group_name,

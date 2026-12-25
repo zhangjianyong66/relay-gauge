@@ -6,6 +6,10 @@ Go 服务统一使用标准库 `log/slog` 输出一行一个 JSON 对象到标�
 
 日志不记录请求或响应正文、查询参数、授权头、Key、密码、Cookie、数据库连接串、账单站点请求编号或 IP 地址。HTTP 路径仅记录不含查询串的 `URL.Path`。普通成功 HTTP 请求不逐笔记录。业务事件、Codex 中转请求完成、异常 HTTP 状态和操作失败仍会记录。实例运行锁探测短暂失败并恢复时记录 `instance.lease_probe_recovered`；确认锁丢失或连续探测失败达到上限时记录 `instance.lease_lost`，其中 `reason` 区分 `lock_not_owned` 与 `probe_failed`，便于判断任务为何显示「执行实例已停止」。
 
+## 数据库流量
+
+每五分钟和正常关闭时，`database.traffic` 输出进程窗口总量，`database.contribution` 给出同一匿名 `node` 下按池、业务、类别分组的实际收发、SQL/s 和占比。两者不相加。节点标记每次启动重新生成，`INFO` 以上的日志阈值会隐藏汇总。字段口径与独占库验证见[数据库流量](db-traffic.md)。
+
 ## 查询服务日志
 
 本机用户服务：

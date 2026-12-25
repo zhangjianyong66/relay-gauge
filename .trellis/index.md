@@ -2,6 +2,7 @@
 
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
 - docs/test-environment.md — 选择本机回归、浏览器验收和临时工作台调试入口，核对外部访问与在线价格授权边界。
+- docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
 - docs/test-framework.md — 审计 quick、affected、full、disk、race、accept、serve 的覆盖重叠、必要边界与本机/CI 分工。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
 - docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。

@@ -22,9 +22,10 @@ import sys
 import tempfile
 import time
 
+import db_traffic
 from check_mysql_faults import verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN
-from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, classify_go_path
+from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -186,6 +187,7 @@ def affected_selection(paths):
         domain = classify_go_path(path) if path.endswith(".go") else None
         if domain and domain["kind"] == "go_package":
             selection["go"] = True
+            selection["needs_mysql"] |= bool(domain.get("mysql"))
             selection["go_packages"].update(domain["packages"])
             reason(f"{path} 属于 {domain['name']} 测试域 → {domain['name']} 包测试")
             continue
@@ -665,12 +667,18 @@ def run_go(args, env, selection, report):
     else:
         command.append("./...")
     print(" ".join(command), flush=True)
+    execute_go(command, args, env, selection, report)
+
+
+def execute_go(command, args, env, selection, report, *, compiled_test=None):
     tests, phases, logs = {}, Counter(), defaultdict(list)
     timings = defaultdict(Counter)
+    payload = None
     started = time.monotonic()
     measure_ddl = args.mode not in ("quick", "disk") and not (args.mode == "affected" and selection and not selection["needs_mysql"])
     ddl_before = create_table_seconds(env) if measure_ddl else 0
-    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                            cwd=TRAFFIC_PACKAGE if compiled_test else None)
     try:
         for line in proc.stdout:
             event = json.loads(line)
@@ -692,17 +700,20 @@ def run_go(args, env, selection, report):
                 if phase:
                     phases[phase[1]] += int(phase[2])
                     timings[name][phase[1]] += int(phase[2])
-            if action in ("fail", "build-fail"):
+            if action in ("fail", "build-fail") and not compiled_test:
                 # A crash can terminate a package without a final test event.
                 for key, lines in logs.items():
                     if key == name or (not test and key.startswith(package + "/")):
                         print("".join(lines), file=sys.stderr)
             if test and action in ("pass", "fail", "skip"):
+                if test == compiled_test:
+                    payload = "".join(logs[name])
                 tests[name] = dict(status=action, seconds=event.get("Elapsed", 0))
                 if name in timings:
                     tests[name]["phases"] = {k: v / 1e6 for k, v in timings[name].items()}
                 if action == "skip":
-                    reason = next((s.strip() for s in reversed(logs[name]) if s.startswith("    ") and "---" not in s), "")
+                    reason = "基准测试不允许跳过" if compiled_test else next(
+                        (s.strip() for s in reversed(logs[name]) if s.startswith("    ") and "---" not in s), "")
                     tests[name]["reason"] = reason
                     test_name = name.removeprefix("relaygauge/internal/relaygauge/")
                     test_name = test_name.removeprefix("relaygauge/internal/")
@@ -728,6 +739,14 @@ def run_go(args, env, selection, report):
                 proc.wait()
         proc.stdout.close()
     elapsed = round(time.monotonic() - started, 3)
+    seconds = {k: round(v / 1e6, 3) for k, v in phases.items()}
+    ddl = round(create_table_seconds(env) - ddl_before, 3) if measure_ddl else None
+    report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests)
+    if compiled_test:
+        if status or payload is None or not phases['create_database'] or any(
+                result['status'] != 'pass' for result in tests.values()):
+            raise RuntimeError(f"{compiled_test} 未成功执行或缺少建库记录，不能判定")
+        return payload
     print(f"Go 用时 {elapsed} 秒（含子用例）", dict(Counter(x["status"] for x in tests.values())))
     if args.mode == "quick":
         print("快速模式未执行 MySQL 集成和外部验收，不能替代 full")
@@ -735,14 +754,11 @@ def run_go(args, env, selection, report):
     for name in sorted(tests, key=lambda n: tests[n]["seconds"], reverse=True)[:20]:
         if tests[name]["seconds"]:
             print(f'{tests[name]["seconds"]:7.2f}s  {name.removeprefix("relaygauge/internal/")}')
-    seconds = {k: round(v / 1e6, 3) for k, v in phases.items()}
     if seconds:
         print("测试准备和清理累计秒数（含并行）", seconds)
-    ddl = round(create_table_seconds(env) - ddl_before, 3) if measure_ddl else None
     if ddl is not None:
         print(f"其中 CREATE TABLE 累计 {ddl} 秒")
     unexpected = unexpected_skips(tests)
-    report.update(go_seconds=elapsed, phases=seconds, create_table_seconds=ddl, tests=tests)
     if env.get("RELAYGAUGE_TEST_SESSION") == "accept":
         report["accept"] = tests.get("relaygauge/internal/relaygauge/" + WORKSPACE, {}).get("status", "not_run")
         if report["accept"] != "pass":
@@ -756,13 +772,19 @@ def run_go(args, env, selection, report):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="./scripts/test.sh")
-    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve"])
+    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve", "db-traffic"])
+    parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
+    parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存 Go 用例状态和计时到新 JSON 文件")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     parser.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     args = parser.parse_args(argv)
+    if args.mode == "db-traffic" and args.shuffle:
+        parser.error("db-traffic 使用固定配对顺序，不支持 --shuffle")
+    if args.mode != "db-traffic" and (args.baseline or args.smoke):
+        parser.error("--baseline 和 --smoke 只适用于 db-traffic")
     if args.report and (args.report.exists() or not args.report.parent.is_dir()):
         parser.error("报告路径应为已有目录下的新文件")
     if args.mode != "affected" and (args.base or args.dry_run):
@@ -813,12 +835,28 @@ def main():
         if args.report:
             with args.report.open("x") as stream:
                 json.dump(report, stream, indent=2, sort_keys=True)
-    print(f"{args.mode} 通过，共 {report['seconds']:.2f} 秒")
+    result = f"执行完成，流量判定：{report['traffic']['verdict']}" if args.mode == 'db-traffic' else '通过'
+    print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
 def execute(args, selection, env, report):
     with measured_stage(report, "orchestrator_tests"):
         report["orchestrator_passed"] = run_framework_tests()
+    if args.mode == "db-traffic":
+        def invoke(binary, environment, test):
+            entry = dict(build=binary.name, test=test)
+            report.setdefault('go_runs', []).append(entry)
+            command = ['go', 'tool', 'test2json', '-t', '-p', 'relaygauge/' + TRAFFIC_PACKAGE.removeprefix('./'),
+                       binary, '-test.v=test2json', '-test.run', f'^{test}$', '-test.timeout=12m',
+                       f'-test.parallel={args.parallel}']
+            with measured_stage(entry, 'go_tests'):
+                return execute_go(command, args, dict(environment, RELAYGAUGE_TEST_TIMINGS='1'), None, entry,
+                                  compiled_test=test)
+
+        with database(args.mode, env, report):
+            with measured_stage(report, 'db_traffic'):
+                db_traffic.run(args, env, report, invoke)
+        return
     run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
     if run_node:
         with measured_stage(report, "node_tests"):

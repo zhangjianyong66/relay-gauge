@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"strings"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 const (
@@ -192,6 +194,7 @@ func (s *store) listCodexChannelRequests(parent context.Context, filter codexCha
 }
 
 func (s *store) listCodexChannelStats(parent context.Context, filter codexChannelFilter) (codexChannelStatsResult, error) {
+	parent = dbtraffic.Channels.Context(parent)
 	result := codexChannelStatsResult{Channels: []codexChannelView{}, Models: []string{}}
 	where, args := filter.conditions(s.node)
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
