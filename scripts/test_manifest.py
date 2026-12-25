@@ -95,7 +95,7 @@ SCANNER_INPUTS = {
     "scripts/check_sensitive.py", "scripts/check-sensitive.sh", "scripts/install-security-hooks.sh",
     "scripts/reviewed-lines.json", ".gitleaks.toml", ".githooks/pre-commit", ".githooks/commit-msg",
 }
-HOOK_INPUTS = SCANNER_INPUTS | {"scripts/security_hooks.py"}
+HOOK_INPUTS = SCANNER_INPUTS | {"scripts/security_hooks.py", "scripts/commit_preflight.py"}
 GITLEAKS_SUITES = {
     "scripts/test_check_sensitive.py": SCANNER_INPUTS | {".gitignore"},
     "scripts/test_security_hooks.py": HOOK_INPUTS,

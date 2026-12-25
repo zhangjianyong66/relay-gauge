@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCTOR = 'scripts/security_hooks.py'
+PREFLIGHT = 'scripts/commit_preflight.py'
 
 
 class HookFixture(unittest.TestCase):
@@ -22,7 +23,7 @@ class HookFixture(unittest.TestCase):
                         PATH=os.environ['PATH'] + os.pathsep + str(Path.home() / '.local/bin'))
         for name in ('.gitleaks.toml', '.githooks/pre-commit', '.githooks/commit-msg',
                      'scripts/install-security-hooks.sh', 'scripts/check-sensitive.sh',
-                     'scripts/check_sensitive.py', 'scripts/reviewed-lines.json', DOCTOR):
+                     'scripts/check_sensitive.py', 'scripts/reviewed-lines.json', DOCTOR, PREFLIGHT):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.git('init', '-q', '-b', 'main')
@@ -46,7 +47,15 @@ class HookFixture(unittest.TestCase):
                        umask=0o077)
 
     def diagnose(self, *expected, status=1):
-        result = subprocess.run([sys.executable, '-I', DOCTOR], cwd=self.repo, env=self.env,
+        self.check_command(DOCTOR, expected, status)
+
+    def preflight(self, *expected, status=1, command=PREFLIGHT):
+        before = self.snapshot()
+        self.check_command(command, (*expected, '预检通过' if not status else '暂停提交'), status)
+        self.assertTrue(before == self.snapshot(), 'preflight changed files')
+
+    def check_command(self, command, expected, status):
+        result = subprocess.run([sys.executable, '-I', command], cwd=self.repo, env=self.env,
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         if str(self.home) in result.stdout or 'marker.invalid' in result.stdout:
             self.fail('diagnostic exposed a private value')
@@ -56,8 +65,35 @@ class HookFixture(unittest.TestCase):
 
 
 class HookTests(HookFixture):
+    def test_preflight_rechecks_both_hooks_without_running_them(self):
+        self.install()
+        self.preflight('pre-commit=ok', 'commit-msg=ok', status=0)
+        (self.repo / '.githooks/pre-commit').chmod(0o644)
+        message = self.repo / '.githooks/commit-msg'
+        message.write_text('#!/bin/sh\ntouch ran\n')
+        self.preflight('pre-commit=not-executable', 'commit-msg=unexpected', 'docs/deployment.md')
+        message.unlink()
+        self.preflight('commit-msg=missing')
+
     def test_checkout_without_installation(self):
         self.diagnose('owner=none', 'config=not-installed', '安装')
+
+    def test_preflight_reports_incomplete_diagnosis_without_raw_errors(self):
+        self.metadata.rename(self.home / 'marker.invalid')
+        self.preflight('诊断未完成', 'docs/deployment.md', status=2)
+        (self.repo / DOCTOR).unlink()
+        self.preflight('诊断未完成', 'docs/deployment.md', status=2)
+
+    def test_preflight_refuses_redirected_git_metadata(self):
+        self.install()
+        other = self.home / 'marker.invalid'
+        other.mkdir()
+        shutil.copytree(self.repo / 'scripts', other / 'scripts')
+        shutil.copytree(self.repo / '.githooks', other / '.githooks')
+        shutil.copy2(self.repo / '.gitleaks.toml', other)
+        self.repo = other
+        self.env.update(GIT_DIR=str(self.metadata), GIT_WORK_TREE=str(other))
+        self.preflight('工作树', status=2)
 
     def test_no_healthy_result_without_hook_interpreters(self):
         self.install()
@@ -96,15 +132,19 @@ class HookTests(HookFixture):
         before = self.snapshot()
         self.diagnose('mode=private', 'private=ok', status=0)
         self.assertTrue(before == self.snapshot(), 'doctor changed files')
+        self.preflight('mode=private', 'private=ok', status=0)
         private.chmod(0o644)
         self.diagnose('private=invalid')
+        self.preflight('mode=private', 'private=invalid', '禁止降级')
         private.chmod(0o600)
         private.write_text('marker.invalid')
         self.diagnose('private=invalid')
+        self.preflight('mode=private', 'private=invalid', '禁止降级')
         private.unlink()
         before = self.snapshot()
         self.diagnose('private=missing', '禁止降级')
         self.assertTrue(before == self.snapshot(), 'doctor changed files')
+        self.preflight('mode=private', 'private=missing', '禁止降级')
 
     def test_token_probe_alone_cannot_certify_partial_public_rules(self):
         self.install()
@@ -124,8 +164,10 @@ class HookTests(HookFixture):
         self.diagnose('public=invalid')
         rules.write_text('[marker.invalid')
         self.diagnose('public=invalid')
+        self.preflight('public=invalid')
         rules.unlink()
         self.diagnose('public=missing')
+        self.preflight('public=missing')
         rules.write_bytes(original)
         (self.repo / 'scripts/reviewed-lines.json').write_text('{"a": []}')
         self.diagnose('public=invalid')
@@ -138,11 +180,13 @@ class HookTests(HookFixture):
             (tools / tool).symlink_to(shutil.which(tool))
         self.env['PATH'] = str(tools)
         self.diagnose('gitleaks=missing', '8.30.1')
+        self.preflight('gitleaks=missing', '8.30.1')
         tool = tools / 'gitleaks'
         stub = '#!/bin/sh\necho marker.invalid\n'
         tool.write_text(stub)
         tool.chmod(0o755)
         self.diagnose('gitleaks=wrong-version')
+        self.preflight('gitleaks=wrong-version')
         self.assertEqual(tool.read_text(), stub)
 
     def test_broken_or_replaced_scanner_is_not_executed(self):
@@ -214,6 +258,7 @@ class HookTests(HookFixture):
         self.env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.hooksPath',
                         GIT_CONFIG_VALUE_0=str(self.home / 'marker.invalid'))
         self.diagnose('owner=custom', 'config=overridden')
+        self.preflight('config=overridden')
         self.assertFalse((self.repo / 'ran').exists())
 
     def test_pre_rename_installation_and_lost_legacy_mode(self):
@@ -235,6 +280,7 @@ class HookTests(HookFixture):
         self.diagnose('owner=unknown', 'config=missing-hookspath')
         self.settings.unlink()
         self.diagnose('owner=unknown', 'config=missing-file', 'mode=unknown')
+        self.preflight('config=missing-file')
         self.git('config', self.key, str(self.home / 'marker.invalid/relaygauge-security.config'))
         self.diagnose('owner=unknown', 'config=broken-reference')
 
@@ -247,8 +293,13 @@ class HookTests(HookFixture):
         self.diagnose('owner=managed', 'config=active', 'mode=public', status=0)
         self.repo = self.home / 'linked'
         self.diagnose('owner=none', 'config=not-installed')
+        self.preflight('config=not-installed')
+        self.preflight('工作树', status=2, command=primary / PREFLIGHT)
         self.install()
         self.diagnose('owner=managed', 'config=active', status=0)
+        self.preflight('mode=public', status=0)
+        self.repo = Path(shutil.copytree(self.repo, self.home / 'copied'))
+        self.preflight('工作树', status=2)
         self.repo = primary
         self.diagnose('owner=managed', 'config=active', status=0)
 
