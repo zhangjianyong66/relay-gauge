@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 const groupRankingScopeSQL = codexStationGroupSQL + `
@@ -124,7 +126,7 @@ func queryGroupRankings(parent context.Context, db *sql.DB, since time.Time, mod
 }
 
 func queryGroupRankingsFiltered(parent context.Context, db *sql.DB, since time.Time, model string, passedOnly, excludeFailed, fast bool) (groupRankings, error) {
-	ctx, cancel := context.WithTimeout(parent, storeTimeout)
+	ctx, cancel := context.WithTimeout(dbtraffic.Ranking.Context(parent), storeTimeout)
 	defer cancel()
 	// The read can scan years of history. Use a pooled connection so it cannot block request recording.
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})

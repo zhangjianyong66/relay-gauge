@@ -54,6 +54,7 @@ TEST_DOMAINS = (
 )
 
 OPTIONAL_TESTS = {
+    "TestDBTrafficWindowMySQL": "benchmark",
     "TestGroupRankingsWriteGateMySQL": "benchmark",
     "TestGroupRankingsScaleMySQL": "benchmark",
     "TestGroupRankingsIncrementalMySQL": "benchmark",
@@ -69,6 +70,7 @@ OPTIONAL_TESTS = {
 }
 
 FULL_RUNNER_PATHS = frozenset({
+    "scripts/db_traffic.py",
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",
 })
 

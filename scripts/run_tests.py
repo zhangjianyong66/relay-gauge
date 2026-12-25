@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 
+import db_traffic
 from test_manifest import FULL_RUNNER_PATHS, OPTIONAL_TESTS, TEST_DOMAINS, classify_go_path
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
@@ -571,13 +572,17 @@ def run_go(args, env, selection, report):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="./scripts/test.sh")
-    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve"])
+    parser.add_argument("mode", choices=["quick", "affected", *FILTERS, "full", "disk", "race", "accept", "serve", "db-traffic"])
+    parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
+    parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存 Go 用例状态和计时到新 JSON 文件")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     parser.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     args = parser.parse_args(argv)
+    if args.mode != "db-traffic" and (args.baseline or args.smoke):
+        parser.error("--baseline 和 --smoke 只适用于 db-traffic")
     if args.report and (args.report.exists() or not args.report.parent.is_dir()):
         parser.error("报告路径应为已有目录下的新文件")
     if args.mode != "affected" and (args.base or args.dry_run):
@@ -628,12 +633,17 @@ def main():
         if args.report:
             with args.report.open("x") as stream:
                 json.dump(report, stream, indent=2, sort_keys=True)
-    print(f"{args.mode} 通过，共 {report['seconds']:.2f} 秒")
+    result = f"执行完成，流量判定：{report['traffic']['verdict']}" if args.mode == 'db-traffic' else '通过'
+    print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
 def execute(args, selection, env, report):
     with measured_stage(report, "orchestrator_tests"):
         run_framework_tests()
+    if args.mode == "db-traffic":
+        with database(args.mode, env, report):
+            db_traffic.run(args, env, report)
+        return
     run_node = args.mode in ("quick", "full", "disk") or (args.mode == "affected" and selection["node"])
     if run_node:
         with measured_stage(report, "node_tests"):

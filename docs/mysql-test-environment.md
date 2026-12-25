@@ -16,6 +16,7 @@
 | `full` | 全部 Node 和 Go 包，不运行浏览器 | 私有临时实例 |
 | `disk` | 与 `full` 相同，用于磁盘持久化和耗时对照 | 强制使用私有磁盘临时实例 |
 | `race` | `internal/relaygauge` 整包运行 Go Race Detector | 私有临时实例 |
+| `db-traffic` | [双节点流量计量与配对回放](db-traffic.md)，不复用常驻服务 | 独占私有临时实例，窗口内禁止其他客户端操作 |
 | `accept` | 自动运行整套本机浏览器验收 | 临时工作台和私有临时实例 |
 | `serve` | 手动调试，按 `Ctrl+C` 清理，详见[操作步骤](test-environment.md#手动调试) | 临时工作台和私有临时实例 |
 

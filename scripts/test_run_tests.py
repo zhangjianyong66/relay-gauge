@@ -10,6 +10,50 @@ from types import SimpleNamespace
 
 import run_tests
 import test_manifest
+import db_traffic
+
+
+class TrafficTests(unittest.TestCase):
+    def test_incomplete_pairs_and_missing_work_never_pass(self):
+        traffic = dict(windows=[], smoke=False, paired_versions=True, errors=[])
+        self.assertEqual(db_traffic.evaluate(traffic), '不可判定')
+        self.assertEqual(db_traffic.expected('mixed', 300), (592, 540, 2, 1, 300000))
+        self.assertEqual(db_traffic.expected('idle', 300), (0, 0, 0, 0, 0))
+
+    def test_business_failure_cannot_hide_behind_traffic_reduction(self):
+        operations = dict(Started=1, Completed=1, Errors=0, P95MS=1)
+        work = {key: operations for key in db_traffic.OPERATIONS}
+        work.update(Terminal=1, TerminalErrors=0, GenerationErrors=0, Generated=1, Due=1,
+                    Drained=True, BacklogBefore=0, BacklogAfter=0)
+        self.assertFalse(db_traffic.failures(work))
+        for key, value in [('Terminal', 0), ('BacklogAfter', 1), ('Drained', False), ('Generated', 0),
+                           ('Workspace', dict(operations, Errors=1))]:
+            with self.subTest(key=key):
+                self.assertTrue(db_traffic.failures(dict(work, **{key: value})))
+
+    def test_aggregate_first_instead_of_averaging_reductions(self):
+        def window(arm, count):
+            return dict(Seconds=300, total=dict(SQL=count, Sent=count, Received=0), Nodes=[], arm=arm)
+        result = db_traffic.compare([window('A', 900), window('A', 100), window('B', 300), window('B', 100)])
+        self.assertAlmostEqual(result['sql']['reduction'], .6)
+        self.assertAlmostEqual(result['bytes']['reduction'], .6)
+
+    def test_traffic_schedule_and_totals(self):
+        plan = list(db_traffic.schedule(False))
+        self.assertEqual(len(plan), 50)
+        self.assertEqual([arm for scenario, pair, arm in plan if scenario == 'idle'][:4], ['A', 'B', 'B', 'A'])
+        self.assertEqual(sum(scenario == 'mixed' for scenario, _, _ in plan), 20)
+        self.assertEqual(db_traffic.change(0, 20), {'added': 20})
+        self.assertAlmostEqual(db_traffic.change(1000, 400)['reduction'], .6)
+
+    def test_server_disagreement_and_reset_are_not_passes(self):
+        before = dict(Questions=10, Received=100, Sent=50, Connections=5, Flush=2, Uptime=1)
+        after = dict(Questions=15, Received=150, Sent=90, Connections=6, Flush=2, Uptime=301)
+        measured = dict(SQL=4, Quit=1, Sent=50, Received=40, Connect=1)
+        self.assertFalse(db_traffic.gaps(before, after, measured))
+        for key, value in [('Flush', 3), ('Uptime', 0), ('Questions', 14), ('Received', 90), ('Sent', 91)]:
+            with self.subTest(key=key):
+                self.assertTrue(db_traffic.gaps(before, {**after, key: value}, measured))
 
 
 class ArgumentTests(unittest.TestCase):

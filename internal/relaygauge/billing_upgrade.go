@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 var (
@@ -56,6 +58,8 @@ func RunUpgradeControl(dir, operation, role, buildDigest string) (string, error)
 	if err != nil || len(key) != 32 {
 		return "", errors.New("主密钥 master-key 格式无效。")
 	}
+	settings.meter = new(dbtraffic.Meter)
+	defer settings.meter.Report()()
 	db, err := settings.openDatabase()
 	if err != nil {
 		return "", err

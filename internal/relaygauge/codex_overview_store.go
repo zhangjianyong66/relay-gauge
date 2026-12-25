@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 const (
@@ -36,6 +38,7 @@ func (s *store) codexOverview(ctx context.Context, node string, now time.Time) (
 }
 
 func (s *store) codexOverviewWithRecent(ctx context.Context, node string, now time.Time, limit int, failuresOnly bool) (codexOverview, error) {
+	ctx = dbtraffic.Overview.Context(ctx)
 	// Dashboard reads use a pooled connection so a full history count does not
 	// block the worker's connection or risk its named locks on timeout.
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)

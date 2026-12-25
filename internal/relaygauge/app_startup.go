@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/dubiaspackage"
 	"relaygauge/internal/fingerprint"
 	"relaygauge/internal/logging"
@@ -25,6 +26,7 @@ import (
 )
 
 type mysqlSettings struct {
+	meter    *dbtraffic.Meter
 	Socket   string         `json:"unix_socket"`
 	Database string         `json:"database"`
 	User     string         `json:"user"`
@@ -58,10 +60,13 @@ func (config mysqlSettings) openPool(ranking, interpolate bool) (*sql.DB, error)
 	dsn.User, dsn.Passwd, dsn.DBName = config.User, config.Password, config.Database
 	dsn.ParseTime = true
 	dsn.Timeout, dsn.ReadTimeout, dsn.WriteTimeout = 8*time.Second, 25*time.Second, 25*time.Second
-	if err := dsn.Apply(mysql.Charset("utf8mb4", ""), mysql.EnableCompression(ranking)); err != nil {
+	if err := dsn.Apply(mysql.EnableCompression(ranking)); err != nil {
 		return nil, err
 	}
-	connector, err := mysql.NewConnector(dsn)
+	if config.meter == nil {
+		config.meter = new(dbtraffic.Meter)
+	}
+	connector, err := config.meter.Connector(dsn, ranking)
 	if err != nil {
 		return nil, errors.New("无法配置 MySQL 连接")
 	}
@@ -108,6 +113,8 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	// Avoid a separate prepare round trip for each relay snapshot statement
 	// over the SSH tunnel. Keep administrative commands on the original pool.
 	runtimePool := !enroll && !checkOnly && !checkRanking && os.Getenv("RELAYGAUGE_RANKING_LEGACY") != "1"
+	config.meter = new(dbtraffic.Meter)
+	defer config.meter.Report()()
 	db, err := config.openPool(false, runtimePool)
 	if err != nil {
 		return err

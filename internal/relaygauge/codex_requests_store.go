@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
 )
 
@@ -396,6 +397,7 @@ type codexRequestListResult struct {
 func (s *store) listCodexRequestsPage(page, pageSize, offset int, failuresOnly bool) (codexRequestListResult, error) {
 	result := codexRequestListResult{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+		ctx = dbtraffic.History.Context(ctx)
 		tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		if err != nil {
 			return err
