@@ -160,6 +160,12 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 		}
 		estimate := estimateFingerprintCost(record.CostBasis, record.InputTokens, record.CachedTokens, record.OutputTokens)
 		record.Cost, record.Currency, record.CostReason = estimate.EstimateAmount, estimate.Currency, estimate.Reason
+		if completion.Refused {
+			record.Status, record.FailureKind, record.Error = "refused", "refusal", safeFingerprintError("refused", "refusal")
+			appendFingerprintRecord(&result, recorder, record)
+			result.Status = record.Status
+			break
+		}
 		if err != nil {
 			record.Status = fingerprintFailureStatus(runContext.Err(), completion.Metrics.FailureKind)
 			record.FailureKind = safeFingerprintFailureKind(completion.Metrics.FailureKind)
@@ -288,6 +294,8 @@ func safeFingerprintFailureKind(kind string) string {
 
 func safeFingerprintError(status, failureKind string) string {
 	switch status {
+	case "refused":
+		return "上游拒答。"
 	case "cancelled":
 		return "采样已取消。"
 	case "timeout":

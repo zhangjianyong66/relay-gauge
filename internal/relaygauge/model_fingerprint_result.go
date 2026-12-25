@@ -219,7 +219,7 @@ func (result fingerprintResult) failure(pack fingerprintPackage, runErr error) s
 			return "有效数字不足。"
 		case "target_invalid":
 			return "冻结采样目标失效。"
-		case "timeout", "cancelled", "response_incomplete", "invalid_response", "unsupported_protocol", "response_too_large", "request_failed":
+		case "refused", "timeout", "cancelled", "response_incomplete", "invalid_response", "unsupported_protocol", "response_too_large", "request_failed":
 			if question.FailureKind == "idle_timeout" || question.FailureKind == "timeout" {
 				return "Responses 请求超时。"
 			}

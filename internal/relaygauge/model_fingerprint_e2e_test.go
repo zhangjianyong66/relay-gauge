@@ -100,7 +100,18 @@ func (upstream *fingerprintUpstream) serve(t *testing.T) http.HandlerFunc {
 		}
 		writer.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", reply.text())
+		output := ""
 		switch reply.scenario {
+		case "refusal-delta":
+			fmt.Fprint(writer, `data: {"type":"response.refusal.delta","delta":"private-error-marker"}`+"\n\n")
+		case "refusal-done":
+			fmt.Fprint(writer, `data: {"type":"response.refusal.done","refusal":"private-error-marker"}`+"\n\n")
+		case "refusal-part":
+			fmt.Fprint(writer, `data: {"type":"response.content_part.done","part":{"type":"refusal","refusal":"private-error-marker"}}`+"\n\n")
+		case "refusal-item":
+			fmt.Fprint(writer, `data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"private-error-marker"}]}}`+"\n\n")
+		case "refusal-completed":
+			output = `"output":[{"type":"message","content":[{"type":"output_text"},{"type":"refusal","refusal":"private-error-marker"}]}],`
 		case "disconnect":
 			return
 		case "failed":
@@ -110,7 +121,7 @@ func (upstream *fingerprintUpstream) serve(t *testing.T) http.HandlerFunc {
 			fmt.Fprint(writer, `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":50,"total_tokens":150}}}`+"\n\n")
 			return
 		}
-		fmt.Fprintf(writer, `data: {"type":"response.completed","response":{"status":"completed","model":%q,"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":50,"total_tokens":150}}}`+"\n\n", reply.model)
+		fmt.Fprintf(writer, `data: {"type":"response.completed","response":{%s"status":"completed","model":%q,"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":50,"total_tokens":150}}}`+"\n\n", output, reply.model)
 	}
 }
 
@@ -461,6 +472,11 @@ func checkFingerprintBoundaries(t *testing.T, upstream *fingerprintUpstream, fir
 		{"failed", []int{296, 311}, "request_failed"},
 		{"disconnect", []int{296, 311}, "response_incomplete"},
 		{"truncated", []int{296, 311}, "response_incomplete"},
+		{"refusal-delta", []int{296, 311}, "refused"},
+		{"refusal-done", []int{296, 311}, "refused"},
+		{"refusal-part", []int{296, 311}, "refused"},
+		{"refusal-item", []int{296, 311}, "refused"},
+		{"refusal-completed", []int{296, 311}, "refused"},
 		{"oversized", []int{0}, "response_too_large"},
 		{"empty", []int{0}, "empty_answer"},
 		{"mixed", []int{50}, "insufficient_numbers"},
@@ -506,8 +522,11 @@ func checkFingerprintBoundaries(t *testing.T, upstream *fingerprintUpstream, fir
 			if test.name == "ascending" && *run.Error != "数字序列形态与参考样本不符。" {
 				t.Fatal("ascending sequence not identified by scorer")
 			}
-			if test.name == "truncated" && (valueOrEmpty(result.EstimateUSD) != "0.00132" || valueOrEmpty(last.EstimateUSD) != "0.00066") {
-				t.Fatal("truncated answer lost observed usage")
+			if test.status == "refused" && (last.Completed || last.Parsed != 0 || last.Scoring != 0 || *run.Error != "上游拒答。") {
+				t.Fatal("refusal treated as a valid answer")
+			}
+			if (test.name == "truncated" || test.status == "refused") && (valueOrEmpty(result.EstimateUSD) != "0.00132" || valueOrEmpty(last.EstimateUSD) != "0.00066") {
+				t.Fatal("unsuccessful answer lost observed usage")
 			}
 			switch test.name {
 			case "http", "failed", "disconnect":

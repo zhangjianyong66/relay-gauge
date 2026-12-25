@@ -76,6 +76,7 @@ type Metrics struct {
 type Completion struct {
 	Text          string
 	ResponseModel string
+	Refused       bool
 	Truncated     bool
 	Metrics       Metrics
 }
