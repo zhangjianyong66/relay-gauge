@@ -244,6 +244,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.getGroupRankings(w, r)
 	case "/api/notifications", "/api/notifications/summary":
 		h.getNotifications(w, r)
+	case "/api/notifications/subscriptions":
+		h.notificationSettings(w, nil)
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
@@ -380,6 +382,10 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ok := readRequestJSON(w, r, requestLimit)
 	if !ok {
+		return
+	}
+	if path == "/api/notifications/subscriptions" {
+		h.notificationSettings(w, data)
 		return
 	}
 	if action, ok := strings.CutPrefix(path, "/api/notifications/"); ok {

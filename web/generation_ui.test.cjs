@@ -1784,7 +1784,7 @@ test("站内通知只弹出新增消息，点击打开对应作品，全部已�
       }
       return Response.json({ read: true });
     }
-    if (path.includes("?after=")) return Response.json({ items: items.filter(item => item.id > Number(path.split("=")[1])) });
+    if (path.includes("?after=")) return Response.json({ items: items.filter(item => item.id > Number.parseInt(path.split("=")[1], 10)) });
     return Response.json({ items: items.toReversed() });
   };
   const toasts = node("notification-toasts");
@@ -1811,6 +1811,77 @@ test("站内通知只弹出新增消息，点击打开对应作品，全部已�
   await settle();
   assert.deepEqual(writes, [["/api/notifications/2/read", {}], ["/api/notifications/read-all", { through_id: 2 }]]);
   assert.equal(node("notification-count").hidden, true);
+});
+
+test("铃铛分类保留已读异常和历史，评审后跨组合继续，不回到旧作品", async () => {
+  const latest = run(8, primary);
+  const previous = run(7, primary);
+  const other = { ...run(6, secondary), station_id: 12, station_name: "第二站" };
+  const page = await generationPage([latest, previous, other]);
+  const { node, context } = page;
+  const records = [
+    { id: 4, run: latest, event: "quality_paused", result: "fail" },
+    { id: 3, run: latest, event: "count" },
+    { id: 2, run: previous, event: "manual" },
+    { id: 1, run: other, event: "recovery" },
+  ].map(item => ({ ...item, created_ms: Date.now(), read: true }));
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 4, unread: 0, judged: page.reviews.length });
+    const view = new URL(path, "https://example.test").searchParams.get("view");
+    const items = records.filter(item => view === "all" || (view === "exceptions" && item.id === 4) ||
+      (view === "pending" && [1, 3].includes(item.id) && !page.reviews.some(review => review.runId === item.run.id)));
+    return Response.json({ items });
+  };
+  node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  node("notification-bell").click();
+  await settle();
+  const list = node("notification-list");
+  assert.equal(list.children.length, 2);
+  node("notification-exceptions").click();
+  await settle();
+  assert.match(list.textContent, /质量暂停/);
+  node("notification-all").click();
+  await settle();
+  assert.equal(list.children.length, 4);
+  node("notification-pending").click();
+  await settle();
+  list.children[0].click();
+  node("preview-pass").click();
+  await settle();
+  assert.equal(node("single-preview").src, "/api/runs/6/preview");
+  node("preview-fail").click();
+  await settle();
+  assert.match(node("preview-review-message").textContent, /没有更多待评审作品/);
+});
+
+test("通知设置分别保存浏览器和飞书订阅", async () => {
+  const { node, context } = await generationPage();
+  const saved = [];
+  context.fetch = async (path, options) => {
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 0, unread: 0 });
+    assert.equal(path, "/api/notifications/subscriptions");
+    if (options.body) {
+      saved.push(JSON.parse(options.body));
+      return Response.json(saved.at(-1));
+    }
+    return Response.json({ browser: { enabled: false, events: ["first"] }, feishu: { enabled: true, events: ["count"] } });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  const form = node("notification-browser");
+  const inputs = form.querySelectorAll("input");
+  assert.equal(inputs[0].checked, false);
+  assert.equal(node("notification-feishu").querySelector("input").checked, true);
+  inputs[0].checked = true;
+  inputs.find(input => input.value === "manual").checked = true;
+  form.dispatchEvent(new Event("submit"));
+  await settle();
+  assert.deepEqual(saved, [{ channel: "browser", enabled: true, events: ["first", "manual"] }]);
 });
 
 test("分组缩略图仅加载可见作品，并为连续刷新保留连接", async () => {
