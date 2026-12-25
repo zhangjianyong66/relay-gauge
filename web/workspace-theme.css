@@ -2019,7 +2019,6 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 #relay-site-tools :is(select, input) { max-width: 100%; }
 #relay-extension-version { white-space: nowrap; }
 
-#auto-pelican-custom-interval:not([hidden]) { display:block; margin-top:6px; }
 .history-ranking .history-ranking-value { display:block; color:var(--teal); font-size:19px; font-weight:750; }
 .history-ranking .history-ranking-declared { color:var(--muted); font-size:12px; }
 .run-detail-dialog { width:min(680px, calc(100vw - 28px)); max-height:calc(100dvh - 32px); overflow:auto; }

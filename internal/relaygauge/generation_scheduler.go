@@ -39,11 +39,11 @@ func (s *store) scheduleGenerations() {
 			continue
 		case <-autoCheck.C:
 			_ = s.processReviewReminders(time.Time{})
-			_ = s.processAutoPelican(time.Time{})
+			_ = s.processAutoPelican()
 		case <-retry.C:
 			_ = s.drainAutoPelican()
 		case <-s.schedulerWake:
-			_ = s.processAutoPelican(time.Time{})
+			_ = s.processAutoPelican()
 		}
 		for s.dispatchNextGeneration() {
 		}

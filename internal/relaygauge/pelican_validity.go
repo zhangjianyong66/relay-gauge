@@ -70,7 +70,7 @@ func (s *store) pelicanChannelSelected(target detectionTarget) error {
 			return err
 		}
 		settings, err := lockAutoPelican(ctx, tx)
-		if err != nil || !settings.Enabled || settings.Mode != autoPelicanModeCombined {
+		if err != nil || !settings.Enabled {
 			return err
 		}
 		reasons, err := pelicanTriggerReasons(ctx, tx, target, settings)

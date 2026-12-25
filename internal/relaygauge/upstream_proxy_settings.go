@@ -183,15 +183,8 @@ func (s *store) workspaceSettings() (workspaceSettings, error) {
 			return err
 		}
 		result.Detection = detectionTimeoutSettingsResponse(timeouts)
-		return tx.QueryRowContext(ctx, `SELECT a.enabled, a.interval_minutes, a.next_check_ms,
-			r.mode, r.request_threshold, r.retry_count, p.validity_minutes, p.cooldown_minutes, v.pass_slowdown, v.pending_limit, c.enabled
-			FROM auto_pelican_settings a JOIN auto_pelican_request_settings r ON r.id = 1
-			JOIN pelican_trigger_settings p ON p.id = 1
-			JOIN pelican_review_settings v ON v.id = 1
-			JOIN pelican_recovery_settings c ON c.id = 1
-			WHERE a.id = 1`).Scan(&result.Enabled, &result.IntervalMinutes, &result.NextCheckMS,
-			&result.Mode, &result.RequestThreshold, &result.RetryCount, &result.ValidityMinutes, &result.CooldownMinutes,
-			&result.PassSlowdown, &result.PendingLimit, &result.RecoveryEnabled)
+		result.autoPelicanSettings, err = readAutoPelican(ctx, tx, false)
+		return err
 	})
 	return result, err
 }

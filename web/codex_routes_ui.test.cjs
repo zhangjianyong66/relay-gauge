@@ -852,7 +852,7 @@ test("升级预览严格模式影响，确认后暂停并可立即复测或修�
   await page.open();
   const policy = page.node("route-quality-policy");
   assert.equal(policy.value, "notify_only");
-  assert.match(page.node("route-quality-preview").textContent, /升级.*gpt-5/);
+  assert.match(page.node("route-quality-preview").textContent, /升级.*不会自动切换.*严格模式可能暂停.*gpt-5/);
   assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
   policy.value = "strict";
   policy.dispatchEvent(new Event("change"));

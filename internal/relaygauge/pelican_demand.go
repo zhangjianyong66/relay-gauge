@@ -126,23 +126,16 @@ func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64,
 	if !settings.Enabled {
 		return false, cancelQueuedAutoPelican(ctx, tx)
 	}
-	var routes []byte
-	if settings.Mode == autoPelicanModeCombined {
-		if err := expireIdlePelicanDemands(ctx, tx); err != nil {
-			return false, err
-		}
-		var err error
-		routes, err = lockCodexModelRoutes(ctx, tx)
-		if err != nil {
-			return false, err
-		}
+	if err := expireIdlePelicanDemands(ctx, tx); err != nil {
+		return false, err
+	}
+	routes, err := lockCodexModelRoutes(ctx, tx)
+	if err != nil {
+		return false, err
 	}
 	ready, err := pendingPelicanDemands(ctx, tx, true)
 	if err != nil || len(ready) == 0 || ready[0].id != id {
 		return false, err
-	}
-	if settings.Mode != autoPelicanModeCombined {
-		return true, nil
 	}
 	demand := ready[0]
 	channels, err := loadCodexRouteChannels(ctx, tx, routes)

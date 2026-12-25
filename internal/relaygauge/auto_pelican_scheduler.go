@@ -4,11 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"time"
 )
 
-func (s *store) processAutoPelican(now time.Time) error {
-	var moreBatches bool
+func (s *store) processAutoPelican() error {
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -17,64 +15,13 @@ func (s *store) processAutoPelican(now time.Time) error {
 		if err != nil || !settings.Enabled {
 			return err
 		}
-		if settings.Mode == autoPelicanModeCombined {
-			if err := expireIdlePelicanDemands(ctx, tx); err != nil || !settings.RecoveryEnabled {
-				return err
-			}
-			return s.schedulePelicanRecoveries(ctx, tx)
-		}
-		var targets []detectionTarget
-		if settings.Mode == autoPelicanModeRequests {
-			threshold := int64(settings.RequestThreshold)
-			if threshold == 0 || settings.requestCount < threshold {
-				return nil
-			}
-			targets, err = countedCodexTargets(ctx, tx, settings.RequestThreshold)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "DELETE FROM auto_pelican_counted_requests ORDER BY id LIMIT ?", threshold); err != nil {
-				return err
-			}
-			moreBatches = settings.requestCount-threshold >= threshold
-			_, err = tx.ExecContext(ctx, "UPDATE auto_pelican_request_settings SET request_count = request_count - ? WHERE id = 1", threshold)
-		} else {
-			end := now.UnixMilli()
-			if now.IsZero() {
-				if err := tx.QueryRowContext(ctx, `SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)`).Scan(&end); err != nil {
-					return err
-				}
-			}
-			if end < settings.NextCheckMS {
-				return nil
-			}
-			targets, err = recentCodexTargets(ctx, tx, time.UnixMilli(end-settings.intervalMS()), time.UnixMilli(end))
-			if err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE auto_pelican_settings SET next_check_ms=? WHERE id=1`, end+settings.intervalMS())
-		}
-		if err != nil {
+		if err := expireIdlePelicanDemands(ctx, tx); err != nil || !settings.RecoveryEnabled {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE t FROM auto_pelican_targets t JOIN runs r ON r.id=t.run_id WHERE r.status <> 'running'`); err != nil {
-			return err
-		}
-		for _, target := range targets {
-			if !isGPTModel(target.Model) {
-				continue
-			}
-			if err := mergePelicanDemand(ctx, tx, target, settings.Mode); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.schedulePelicanRecoveries(ctx, tx)
 	})
 	if err != nil {
 		return err
-	}
-	if moreBatches {
-		s.wakeScheduler()
 	}
 	return s.drainAutoPelican()
 }

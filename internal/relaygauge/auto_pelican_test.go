@@ -17,73 +17,91 @@ func TestAutoPelicanSettingsAPIValidation(t *testing.T) {
 	h.store = &stubHTTPStore{}
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	for index, fields := range []string{
-		`"auto_pelican_retry_count":null`,
-		`"auto_pelican_retry_count":1,"extra":true`,
-		`"auto_pelican_retry_count":1,"auto_pelican_enabled":false`,
+		`"auto_pelican_enabled":null`, `"auto_pelican_enabled":"false"`,
+		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`,
 		`"auto_pelican_mode":"requests","auto_pelican_request_threshold":2`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":4`,
-		`"auto_pelican_enabled":null,"auto_pelican_interval_minutes":1441`,
-		`"auto_pelican_enabled":true`,
-		`"auto_pelican_enabled":"false","auto_pelican_interval_minutes":5`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":-1`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":11`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":1.5`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":null`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":1,"extra":true`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"time","auto_pelican_request_threshold":200,"extra":true`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":0`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":-1`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":1.5`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":null`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":4294967296`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":null,"auto_pelican_request_threshold":1`,
-		`"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"unknown","auto_pelican_request_threshold":200`,
+		`"auto_pelican_mode":"time","auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_request_threshold":200`,
+		`"auto_pelican_retry_count":1,"extra":true`, `"auto_pelican_retry_count":-1`,
+		`"auto_pelican_retry_count":11`, `"auto_pelican_retry_count":1.5`, `"auto_pelican_retry_count":null`,
+		`"auto_pelican_request_threshold":0`, `"auto_pelican_request_threshold":-1`,
+		`"auto_pelican_request_threshold":1.5`, `"auto_pelican_request_threshold":null`,
+		`"auto_pelican_request_threshold":4294967296`, `"auto_pelican_concurrency":4`,
 	} {
 		resp := callWeb(h, newWebJSON("/api/workspace-settings", `{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,`+fields+`}`), cookie)
 		if resp.Code != 400 {
 			t.Errorf("invalid settings case %d returned %d", index, resp.Code)
 		}
 	}
-	for _, interval := range []int{5, 10, 15, 30, 60, 120, 1440} {
-		body := fmt.Sprintf(`{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":%d}`, interval)
-		resp := callWeb(h, newWebJSON("/api/workspace-settings", body), cookie)
+	for _, fields := range []string{
+		`"auto_pelican_enabled":true`, `"auto_pelican_request_threshold":4294967295`,
+		`"auto_pelican_enabled":false,"auto_pelican_request_threshold":1,"auto_pelican_retry_count":10`,
+		`"auto_pelican_validity_minutes":5,"auto_pelican_cooldown_minutes":5,"auto_pelican_retry_count":0`,
+	} {
+		resp := callWeb(h, newWebJSON("/api/workspace-settings", `{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,`+fields+`}`), cookie)
 		if resp.Code != 200 {
-			t.Errorf("valid %d-minute settings returned %d", interval, resp.Code)
-		}
-	}
-	for _, mode := range []string{"time", "requests"} {
-		body := fmt.Sprintf(`{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":%q,"auto_pelican_request_threshold":200,"auto_pelican_retry_count":10}`, mode)
-		resp := callWeb(h, newWebJSON("/api/workspace-settings", body), cookie)
-		if resp.Code != 200 {
-			t.Errorf("valid %s mode returned %d", mode, resp.Code)
+			t.Errorf("valid settings %s returned %d", fields, resp.Code)
 		}
 	}
 }
 
-func TestAutoPelicanRequestThresholdResetsButRetryOnlyPreservesProgressMySQL(t *testing.T) {
-	entry, peer, _ := testNodePair(t)
-	fixture := newRequestRetryFixture(t, entry, 4, 0, map[string]int{"gpt-5": 1, "gpt-5-mini": 1})
-	station := fixture.station(t, "settings")
-	fixture.record(t, station, "gpt-5-nano")
-	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":2`)
-	fixture.record(t, station, "gpt-5")
-	updated := autoSettingsAPI(t, peer, `,"auto_pelican_retry_count":2`)
-	if updated["auto_pelican_enabled"] != true || updated["auto_pelican_interval_minutes"] != 5.0 || updated["auto_pelican_mode"] != "requests" ||
-		updated["auto_pelican_request_threshold"] != 2.0 || updated["auto_pelican_retry_count"] != 2.0 {
-		t.Fatal("retry-only save did not preserve the other entry's trigger settings")
-	}
-	if err := entry.processAutoPelican(time.Now()); err != nil {
+func TestAutoPelicanThresholdAndToggleKeepProgressMySQL(t *testing.T) {
+	first, peer, db := testNodePair(t)
+	target := pelicanTestTarget(t, first, func(response http.ResponseWriter, request *http.Request) {
+		writeGenerationStream(response, "<html><svg>pelican</svg></html>")
+	})
+	now := time.Now().UTC()
+	setPelicanTestClock(t, now, first, peer)
+	if _, err := first.startDetectionRun(target); err != nil {
 		t.Fatal(err)
 	}
-	waitRequestRetryResults(t, entry, nil)
-	fixture.record(t, station, "gpt-5-mini")
-	waitRequestRetryResults(t, entry, map[string]string{"gpt-5": "success", "gpt-5-mini": "success"})
+	work := waitPelicanWorks(t, first, 1, "success")
+	if err := peer.saveDetectionJudgment(work.ID, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true`)
+	setPelicanTestClock(t, now.Add(15*time.Minute), first, peer)
+	for index := range 150 {
+		if err := first.recordCodexRequest(countBusinessRecord(fmt.Sprintf("volume-%d", index), target)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	autoSettingsAPI(t, peer, `,"auto_pelican_enabled":false`)
+	for index := range 50 {
+		if err := first.recordCodexRequest(countBusinessRecord(fmt.Sprintf("disabled-%d", index), target)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	autoSettingsAPI(t, peer, `,"auto_pelican_enabled":true`)
+	if err := first.processAutoPelican(); err != nil {
+		t.Fatal(err)
+	}
+	waitPelicanWorks(t, peer, 1, "success")
+	first.close()
+	peer.close()
+	restarted := secondRelayTestStore(t, db)
+	setPelicanTestClock(t, now.Add(16*time.Minute), restarted)
+	if pelicanBusinessRequest(restarted, target, true, func() int { return 400 }) != 400 {
+		t.Fatal("unexpected business response")
+	}
+	waitPelicanWorks(t, restarted, 1, "success")
+	autoSettingsAPI(t, restarted, `,"auto_pelican_request_threshold":100,"auto_pelican_retry_count":2`)
+	if err := restarted.processAutoPelican(); err != nil {
+		t.Fatal(err)
+	}
+	waitPelicanWorks(t, restarted, 1, "success")
+	if pelicanBusinessRequest(restarted, target, true, func() int { return 400 }) != 400 {
+		t.Fatal("unexpected business response")
+	}
+	if run := waitPelicanWorks(t, restarted, 2, "success"); len(run.PelicanReasons) != 1 || run.PelicanReasons[0] != "count" {
+		t.Fatal("progress was lost or misattributed")
+	}
 }
 
-func TestAutoPelicanRequestBatchKeepsSuccessAfterFailedReplayMySQL(t *testing.T) {
+func TestAutoPelicanCountKeepsSuccessAfterFailedReplayMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	fixture := newRequestRetryFixture(t, entry, 2, 0, map[string]int{"gpt-5": 1, "gpt-5-mini": 1})
 	station := fixture.station(t, "replay")
+	setPelicanTestRoutes(t, entry, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"})
 	now := time.Now().UTC()
 	for _, status := range []string{"success", "error"} {
 		if err := entry.recordCodexRequest(responses.RequestRecord{ID: "replayed", CodexCLI: true, StationID: station.ID,
@@ -91,11 +109,11 @@ func TestAutoPelicanRequestBatchKeepsSuccessAfterFailedReplayMySQL(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	fixture.record(t, station, "gpt-5-mini")
+	fixture.record(t, station, "gpt-5-mini", "gpt-5", "gpt-5-mini")
 	waitRequestRetryResults(t, entry, map[string]string{"gpt-5": "success", "gpt-5-mini": "success"})
 }
 
-func TestAutoPelicanRequestModePersistsAndTriggersAtThresholdMySQL(t *testing.T) {
+func TestAutoPelicanRequestCountPersistsAndTriggersAtThresholdMySQL(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		response.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(response, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"<html><svg>pelican</svg></html>\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
@@ -132,19 +150,20 @@ func TestAutoPelicanRequestModePersistsAndTriggersAtThresholdMySQL(t *testing.T)
 		}
 	}
 	record(first, "disabled", "success", "gpt-5", true)
-	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_mode":"requests","auto_pelican_request_threshold":3`)
+	setPelicanTestRoutes(t, first, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"})
+	setCountThreshold(t, first, 3)
 	record(first, "one", "success", "gpt-5", true)
 	first.close()
 	second := open("first")
 	peer := open("peer")
-	current := autoSettingsAPI(t, peer, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
-	if current["auto_pelican_mode"] != "requests" || current["auto_pelican_request_threshold"] != 3.0 || current["auto_pelican_next_check_ms"] != 0.0 {
-		t.Fatalf("after restart and legacy save: mode=%v threshold=%v due=%v", current["auto_pelican_mode"], current["auto_pelican_request_threshold"], current["auto_pelican_next_check_ms"])
+	current := autoSettingsAPI(t, peer, `,"auto_pelican_enabled":true`)
+	if current["auto_pelican_request_threshold"] != 3.0 {
+		t.Fatal("restart reset request threshold")
 	}
 	record(peer, "one", "success", "gpt-5", true)
 	record(peer, "non-cli", "success", "gpt-5", false)
 	record(peer, "failed", "error", "gpt-5", true)
-	record(second, "two", "running", "gpt-5", true)
+	record(second, "two", "running", "", true)
 	record(second, "two", "success", "gpt-5", true)
 	history := func() []runView {
 		t.Helper()
@@ -154,7 +173,7 @@ func TestAutoPelicanRequestModePersistsAndTriggersAtThresholdMySQL(t *testing.T)
 		}
 		return state.(benchmarkState).Runs
 	}
-	if err := second.processAutoPelican(at.Add(time.Hour)); err != nil {
+	if err := second.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	if runs := history(); len(runs) != 0 {
@@ -176,7 +195,7 @@ func TestAutoPelicanRequestModePersistsAndTriggersAtThresholdMySQL(t *testing.T)
 	record(second, "four", "success", "gpt-5-mini", true)
 	waitForBatch(1, "gpt-5")
 	record(peer, "five", "success", "gpt-5-mini", true)
-	if err := second.processAutoPelican(at); err != nil {
+	if err := second.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	if runs := history(); len(runs) != 1 {
@@ -202,73 +221,21 @@ func autoSettingsAPI(t *testing.T, store *store, fields string) map[string]any {
 	return result
 }
 
-func TestAutoPelicanSettingsSharedAndRescheduledMySQL(t *testing.T) {
+func TestAutoPelicanSettingsSharedMySQL(t *testing.T) {
 	first, second, _ := testNodePair(t)
 	initial, err := first.workspaceSettings()
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || initial.Enabled || initial.ValidityMinutes != 120 || initial.CooldownMinutes != 15 || initial.RequestThreshold != 200 || initial.RetryCount != 3 || !initial.PassSlowdown || !initial.PendingLimit || !initial.RecoveryEnabled {
+		t.Fatalf("unexpected new installation defaults: %v", err)
 	}
-	if initial.Enabled || initial.IntervalMinutes != 5 || initial.NextCheckMS != 0 || initial.Mode != "time" || initial.RequestThreshold != 200 || initial.RetryCount != 3 {
-		t.Fatalf("defaults: enabled=%t interval=%d due=%d mode=%s threshold=%d retries=%d", initial.Enabled, initial.IntervalMinutes, initial.NextCheckMS, initial.Mode, initial.RequestThreshold, initial.RetryCount)
+	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":7,"auto_pelican_validity_minutes":1440`)
+	autoSettingsAPI(t, second, `,"auto_pelican_retry_count":0`)
+	current := autoSettingsAPI(t, first, "")
+	if current["auto_pelican_enabled"] != true || current["auto_pelican_request_threshold"] != 7.0 || current["auto_pelican_retry_count"] != 0.0 || current["auto_pelican_validity_minutes"] != 1440.0 {
+		t.Fatal("partial saves overwrote shared settings")
 	}
-	before := time.Now()
-	enabled := autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10`)
-	due := int64(enabled["auto_pelican_next_check_ms"].(float64))
-	if due < before.Add(10*time.Minute).UnixMilli()-1 || due > time.Now().Add(10*time.Minute).UnixMilli() {
-		t.Fatalf("unexpected due %d", due)
-	}
-	time.Sleep(10 * time.Millisecond)
-	threshold := autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10,"auto_pelican_mode":"time","auto_pelican_request_threshold":7`)
-	if threshold["auto_pelican_request_threshold"] != 7.0 || threshold["auto_pelican_next_check_ms"] != float64(due) {
-		t.Fatal("inactive request threshold was not saved or changed the time-mode deadline")
-	}
-	updated := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":10,"auto_pelican_retry_count":0`)
-	if updated["auto_pelican_retry_count"] != 0.0 || updated["auto_pelican_next_check_ms"] != float64(due) {
-		t.Fatal("retry-only change reset the check interval or failed to persist")
-	}
-	unchanged := autoSettingsAPI(t, first, "")
-	if unchanged["auto_pelican_enabled"] != true || unchanged["auto_pelican_interval_minutes"] != 10.0 || unchanged["auto_pelican_next_check_ms"] != float64(due) || unchanged["auto_pelican_retry_count"] != 0.0 {
-		t.Fatal("legacy save changed automatic settings")
-	}
-	before = time.Now()
-	changed := autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
-	if changed["auto_pelican_retry_count"] != 0.0 {
-		t.Fatal("legacy interval change reset retry count")
-	}
-	due = int64(changed["auto_pelican_next_check_ms"].(float64))
-	if due < before.Add(5*time.Minute).UnixMilli()-1 || due > time.Now().Add(5*time.Minute).UnixMilli() {
-		t.Fatalf("changed due %d", due)
-	}
-	disabled := autoSettingsAPI(t, first, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
-	if disabled["auto_pelican_next_check_ms"] != 0.0 {
-		t.Fatalf("disabled due=%v", disabled["auto_pelican_next_check_ms"])
-	}
-}
-
-func TestAutoPelicanRestartWaitsFullIntervalMySQL(t *testing.T) {
-	db := newTestDatabase(t)
-	key := bytes.Repeat([]byte{73}, 32)
-	target := enrollTestDatabase(t, db, key)
-	first, err := startTestStoreOnNode(t, db, target, key, "restart-node")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.close()
-	saved := autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":2`)
-	previous := int64(saved["auto_pelican_next_check_ms"].(float64))
-	first.close()
-	time.Sleep(20 * time.Millisecond)
-	before := time.Now()
-	second, err := startTestStoreOnNode(t, db, target, key, "restart-node")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.close()
-	current, err := second.workspaceSettings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !current.Enabled || current.RetryCount != 2 || current.NextCheckMS <= previous || current.NextCheckMS < before.Add(5*time.Minute).UnixMilli()-1 {
-		t.Fatalf("restart: enabled=%t retries=%d due=%d old due=%d", current.Enabled, current.RetryCount, current.NextCheckMS, previous)
+	for _, field := range []string{"auto_pelican_mode", "auto_pelican_interval_minutes", "auto_pelican_next_check_ms"} {
+		if _, exists := current[field]; exists {
+			t.Errorf("obsolete field %s", field)
+		}
 	}
 }

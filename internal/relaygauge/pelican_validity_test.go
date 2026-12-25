@@ -19,7 +19,7 @@ import (
 	"relaygauge/internal/responses"
 )
 
-const combinedPelicanFields = `,"auto_pelican_enabled":true,"auto_pelican_mode":"combined","auto_pelican_request_threshold":200`
+const combinedPelicanFields = `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":200`
 
 func pelicanTestTarget(t *testing.T, entry *store, generate http.HandlerFunc) detectionTarget {
 	t.Helper()
@@ -185,7 +185,7 @@ func TestPelicanValiditySettingsMySQL(t *testing.T) {
 	check := func(entry *store, fields string, minutes float64) {
 		t.Helper()
 		saved := autoSettingsAPI(t, entry, fields)
-		if saved["auto_pelican_mode"] != "combined" || saved["auto_pelican_validity_minutes"] != minutes || saved["auto_pelican_next_check_ms"] != 0.0 {
+		if saved["auto_pelican_validity_minutes"] != minutes || saved["auto_pelican_next_check_ms"] != nil {
 			t.Fatalf("expected combined mode with %v-minute validity and no timer", minutes)
 		}
 	}
@@ -303,7 +303,7 @@ func TestPelicanRollingValidityMySQL(t *testing.T) {
 	}
 	afternoon := day.Add(15 * time.Hour)
 	setPelicanTestClock(t, afternoon, first, second)
-	if err := first.processAutoPelican(afternoon); err != nil {
+	if err := first.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	waitPelicanWorks(t, first, 4, "success")

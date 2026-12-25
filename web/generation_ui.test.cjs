@@ -270,9 +270,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         }
         case "/api/workspace-settings": {
           if (!options.method || options.method === "GET") {
-            return Response.json({ node_name: "node-a", node_id_short: "01234567", ...workspaceSettings,
-              detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 },
-              auto_pelican_enabled: false, auto_pelican_interval_minutes: 5 });
+            return Response.json({ node_name: "node-a", node_id_short: "01234567", auto_pelican_enabled: false, ...workspaceSettings,
+              detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 } });
           }
           const body = JSON.parse(options.body);
           workspaceSaves.push(body);
@@ -440,19 +439,18 @@ test("作品预览可发起并取消活动模型指纹运行", async () => {
   page.node("preview-dialog").close();
 });
 
-test("workspace settings can enable automatic pelican checks every ten minutes", async () => {
+test("workspace settings enable combined checks without overwriting other entries", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
   await settle();
   assert.equal(page.node("auto-pelican-enabled").checked, false);
-  assert.equal(page.node("auto-pelican-interval").value, "5");
+  assert.doesNotMatch(indexSource, /auto-pelican-(mode|interval|custom-interval|legacy-note)/);
   page.node("auto-pelican-enabled").checked = true;
-  page.node("auto-pelican-interval").value = "10";
   page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await settle();
   assert.equal(page.workspaceSaves[0].proxy_url, "");
   assert.equal(page.workspaceSaves[0].auto_pelican_enabled, true);
-  assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, undefined);
 });
 
 test("combined checks show rolling validity without sending a legacy timer", async () => {
@@ -460,21 +458,14 @@ test("combined checks show rolling validity without sending a legacy timer", asy
   page.node("detection-timeout-open").click();
   await settle();
   const validity = page.node("auto-pelican-validity");
-  assert.equal(validity.disabled, true);
-  page.node("detection-timeout-close").click();
-  page.workspaceSettings.auto_pelican_mode = "combined";
-  page.node("detection-timeout-open").click();
-  await settle();
-  assert.equal(page.node("auto-pelican-mode-field").hidden, true);
-  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
+  assert.match(indexSource, /id="auto-pelican-validity"[^>]*min="5" max="1440" step="1" required/);
   assert.equal(validity.value, "120");
-  assert.equal(validity.required, true);
   validity.value = "60";
   page.node("auto-pelican-enabled").checked = true;
   page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await settle();
   assert.equal(page.workspaceSaves[0].auto_pelican_validity_minutes, 60);
-  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "combined");
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, undefined);
   assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, undefined);
   page.node("detection-timeout-close").click();
   page.workspaceSettings.auto_pelican_validity_minutes = 60;
@@ -485,14 +476,13 @@ test("combined checks show rolling validity without sending a legacy timer", asy
 
 test("combined checks share a base threshold and cap cooldown at the current validity", async () => {
   const page = await generationPage();
-  page.workspaceSettings.auto_pelican_mode = "combined";
   page.node("detection-timeout-open").click();
   await settle();
   const threshold = page.node("auto-pelican-request-threshold");
   const cooldown = page.node("auto-pelican-cooldown");
-  assert.equal(threshold.disabled, false);
+  assert.match(indexSource, /id="auto-pelican-request-threshold"[^>]*min="1" max="4294967295" step="1" required/);
   assert.equal(threshold.value, "200");
-  assert.equal(cooldown.required, true);
+  assert.match(indexSource, /id="auto-pelican-cooldown"[^>]*min="1" max="120" step="1" required/);
   assert.equal(cooldown.value, "15");
   assert.equal(cooldown.max, "120");
   const validity = page.node("auto-pelican-validity");
@@ -527,11 +517,7 @@ test("combined checks save and restore each review switch independently", async 
     return page.workspaceSaves.at(-1);
   };
   await open();
-  assert.equal(page.node("auto-pelican-review-fields").hidden, true);
-  page.node("detection-timeout-close").click();
-  page.workspaceSettings.auto_pelican_mode = "combined";
-  await open();
-  assert.equal(page.node("auto-pelican-review-fields").hidden, false);
+  assert.match(indexSource, /<div id="auto-pelican-review-fields">/);
   assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, true);
   assert.equal(recovery.checked, true);
@@ -558,7 +544,7 @@ test("combined checks save and restore each review switch independently", async 
   assert.equal(recovery.checked, false);
 });
 
-test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
+test("workspace settings save retry-only changes without overwriting the shared threshold", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
   await settle();
@@ -579,10 +565,10 @@ test("workspace settings save retry-only changes and share the limit across peli
   page.node("detection-timeout-open").click();
   await settle();
   assert.equal(retries.value, "10");
-  page.node("auto-pelican-mode").value = "requests";
-  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  page.node("auto-pelican-request-threshold").value = "37";
   const trigger = await save();
-  assert.equal(trigger.auto_pelican_mode, "requests");
+  assert.equal(trigger.auto_pelican_request_threshold, 37);
+  assert.equal(trigger.auto_pelican_enabled, undefined);
   assert.equal(trigger.auto_pelican_retry_count, undefined);
   page.workspaceSettings.auto_pelican_request_threshold = 37;
   retries.value = "0";
@@ -596,24 +582,18 @@ test("workspace settings save retry-only changes and share the limit across peli
   assert.equal(retries.value, "0");
 });
 
-test("workspace settings can select request-count pelican checks", async () => {
+test("workspace settings share threshold and retry limits even when disabled", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
   await settle();
-  assert.equal(page.node("auto-pelican-mode").value, "time");
+  assert.match(indexSource, /id="auto-pelican-retry-count"[^>]*min="0" max="10" step="1" required/);
+  assert.match(indexSource, /推荐 3 次，升级保留原值/);
   assert.equal(page.node("auto-pelican-request-threshold").value, "200");
-  assert.equal(page.node("auto-pelican-request-threshold").disabled, true);
-  page.node("auto-pelican-enabled").checked = true;
-  page.node("auto-pelican-mode").value = "requests";
-  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
-  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
-  assert.equal(page.node("auto-pelican-custom-interval").disabled, true);
-  assert.equal(page.node("auto-pelican-request-threshold").required, true);
   page.node("auto-pelican-request-threshold").value = "37";
   page.node("auto-pelican-retry-count").value = "2";
   page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await settle();
-  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "requests");
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, undefined);
   assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 37);
   assert.equal(page.workspaceSaves[0].auto_pelican_retry_count, 2);
 });
@@ -1572,12 +1552,12 @@ test("a conflicting submission reports rejection and shows the active run from t
 
 test("waiting pelican demand shows merged reasons without blocking manual generation", async () => {
   const page = await generationPage();
-  const demand = { station_id: station.id, group_id: primary.id, model: primary.model, reasons: ["time", "requests"] };
+  const demand = { station_id: station.id, group_id: primary.id, model: primary.model, reasons: ["expired", "count"] };
   await page.refresh([], [], [primary], [demand]);
   assert.equal(page.progress.hidden, false);
   assert.equal(page.progressSummary.textContent, "1 个组合待测");
   assert.equal(page.jobList.children.length, 1);
-  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*固定时间.*请求次数/);
+  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*有效期已过.*数量达标/);
   assert.equal(page.openRow(primary).querySelector(".history-generate").disabled, false);
   await page.refresh([]);
   assert.equal(page.progress.hidden, true);

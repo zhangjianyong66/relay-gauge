@@ -23,7 +23,7 @@ func TestPelicanReviewSettingsMySQL(t *testing.T) {
 	check(second, `,"auto_pelican_pending_limit":false`, false, false)
 	check(first, `,"auto_pelican_pass_slowdown":true`, true, false)
 	settings, err := second.workspaceSettings()
-	if err != nil || !settings.Enabled || settings.Mode != "combined" || settings.RequestThreshold != 200 {
+	if err != nil || !settings.Enabled || settings.RequestThreshold != 200 {
 		t.Fatalf("independent updates changed the schedule: %v", err)
 	}
 	handler := newHandler(second, false)
@@ -171,7 +171,7 @@ func TestPelicanReviewSlowdownMySQL(t *testing.T) {
 	at(60)
 	judge(generate(8, 2, "success"), "pass")
 	at(75)
-	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_mode":"combined","auto_pelican_request_threshold":4294967295`)
+	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":4294967295`)
 	reviewBusinessRequest(t, entry, target, 200)
 	waitPelicanWorks(t, entry, 8, "success")
 	setCountThreshold(t, entry, 1)

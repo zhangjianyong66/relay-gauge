@@ -37,7 +37,7 @@ func (s *store) initCodexQuality(ctx context.Context) error {
 	_, err := s.conn.ExecContext(ctx, `INSERT IGNORE INTO codex_quality_settings (id, policy, needs_confirmation)
 		SELECT 1, IF(COUNT(*) = 0, 'strict', 'notify_only'), COUNT(*) > 0
 		FROM information_schema.tables WHERE table_schema = DATABASE()
-		AND table_name IN ('stations','auto_pelican_settings','codex_model_routes')`)
+		AND table_name IN ('stations','runs','auto_pelican_settings','codex_model_routes')`)
 	return err
 }
 

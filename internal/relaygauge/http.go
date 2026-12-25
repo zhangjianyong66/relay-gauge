@@ -631,6 +631,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		var view detectionTimeoutSettingsView
 		var auto *autoPelicanSettings
 		expectedFields := 3
+		thresholdRaw, hasThreshold := data["auto_pelican_request_threshold"]
 		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
 		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
@@ -638,7 +639,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		slowdownRaw, hasSlowdown := data["auto_pelican_pass_slowdown"]
 		limitRaw, hasLimit := data["auto_pelican_pending_limit"]
 		recoveryRaw, hasRecovery := data["auto_pelican_recovery_enabled"]
-		if hasSchedule || hasRetry || hasValidity || hasCooldown || hasSlowdown || hasLimit || hasRecovery {
+		if hasThreshold || hasSchedule || hasRetry || hasValidity || hasCooldown || hasSlowdown || hasLimit || hasRecovery {
 			auto = &autoPelicanSettings{}
 		}
 		if hasRecovery {
@@ -690,21 +691,13 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关。")
 				return
 			}
-			auto.Enabled = *enabled
-			if mode, ok := data["auto_pelican_mode"]; ok {
-				expectedFields += 2
-				if json.Unmarshal(mode, &auto.Mode) != nil ||
-					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
-					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
-					return
-				}
-			}
-			if interval, ok := data["auto_pelican_interval_minutes"]; ok || auto.Mode != autoPelicanModeCombined {
-				expectedFields++
-				if json.Unmarshal(interval, &auto.IntervalMinutes) != nil || auto.IntervalMinutes < 5 || auto.IntervalMinutes > 1440 {
-					writeError(w, http.StatusBadRequest, "请指定 5–1440 分钟的检查间隔。")
-					return
-				}
+			auto.Enabled, auto.enabledSet = *enabled, true
+		}
+		if hasThreshold {
+			expectedFields++
+			if json.Unmarshal(thresholdRaw, &auto.RequestThreshold) != nil || auto.RequestThreshold == 0 {
+				writeError(w, http.StatusBadRequest, "基础请求阈值必须为 1–4,294,967,295 次。")
+				return
 			}
 		}
 		if hasRetry {

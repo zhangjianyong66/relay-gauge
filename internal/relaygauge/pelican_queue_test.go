@@ -104,7 +104,7 @@ func testPelicanQueueRecheckOnTakeover(t *testing.T) {
 		}
 	}
 	planQueueRecovery(t, database, first, merged, time.Now())
-	if err := first.processAutoPelican(time.Time{}); err != nil {
+	if err := first.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	state, err := second.state()
@@ -134,7 +134,7 @@ func TestPelicanQueueMixedRecoverySwitchMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	planQueueRecovery(t, database, first, target, time.Now())
-	if err := first.processAutoPelican(time.Time{}); err != nil {
+	if err := first.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	state, err := second.state()
@@ -165,7 +165,7 @@ func TestPelicanQueueIdleMySQL(t *testing.T) {
 	}
 	setPelicanTestClock(t, start.Add(29*time.Minute), first, second)
 	planQueueRecovery(t, database, first, recovery, start.Add(29*time.Minute))
-	if err := first.processAutoPelican(time.Time{}); err != nil {
+	if err := first.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	if code := pelicanBusinessRequest(second, active, true, func() int { return 400 }); code != 400 {
@@ -175,7 +175,7 @@ func TestPelicanQueueIdleMySQL(t *testing.T) {
 		t.Helper()
 		now := start.Add(elapsed)
 		setPelicanTestClock(t, now, first, second)
-		if err := first.processAutoPelican(now); err != nil {
+		if err := first.processAutoPelican(); err != nil {
 			t.Fatal(err)
 		}
 		state, err := second.state()
@@ -309,7 +309,7 @@ func TestPelicanQueuePriorityMySQL(t *testing.T) {
 			err = second.recordCodexRequest(countBusinessRecord(models[index], targets[index]))
 		} else if item.reason == "recovery" {
 			planQueueRecovery(t, database, first, targets[index], start.Add(item.at))
-			err = first.processAutoPelican(time.Time{})
+			err = first.processAutoPelican()
 		} else {
 			err = first.submitPelicanDemand(targets[index], item.reason)
 		}

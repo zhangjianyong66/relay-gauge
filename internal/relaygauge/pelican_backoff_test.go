@@ -50,16 +50,17 @@ func TestPelicanBackoffAcrossEntriesMySQL(t *testing.T) {
 	entry := open("first")
 	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
 	setPelicanBackoffTime(t, entry, now)
-	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":1440`)
+	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_validity_minutes":5,"auto_pelican_cooldown_minutes":5`)
 	saved, err := entry.saveStation(StationInput{Name: "backoff", BaseURL: upstream.URL, Model: "gpt-5", APIKey: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	station := saved.(stationView)
 	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	setPelicanTestRoutes(t, entry, target)
 	checkIdle := func(want int) {
 		t.Helper()
-		if err := entry.processAutoPelican(now); err != nil {
+		if err := entry.processAutoPelican(); err != nil {
 			t.Fatal(err)
 		}
 		state, err := entry.state()
@@ -100,12 +101,14 @@ func TestPelicanBackoffAcrossEntriesMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 6, "success", "first")
-	if err := entry.submitPelicanDemand(target, "count"); err != nil {
+	now = now.Add(5 * time.Minute)
+	setPelicanBackoffTime(t, entry, now)
+	if err := entry.pelicanChannelSelected(target); err != nil {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 7, "timeout", "auto_failed")
 	setPelicanBackoffTime(t, entry, now.Add(5*time.Minute))
-	if err := entry.submitPelicanDemand(target, "count"); err != nil {
+	if err := entry.pelicanChannelSelected(target); err != nil {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 8, "timeout", "auto_failed")
@@ -139,13 +142,14 @@ func TestPelicanBackoffIgnoresEarlierUsageMySQL(t *testing.T) {
 	defer upstream.Close()
 	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
 	setPelicanBackoffTime(t, entry, now)
-	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":0`)
+	setCountThreshold(t, entry, 1)
 	saved, err := entry.saveStation(StationInput{Name: "batch", BaseURL: upstream.URL, Model: "gpt-5", APIKey: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	station := saved.(stationView)
 	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	setPelicanTestRoutes(t, entry, target)
 	if err := entry.submitPelicanDemand(target, "first"); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +163,7 @@ func TestPelicanBackoffIgnoresEarlierUsageMySQL(t *testing.T) {
 	}
 	record("before", now.Add(4*time.Minute))
 	setPelicanBackoffTime(t, entry, now.Add(5*time.Minute))
-	if err := entry.processAutoPelican(now.Add(5 * time.Minute)); err != nil {
+	if err := entry.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	state, err := entry.state()
@@ -171,7 +175,7 @@ func TestPelicanBackoffIgnoresEarlierUsageMySQL(t *testing.T) {
 	}
 	record("after", now.Add(5*time.Minute))
 	setPelicanBackoffTime(t, entry, now.Add(10*time.Minute))
-	if err := entry.processAutoPelican(now.Add(10 * time.Minute)); err != nil {
+	if err := entry.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 2, "error", "auto_failed")
@@ -183,6 +187,9 @@ func TestPelicanBackoffManualAndRecoveryMySQL(t *testing.T) {
 	t.Cleanup(peer.close)
 	station := fixture.station(t, "manual")
 	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	other := detectionTarget{station.ID, target.GroupID, "gpt-5-mini"}
+	setPelicanTestRoutes(t, entry, target, other)
+	autoSettingsAPI(t, entry, `,"auto_pelican_cooldown_minutes":1`)
 	start := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
 	advance := func(minutes int) {
 		t.Helper()
@@ -202,7 +209,6 @@ func TestPelicanBackoffManualAndRecoveryMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 2, "error", "manual_failed")
-	other := detectionTarget{station.ID, target.GroupID, "gpt-5-mini"}
 	if err := peer.submitPelicanDemand(other, "first"); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +217,7 @@ func TestPelicanBackoffManualAndRecoveryMySQL(t *testing.T) {
 	if err := peer.submitPelicanDemand(target, "recovery"); err != nil {
 		t.Fatal(err)
 	}
-	if err := entry.processAutoPelican(time.Time{}); err != nil {
+	if err := entry.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	fixture.checkCalls(t, map[string]int{"gpt-5": 5, "gpt-5-mini": 1})
@@ -222,15 +228,20 @@ func TestPelicanBackoffManualAndRecoveryMySQL(t *testing.T) {
 	if err := entry.saveDetectionJudgment(work.ID, "pass"); err != nil {
 		t.Fatal(err)
 	}
-	if err := peer.submitPelicanDemand(target, "count"); err != nil {
+	advance(6)
+	if err := peer.recordCodexRequest(countBusinessRecord("after-manual", target)); err != nil {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 5, "error", "auto_failed")
 	if err := peer.submitPelicanDemand(target, "recovery"); err != nil {
 		t.Fatal(err)
 	}
-	advance(10)
-	if err := entry.processAutoPelican(time.Time{}); err != nil {
+	advance(11)
+	if err := entry.processAutoPelican(); err != nil {
+		t.Fatal(err)
+	}
+	fixture.checkCalls(t, map[string]int{"gpt-5": 10, "gpt-5-mini": 1})
+	if err := peer.pelicanChannelSelected(target); err != nil {
 		t.Fatal(err)
 	}
 	waitPelicanOutcome(t, entry, 6, "error", "auto_failed")

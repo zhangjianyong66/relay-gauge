@@ -71,16 +71,14 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			station := saved.(stationView)
-			now := time.Now().UTC().Add(5 * time.Minute)
-			if err := s.recordCodexRequest(responses.RequestRecord{ID: "auto-source", CodexCLI: true, StationID: station.ID, GroupID: station.Groups[0].ID, Model: "gpt-5", Status: "success", StartedAt: now.Add(-time.Minute), FinishedAt: now.Add(-time.Second)}); err != nil {
-				t.Fatal(err)
-			}
-			autoSettingsAPI(t, s, fmt.Sprintf(`,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":%d`, scenario.retries))
+			target := detectionTarget{station.ID, station.Groups[0].ID, station.Model}
+			setPelicanTestRoutes(t, s, target)
+			autoSettingsAPI(t, s, fmt.Sprintf(`,"auto_pelican_enabled":true,"auto_pelican_retry_count":%d`, scenario.retries))
 			if scenario.manual {
 				if _, err := s.startDetectionRun(detectionTarget{station.ID, station.Groups[0].ID, station.Model}); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := s.processAutoPelican(now.Add(time.Second)); err != nil {
+			} else if err := s.pelicanChannelSelected(target); err != nil {
 				t.Fatal(err)
 			}
 			var previousStart int64
@@ -91,9 +89,9 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 					t.Fatal("first attempt did not start")
 				}
 				if scenario.disable {
-					autoSettingsAPI(t, s, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
+					autoSettingsAPI(t, s, `,"auto_pelican_enabled":false`)
 					if scenario.reopen {
-						autoSettingsAPI(t, s, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
+						autoSettingsAPI(t, s, `,"auto_pelican_enabled":true`)
 					}
 				} else if scenario.waitFirst {
 					for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
@@ -128,12 +126,10 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 					}
 					page, err := s.notifications(0, 0)
 					if err != nil || len(page.Items) != 1 || page.Items[0].Run.ID != runs[0].ID || page.Items[0].Run.Status != scenario.wantStatus {
-						if err != nil || len(page.Items) != 1 || page.Items[0].Run.ID != runs[0].ID || page.Items[0].Run.Status != scenario.wantStatus {
-							t.Fatal("expected one notification matching the final run status")
-						}
+						t.Fatal("expected one notification matching the final run status")
 					}
-					if !scenario.manual && scenario.wantStatus == "success" && page.Items[0].Event != "automatic" {
-						t.Fatal("legacy time mode should not imply a specific notification trigger")
+					if !scenario.manual && scenario.wantStatus == "success" && page.Items[0].Event != "first" {
+						t.Fatal("first-use notification lost its original trigger")
 					}
 					return
 				}
@@ -179,10 +175,11 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	setPelicanTestRoutes(t, s, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"})
+	setCountThreshold(t, s, 1)
 	record("serial-1", "gpt-5", now.Add(-time.Second))
 	record("serial-2", "gpt-5-mini", now.Add(-time.Second))
-	autoSettingsAPI(t, s, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
-	if err := s.processAutoPelican(now); err != nil {
+	if err := s.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -200,7 +197,7 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 	}
 	record("serial-3", "gpt-5", now.Add(5*time.Minute-time.Second))
 	record("serial-4", "gpt-5-mini", now.Add(5*time.Minute-time.Second))
-	if err := s.processAutoPelican(now.Add(5 * time.Minute)); err != nil {
+	if err := s.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	release <- struct{}{}
@@ -274,13 +271,18 @@ func TestAutoPelicanWaitsForSlotsAndCancelsQueuedMySQL(t *testing.T) {
 		}
 	}
 	now := time.Now().Add(5*time.Minute + time.Second)
+	var routes []detectionTarget
+	for _, station := range stations {
+		routes = append(routes, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"})
+	}
+	setPelicanTestRoutes(t, s, routes...)
+	setCountThreshold(t, s, 1)
 	for i, station := range stations {
 		if err := s.recordCodexRequest(responses.RequestRecord{ID: fmt.Sprintf("slots-%d", i), CodexCLI: true, StationID: station.ID, GroupID: station.Groups[0].ID, Model: "gpt-5-mini", Status: "success", StartedAt: now.Add(-time.Minute), FinishedAt: now.Add(-time.Second)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	autoSettingsAPI(t, s, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
-	if err := s.processAutoPelican(now); err != nil {
+	if err := s.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	state, err := s.state()
@@ -304,7 +306,7 @@ func TestAutoPelicanWaitsForSlotsAndCancelsQueuedMySQL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("queued automatic did not start")
 	}
-	autoSettingsAPI(t, s, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
+	autoSettingsAPI(t, s, `,"auto_pelican_enabled":false`)
 	for i := 0; i < 4; i++ {
 		release <- struct{}{}
 	}
@@ -355,19 +357,14 @@ func TestAutoPelicanSharedEntriesClaimOneCheckMySQL(t *testing.T) {
 	}
 	station := saved.(stationView)
 	now := time.Now().Add(5*time.Minute + time.Second)
-	record := func(id string, at time.Time) {
-		t.Helper()
-		if err := first.recordCodexRequest(responses.RequestRecord{ID: id, CodexCLI: true, StationID: station.ID, GroupID: station.Groups[0].ID, Model: "gpt-5", Status: "success", StartedAt: at.Add(-time.Second), FinishedAt: at}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	record("shared-auto-1", now.Add(-time.Second))
-	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
+	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	setPelicanTestRoutes(t, first, target)
+	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true`)
 	setPelicanBackoffTime(t, first, now)
 	setPelicanBackoffTime(t, second, now)
 	errors := make(chan error, 2)
-	go func() { errors <- first.processAutoPelican(now) }()
-	go func() { errors <- second.processAutoPelican(now) }()
+	go func() { errors <- first.pelicanChannelSelected(target) }()
+	go func() { errors <- second.pelicanChannelSelected(target) }()
 	for i := 0; i < 2; i++ {
 		if err := <-errors; err != nil {
 			t.Fatal(err)
@@ -399,10 +396,9 @@ func TestAutoPelicanSharedEntriesClaimOneCheckMySQL(t *testing.T) {
 	}
 	wait(1)
 	next := now.Add(5*time.Minute + time.Second)
-	record("shared-auto-2", next.Add(-time.Second))
 	setPelicanBackoffTime(t, first, next)
 	setPelicanBackoffTime(t, second, next)
-	if err := second.processAutoPelican(next); err != nil {
+	if err := second.pelicanChannelSelected(target); err != nil {
 		t.Fatal(err)
 	}
 	wait(2)

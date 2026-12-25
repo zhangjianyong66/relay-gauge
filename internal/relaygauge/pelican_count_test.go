@@ -16,7 +16,7 @@ import (
 
 func setCountThreshold(t *testing.T, entry *store, threshold int) {
 	t.Helper()
-	autoSettingsAPI(t, entry, fmt.Sprintf(`,"auto_pelican_enabled":true,"auto_pelican_mode":"combined","auto_pelican_request_threshold":%d,"auto_pelican_retry_count":0`, threshold))
+	autoSettingsAPI(t, entry, fmt.Sprintf(`,"auto_pelican_enabled":true,"auto_pelican_request_threshold":%d,"auto_pelican_retry_count":0`, threshold))
 }
 
 func countBusinessRecord(id string, target detectionTarget) responses.RequestRecord {
@@ -196,7 +196,7 @@ func TestPelicanCountSettingsMySQL(t *testing.T) {
 	if defaults["auto_pelican_request_threshold"] != 200.0 || defaults["auto_pelican_cooldown_minutes"] != 15.0 {
 		t.Fatal("expected 200 requests and 15 minutes by default")
 	}
-	const combined = `,"auto_pelican_enabled":true,"auto_pelican_mode":"combined","auto_pelican_request_threshold":`
+	const combined = `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":`
 	autoSettingsAPI(t, first, combined+`1,"auto_pelican_cooldown_minutes":1`)
 	saved := autoSettingsAPI(t, second, `,"auto_pelican_cooldown_minutes":120`)
 	if saved["auto_pelican_request_threshold"] != 1.0 || saved["auto_pelican_cooldown_minutes"] != 120.0 || saved["auto_pelican_enabled"] != true {
@@ -292,7 +292,7 @@ func TestPelicanCountSnapshotMySQL(t *testing.T) {
 			at(10)
 			batch("late", 200)
 			at(15)
-			if err := first.processAutoPelican(start.Add(15 * time.Minute)); err != nil {
+			if err := first.processAutoPelican(); err != nil {
 				t.Fatal(err)
 			}
 			waitPelicanWorks(t, first, 1, "success")

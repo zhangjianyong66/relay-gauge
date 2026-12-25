@@ -42,6 +42,7 @@ type trafficWorkload struct {
 	nodes      [2]*benchmarkHandler
 	cookies    [2]*http.Cookie
 	clientKey  string
+	generation detectionTarget
 	upstream   *httptest.Server
 	closeOnce  sync.Once
 }
@@ -239,6 +240,8 @@ func (work *trafficWorkload) seed(db *sql.DB) {
 		t.Fatal(err)
 	}
 	station := saved.(stationView)
+	work.generation = detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	setPelicanTestRoutes(t, storage, work.generation, detectionTarget{connection.StationID, groupID, trafficModel}, detectionTarget{connection.StationID, groupID, trafficSlow})
 	if err := storage.recordCodexRequest(responses.RequestRecord{
 		ID: "generation-source", CodexCLI: true, StationID: station.ID, GroupID: station.Groups[0].ID,
 		Model: "gpt-5", Protocol: "responses", StartedAt: now.Add(-2 * time.Second), FinishedAt: now.Add(-time.Second), Status: "success",
@@ -276,8 +279,7 @@ func (work *trafficWorkload) backlog() int {
    (SELECT 1 FROM codex_relay_requests r WHERE r.id=p.request_id AND r.status='running')) +
  (SELECT COUNT(*) FROM codex_relay_billing WHERE status IN ('pending','retrying')) +
  (SELECT COUNT(*) FROM generation_jobs WHERE phase<>'finished') +
- (SELECT COUNT(*) FROM auto_pelican_targets WHERE run_id IS NULL) +
- (SELECT COUNT(*) FROM auto_pelican_settings WHERE enabled AND next_check_ms<=UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000)`).Scan(&count)
+ (SELECT COUNT(*) FROM auto_pelican_targets WHERE run_id IS NULL)`).Scan(&count)
 	if err != nil {
 		work.t.Fatal(err)
 	}
@@ -391,13 +393,19 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 	before := work.snapshot()
 	result := trafficWork{History: before.terminal, BacklogBefore: work.backlog()}
 	if scenario == "mixed" {
-		_, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1,interval_minutes=1440,
- next_check_ms=CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) WHERE id=1`)
-		if err != nil {
+		if _, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1 WHERE id=1`); err != nil {
+			work.t.Fatal(err)
+		}
+		target := work.generation
+		if _, err := work.check.ExecContext(work.t.Context(), `INSERT INTO pelican_progress(station_id,group_id,model,last_success_ms)
+			VALUES(?,?,?,UNIX_TIMESTAMP(CURRENT_TIMESTAMP - INTERVAL 2 HOUR)*1000)
+			ON DUPLICATE KEY UPDATE last_success_ms=VALUES(last_success_ms)`, target.StationID, target.GroupID, target.Model); err != nil {
+			work.t.Fatal(err)
+		}
+		if err := work.nodes[0].workspace.pelicanChannelSelected(target); err != nil {
 			work.t.Fatal(err)
 		}
 		result.Due = 1
-		work.nodes[0].workspace.wakeScheduler()
 	}
 	var active, viewers sync.WaitGroup
 	start := time.Now()

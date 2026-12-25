@@ -42,7 +42,7 @@ func TestPelicanDemandInterruptedAfterStartMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.close()
-	if err := second.processAutoPelican(time.Now()); err != nil {
+	if err := second.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	interrupted := waitRequestRetryResults(t, second, map[string]string{"gpt-5": "error"})
@@ -66,7 +66,8 @@ func TestPelicanDemandInterruptedAfterStartMySQL(t *testing.T) {
 			t.Fatal("manual generation did not recover")
 		}
 	}
-	if err := second.submitPelicanDemand(target, "count"); err != nil {
+	setPelicanTestClock(t, time.Now().Add(121*time.Minute), second)
+	if err := second.pelicanChannelSelected(target); err != nil {
 		t.Fatal(err)
 	}
 	state, err := second.state()
@@ -74,7 +75,7 @@ func TestPelicanDemandInterruptedAfterStartMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := state.(benchmarkState)
-	if len(view.Runs)+len(view.PelicanDemands) != 3 || !slices.Equal(view.Runs[len(view.Runs)-1].PelicanReasons, []string{"requests"}) {
+	if len(view.Runs)+len(view.PelicanDemands) != 3 || !slices.Equal(view.Runs[len(view.Runs)-1].PelicanReasons, []string{"count"}) {
 		t.Fatal("new submission incorrectly merged into interrupted generation")
 	}
 }
@@ -107,11 +108,12 @@ func TestPelicanDemandSurvivesSubmittingEntryMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Add(6 * time.Minute)
-	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
+	setPelicanTestRoutes(t, first, detectionTarget{station.ID, groupID, "gpt-5"})
+	setCountThreshold(t, first, 1)
 	if err := first.recordCodexRequest(responses.RequestRecord{ID: "fingerprint-busy", CodexCLI: true, StationID: station.ID, GroupID: groupID, Model: "gpt-5", Status: "success", StartedAt: now.Add(-time.Minute), FinishedAt: now.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.processAutoPelican(now); err != nil {
+	if err := first.processAutoPelican(); err != nil {
 		t.Fatal(err)
 	}
 	first.close()
@@ -162,10 +164,15 @@ func TestPelicanDemandConcurrentReasonsMySQL(t *testing.T) {
 	}
 	station := saved.(stationView)
 	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
-	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5`)
+	setPelicanTestRoutes(t, first, target)
+	setCountThreshold(t, first, 2)
+	if err := first.recordCodexRequest(countBusinessRecord("combined", target)); err != nil {
+		t.Fatal(err)
+	}
+	setCountThreshold(t, second, 1)
 	results := make(chan error, 8)
 	for range 4 {
-		go func() { results <- first.submitPelicanDemand(target, "expired") }()
+		go func() { results <- first.submitPelicanDemand(target, "first") }()
 		go func() { results <- second.submitPelicanDemand(target, "count") }()
 	}
 	for range 8 {
@@ -192,7 +199,7 @@ func TestPelicanDemandConcurrentReasonsMySQL(t *testing.T) {
 		t.Fatalf("review event = %q, want original trigger %q", event, reasons[0])
 	}
 	slices.Sort(reasons)
-	if !slices.Equal(reasons, []string{"count", "expired", "recovery"}) || calls.Load() != 1 {
+	if !slices.Equal(reasons, []string{"count", "first", "recovery"}) || calls.Load() != 1 {
 		t.Fatalf("reasons=%v calls=%d", reasons, calls.Load())
 	}
 }
@@ -226,7 +233,8 @@ func TestPelicanDemandDuringManualMySQL(t *testing.T) {
 			}
 			station := saved.(stationView)
 			target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
-			autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_interval_minutes":5,"auto_pelican_retry_count":2`)
+			setPelicanTestRoutes(t, second, target)
+			autoSettingsAPI(t, second, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":1,"auto_pelican_retry_count":2`)
 			if _, err := first.startDetectionRun(target); err != nil {
 				t.Fatal(err)
 			}
@@ -239,7 +247,7 @@ func TestPelicanDemandDuringManualMySQL(t *testing.T) {
 			if err := second.recordCodexRequest(responses.RequestRecord{ID: "during-manual", CodexCLI: true, StationID: target.StationID, GroupID: target.GroupID, Model: target.Model, Status: "success", StartedAt: now.Add(-time.Minute), FinishedAt: now.Add(-time.Second)}); err != nil {
 				t.Fatal(err)
 			}
-			if err := second.processAutoPelican(now); err != nil {
+			if err := second.processAutoPelican(); err != nil {
 				t.Fatal(err)
 			}
 			close(release)

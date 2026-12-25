@@ -120,7 +120,7 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 				if err != nil || changed == 0 {
 					return err
 				}
-				autoDue, err = countAutoPelicanRequest(ctx, tx, record.ID, target)
+				autoDue, err = countAutoPelicanRequest(ctx, tx, target)
 				return err
 			}
 			if err != nil || !inserted || record.Status != "running" {

@@ -75,7 +75,7 @@ func (scenario recoveryScenario) tick(t *testing.T, minute int) {
 	setPelicanTestClock(t, now, scenario.first, scenario.second)
 	results := make(chan error, 2)
 	for _, entry := range []*store{scenario.first, scenario.second} {
-		go func() { results <- entry.processAutoPelican(now) }()
+		go func() { results <- entry.processAutoPelican() }()
 	}
 	for range 2 {
 		if err := <-results; err != nil {
@@ -446,7 +446,7 @@ func TestPelicanRecoveryQuotaAfterRestartMySQL(t *testing.T) {
 	scenario.tick(t, 30)
 	waitPelicanWorks(t, scenario.first, 2, "timeout")
 	scenario.expect(t, "backoff", 2, 35)
-	autoSettingsAPI(t, scenario.first, `,"auto_pelican_enabled":false,"auto_pelican_mode":"combined","auto_pelican_request_threshold":200`)
+	autoSettingsAPI(t, scenario.first, `,"auto_pelican_enabled":false,"auto_pelican_request_threshold":200`)
 	scenario.first.close()
 	scenario.second.close()
 	scenario.first = secondRelayTestStore(t, scenario.database)

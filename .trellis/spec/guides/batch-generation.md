@@ -1,10 +1,10 @@
 # 自动批量生成鹈鹕测试图
 
-## 下一版触发策略（2026-12-25 已确认，共享调度和首次／过期／数量触发已接入，尚未默认切换）
+## 按组合触发策略
 
 优先尽早发现降智，同时减少不必要的生成费用。九项决策见[规划按站点、分组和模型独立触发自动鹈鹕测试](https://github.com/zhangjianyong66/relay-gauge/issues/337)。
 
-独立验证入口：`/api/workspace-settings` 在原有超时和代理字段之外传 `auto_pelican_enabled=true`、`auto_pelican_mode="combined"`、`auto_pelican_request_threshold=200`。此模式不运行旧定时检查或全局计数。`auto_pelican_validity_minutes` 可单独修改；旧间隔不作为有效期。真实转发在选定渠道的在途快照处调用 `pelicanChannelSelected`，与生成终态共用调度锁；`pelican_progress.last_success_ms` 在手动或自动成功落库时用数据库时钟更新，与入队、开跑、评审无关。旧历史回填留给迁移，验证见 `internal/relaygauge/pelican_validity_test.go`。
+工作台和真实转发统一按组合检测。`/api/workspace-settings` 在原有超时和代理字段之外按需提交 `auto_pelican_enabled`、`auto_pelican_validity_minutes`、`auto_pelican_request_threshold`、`auto_pelican_cooldown_minutes`、重试及各开关；省略保留原值，不接受旧模式和间隔。选定渠道的在途快照调用 `pelicanChannelSelected`，与生成终态共用调度锁；`pelican_progress.last_success_ms` 在手动或自动成功落库时用数据库时钟更新，与入队、开跑、评审无关。验证见 `internal/relaygauge/pelican_validity_test.go`。
 
 - 按中转站、分组、模型组合独立累计和触发。[检测有效期](https://github.com/zhangjianyong66/relay-gauge/issues/339#issuecomment-8061169893)默认 2 小时，可配置，从该组合最近一次手动或自动成功生成作品时起算。跨日不重置，业务请求、生成失败、超时或人工评审均不刷新有效期。
 - 符合条件的业务请求选定渠道时，若从未成功生成作品，或距最近一次成功生成已达到有效期，立即并行提交检测，不等请求成功或请求量达标。无新请求时到期不空测；业务请求失败也可能产生检测费用。
@@ -14,12 +14,13 @@
 - 组合计数接入：`codex_relay_cli_requests` 首次插入和 `pelican_progress.request_count` 递增在同一终态事务内。`pelicanCountDue` 统一判断数量条件，渠道选定时 `pelicanTriggerReasons(ctx, tx, target, settings)` 返回全部普通原因供复核，同一调度锁内合并到一份需求。`startPelicanRun` 按同组串行约束覆盖 `snapshot_count`，任务内重试不重取；`recordPelicanSuccess` 在唯一成功终态扣快照。验证见 `internal/relaygauge/pelican_count_test.go`。
 - [首笔请求与人工评审](https://github.com/zhangjianyong66/relay-gauge/issues/338#issuecomment-8061037215)：首笔及后续请求不等待检测或人工评审，作品生成后醒目提醒评审。生成成功不等于过关。新请求按[质量选路与临时放行](relay-workspace.md#质量选路与临时放行)处理，不改写配置或中断在途请求。
 
-### 旧版迁移与设置变更（已确认，未实现）
+### 旧版迁移与设置变更
 
 2026-12-25 [迁移决策](https://github.com/zhangjianyong66/relay-gauge/issues/346#issuecomment-8064508001)：取消固定时间与全局请求次数二选一。新版参数范围为检测有效期 5–1440 分钟、基础请求阈值 1–4,294,967,295 次、最小冷却 1 分钟至检测有效期。重试次数与补提醒间隔分别见下文。
 
 - 升级保留自动测试总开关和重试次数，包括无法区分默认与主动设置的 0，提示新版推荐重试 3 次。原请求次数模式保留阈值；原固定时间模式用 200 次，不将旧间隔换算成有效期。升级与新安装均以有效期 120 分钟、冷却 15 分钟起步，调频、待评审限制、自动恢复检测默认开启，浏览器和飞书推送默认关闭。
 - 各入口共享一次迁移。旧全局计数不分摊，不追算未消费请求，各组合从 0 开始。保留业务请求、费用和检测历史。按组合继承最近成功生成时间、最新作品待评审状态及最近有效人工结论，历史评审参与首次连续过关调频。历史失败不计入退避，不按旧记录批量补发恢复检测。质量策略过渡见[质量选路与临时放行](relay-workspace.md#质量选路与临时放行)。
+- `store.initialize` 在初始化锁内迁移分组后，在同一调度事务中执行 `migratePelicanSettings`。以旧设置行的 `mode=combined` 标记完成，原子清理旧定时进度、全局累计、旧请求批次和旧待测目标。按组合取最大成功完成时间，优先使用生成开始时间加耗时，缺少指标时解析作品时间；无效时间不覆盖有效值。评审直接读取原作品和判定。双入口升级、重启及历史调频见 `internal/relaygauge/pelican_upgrade_test.go`。
 - 新版修改阈值或重试次数保留累计进度，修改有效期或冷却按最近成功生成时间重算。关闭时停止累计并取消未开始的自动任务，重开沿用关闭前进度，不补算关闭期间的请求。升级、修改配置或重开本身不触发普通检测，等下一笔符合条件的业务请求复核。新版重启恢复调度状态，不重复迁移或清零。
 
 ### 评审通知
@@ -42,12 +43,12 @@
 
 - 任务内重试：新安装时，自动生成失败或超时默认重试 **3 次**（`auto_pelican_retry_count`，可设 0–10 次），不含首次，默认每个任务最多尝试 4 次，成功即止。手动检测不自动重试。
 - 任务间退避：用尽重试仍失败才计一次失败任务，连续失败分别退避 5、15、30、60 分钟，封顶 60 分钟，成功生成清除连续失败。退避期间不自动检测，普通检测在退避结束后等下一笔符合条件的请求；手动检测不受限。技术失败不视为人工不过关，不据此避让。
-- 退避接入：`finishPelicanRun` 在唯一终态事务中释放需求并按任务记录更新 `pelican_backoffs`。按组合保存连续失败次数和数据库 UTC 截止时间，不从历史失败回填。失败不扣组合进度、不刷新成功时间。手动失败不改变退避。`mergePelicanDemand` 在退避期忽略普通原因，不留下到期即跑的需求；业务侧仍累计成功请求，下次有效使用重新判断。旧批次按请求完成时间排除退避前及期间的流量。`recovery` 可排队，候选和认领均复核退避；计划侧可用 `pelicanInBackoff(ctx, tx, target)` 查询，排队不代表已扣额度。见 `internal/relaygauge/pelican_backoff_test.go`。
-- 组合模式的评审开关：`/api/workspace-settings` 的 `auto_pelican_pass_slowdown`（连续过关降频）和 `auto_pelican_pending_limit`（待评审限制）均为全局布尔值，默认开启，省略任一字段保留原值。修改开关不清计数、不主动发起检测。
+- 退避接入：`finishPelicanRun` 在唯一终态事务中释放需求并按任务记录更新 `pelican_backoffs`。按组合保存连续失败次数和数据库 UTC 截止时间，不从历史失败回填。失败不扣组合进度、不刷新成功时间。手动失败不改变退避。`mergePelicanDemand` 在退避期忽略普通原因，不留下到期即跑的需求；业务侧仍累计成功请求，下次有效使用重新判断。`recovery` 可排队，候选和认领均复核退避；计划侧可用 `pelicanInBackoff(ctx, tx, target)` 查询，排队不代表已扣额度。见 `internal/relaygauge/pelican_backoff_test.go`。
+- 评审开关：`/api/workspace-settings` 的 `auto_pelican_pass_slowdown`（连续过关降频）和 `auto_pelican_pending_limit`（待评审限制）均为全局布尔值，默认开启，省略任一字段保留原值。修改开关不清计数、不主动发起检测。
 - 连续过关：`pelicanCountDue` 在基础阈值达标且冷却结束后，按组合复用评审中心 `latestWorks` 的成功作品顺序（生成时间倒序，同时间按任务编号倒序），纳入手动和自动历史。跳过未评审作品和技术失败，遇人工不过关停止。连续过关 0–2、3–5、至少 6 次分别使用基础请求阈值的 1、2、4 倍，先转 `uint64` 再乘；关闭降频只用基础值。不改变有效期或冷却。
 - 待评审：仅最新成功作品是否待评审决定是否暂停数量触发。启用限制期间仍累计成功请求，过期后下次使用仍可复测。历史可查可评，补评不改变作品顺序。评审或关闭限制后按原进度恢复判断。验证见 `internal/relaygauge/pelican_review_test.go`、`web/generation_ui.test.cjs`。
 
-### 恢复计划与任务额度（已接入组合模式）
+### 恢复计划与任务额度
 
 2026-12-25 [恢复检测调度决策](https://github.com/zhangjianyong66/relay-gauge/issues/347#issuecomment-8065124470)：按站点、分组、模型独立制定恢复计划，各入口共享。每份计划最多执行 **3 个自动恢复任务**。任务实际开始即占一个额度，无论成功或最终失败；排队不占额度，任务内重试不另扣。默认重试 3 次时每份计划最多尝试 12 次自动生成，重试设为 0 时最多尝试 3 次。
 
@@ -66,19 +67,13 @@
 - [跨入口合并与调度](https://github.com/zhangjianyong66/relay-gauge/issues/342#issuecomment-8061768054)：各入口共享计数、有效期、冷却、退避和评审状态。同一组合从待测到执行只保留一份需求，合并触发原因，不合并不同业务请求的计数。等待、入队不扣计数。同组合手动检测成功可满足自动需求，失败则保留需求并重新判断。
 - 鹈鹕全局固定 4 个执行名额，同站同组串行。其他模型的手动或自动检测、指纹旁证占用同组或全局名额已满时等待，不直接跳过。指纹旁证使用独立名额。
 - 鹈鹕优先级依次为 P0 手动、P1 首次或过期、P2 请求量达标、P3 恢复检测。同级先进先出，不抢占运行中的任务；自动任务每等待 10 分钟提升一级，最高 P1。
-- 组合模式执行前复核：自动测试关闭、渠道已移出路由、分组失效或禁用、已有新成功检测满足需求时取消，退避中则延后。普通需求自最近一次业务使用连续闲置超过 30 分钟时移除，保留进度，下次使用再判断。恢复检测不刷新普通使用时间，混合需求闲置时只保留恢复原因。
+- 执行前复核：自动测试关闭、渠道已移出路由、分组失效或禁用、已有新成功检测满足需求时取消，退避中则延后。普通需求自最近一次业务使用连续闲置超过 30 分钟时移除，保留进度，下次使用再判断。恢复检测不刷新普通使用时间，混合需求闲置时只保留恢复原因。
 - 已接入队列排序、复核和闲置清理。`pendingPelicanDemands` 按数据库时钟从首次入队起提级，用入队编号打破同级平局。`eligiblePelicanDemand` 在调度锁内重查可执行队首和路由，按 `pelicanTriggerReasons` 过滤失效的普通原因，按 `recoveryDue` 复核恢复计划与技术可用性，原因变化后重新排序。额度在 `startPelicanRun` 开跑事务中扣减。双入口、指纹占用、手动插队、接管与时间边界见 `internal/relaygauge/pelican_queue_test.go`。
 - 合并和复核需求时，写入 `pelican_demand_details.reasons` 的 JSON 参数都用 `string`。服务主连接池默认启用参数插值，驱动会把 `[]byte` 插值为二进制字面量，导致 MySQL 拒绝更新（3144）。`TestPelicanQueueRecheckOnTakeoverMySQL` 在预处理和插值两种模式下验证接管时移除失效原因、仅执行仍有效的恢复检测。
 - 重启保留请求计数、最近成功时间、连续过关和失败次数、退避时间、恢复计划及未执行的待测任务。未开始的自动任务可由其他可用入口重新校验后接管；已开始但异常中断的生成标记失败，不直接重放。
 
-## 现行规则（已实现）
+## 共享调度接入
 
-规划仅保留自动批量生成。手动批量生成已取消，现有手动单次生成保持不变。
+手动只支持单次生成。自动需求独立提交使用 `store.submitPelicanDemand(target, reason)`；已有事务按 `lockGenerationScheduler`、`lockAutoPelican` 顺序加锁并确认启用后调用 `mergePelicanDemand(ctx, tx, target, reason)`，提交后唤醒调度。`processAutoPelican()` 处理闲置清理、恢复计划和待测需求，不扫描历史流量。`startPelicanRun` 和 `finishPelicanRun` 分别在实际开始和唯一终态的事务中执行，不按尝试次数重复调用。关闭后允许当前尝试完成，关闭或停服后不再重试。
 
-以下规则已实现，覆盖请求筛选、设置 API、自动调度及历史与通知。验证用例见 `internal/relaygauge/auto_pelican_scheduler_test.go`、`auto_pelican_test.go` 和 `recent_codex_targets_test.go`。操作说明见 [自动鹈鹕测试](../../../docs/relay-stations.md#自动鹈鹕测试)。
-
-- 请求与目标：固定时间模式统计最近一个检查间隔，请求次数模式统计上次请求阈值触发以来的成功 Codex CLI 中转请求；两种模式都排除自动检测自身。没有符合条件的请求则跳过。按中转站、分组、模型组合去重，每个组合生成一张「鹈鹕骑自行车」测试图。
-- 开关与计时：全局开关默认关闭，默认固定时间模式、间隔 5 分钟、请求次数阈值 200。固定时间模式支持 5、10、15、30、60、120 分钟预设和 5–1440 分钟自定义整数；请求次数模式支持正整数阈值。模式、阈值和固定时间间隔持久化，服务重启或设置重新加载后继续使用已保存值。开启或修改固定时间间隔后等待一个完整间隔；请求次数模式按启用或修改阈值后的新成功请求累计。关闭后停止检查并取消尚未开始的自动任务，正在生成的任务继续完成。
-- 并发与去重：固定时间与请求次数触发均进入共享调度。待测需求尚未分配执行入口，不占用生成名额；同组繁忙或全局满额时保留，详情见[并发与待测需求](#并发与待测需求)。同组合手动成功可满足需求，失败不撤销。中断前未开始的需求由可用入口复核；已开始的生成标记失败，不重放。双入口验证见 `internal/relaygauge/pelican_demand_test.go`。
-- 共享调度接入：独立提交使用 `store.submitPelicanDemand(target, reason)`；已有事务按 `lockGenerationScheduler`、`lockAutoPelican` 顺序加锁并确认启用后调用 `mergePelicanDemand(ctx, tx, target, reason)`，提交后唤醒调度。`pendingPelicanDemands` 读取候选，`eligiblePelicanDemand` 在认领事务内复核；`startPelicanRun` 和 `finishPelicanRun` 分别在手动和自动任务实际开始、唯一终态的事务中执行，不按尝试次数重复调用。业务请求计数与待测需求的去重分开处理；旧版全局请求批次仍按原阈值推进，不是新版组合进度。
-- 自动重试：两种触发模式共用上述任务内重试与技术退避规则。重启后沿用已保存值，旧客户端省略字段时保留原值。仅修改重试次数不重置计时或请求计数。失败或超时在同一任务内重试原目标，保留执行名额和分组占用，不重新排队。成功或达到上限后只记录一次最终结果并通知一次。关闭自动测试后允许当前尝试完成，关闭或停服后不再重试。
+请求筛选、设置、共享认领和关闭行为见 `internal/relaygauge/recent_codex_targets_test.go`、`auto_pelican_test.go`、`auto_pelican_scheduler_test.go` 和 `pelican_demand_test.go`。操作说明见 [自动鹈鹕测试](../../../docs/relay-stations.md#自动鹈鹕测试)。

@@ -107,14 +107,8 @@ func (relay *parityRelay) send(t *testing.T) {
 	}
 }
 
-func (relay *parityRelay) check(t *testing.T, owner *store, db *sql.DB, sampleGroup int64) {
+func (relay *parityRelay) check(t *testing.T, owner *store, sampleGroup int64) {
 	t.Helper()
-	if _, err := db.ExecContext(t.Context(), `UPDATE auto_pelican_settings SET enabled=1,next_check_ms=?`, time.Now().Add(20*time.Second).UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.processAutoPelican(time.Now().Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
 	for deadline := time.Now().Add(6 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		data, err := owner.state()
 		if err != nil {
@@ -222,6 +216,7 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini',?),(?,?)`, prices, parityModel, prices); err != nil {
 				t.Fatal(err)
 			}
+			autoSettingsAPI(t, owner, combinedPelicanFields)
 			relay := newParityRelay(t, owner, db)
 			upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 3)}
 			samples := httptest.NewServer(upstream.serve(t))
@@ -273,7 +268,7 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 				}
 			}
 			relay.send(t)
-			relay.check(t, owner, db, group)
+			relay.check(t, owner, group)
 			if mode != "disabled" && upstream.calls.Load() != 3 {
 				t.Fatal("unexpected sample count")
 			}

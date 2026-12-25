@@ -15,6 +15,11 @@ import (
 
 func qualityAdmin(t *testing.T, workspace *store, update string, status int) string {
 	t.Helper()
+	return qualityAdminSettings(t, workspace, update, status).Policy
+}
+
+func qualityAdminSettings(t *testing.T, workspace *store, update string, status int) codexQualitySettings {
+	t.Helper()
 	handler := newHandler(nil, false)
 	handler.workspace = workspace
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
@@ -27,15 +32,13 @@ func qualityAdmin(t *testing.T, workspace *store, update string, status int) str
 	if response.Code != status {
 		t.Fatalf("quality policy %s: HTTP %d, want %d", request.Method, response.Code, status)
 	}
-	var result struct {
-		Policy string `json:"policy"`
-	}
+	var result codexQualitySettings
 	if status == http.StatusOK {
 		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return result.Policy
+	return result
 }
 
 const qualityModel = "gpt-5.5"
