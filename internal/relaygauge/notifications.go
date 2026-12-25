@@ -21,6 +21,7 @@ func notifyInterruptedRuns(ctx context.Context, tx *sql.Tx, instance string) err
 type notificationSummary struct {
 	Latest int64 `json:"latest_id"`
 	Unread int64 `json:"unread"`
+	Judged int64 `json:"judged"`
 }
 
 type notification struct {
@@ -28,6 +29,11 @@ type notification struct {
 	Kind     string  `json:"kind"`
 	Created  int64   `json:"created_ms"`
 	Read     bool    `json:"read"`
+	Pending  bool    `json:"pending"`
+	Event    string  `json:"event"`
+	Round    int     `json:"round"`
+	Result   string  `json:"result"`
+	Link     string  `json:"link"`
 	Run      runView `json:"run"`
 	Duration *int64  `json:"duration_ms"`
 }
@@ -39,7 +45,7 @@ type notificationPage struct {
 
 type notificationStore interface {
 	notificationSummary() (notificationSummary, error)
-	notifications(before, after int64) (notificationPage, error)
+	queryNotifications(before, after int64, view string, id int64) (notificationPage, error)
 	markNotificationsRead(id int64, all bool) error
 }
 
@@ -47,9 +53,9 @@ func (s *store) notificationSummary() (notificationSummary, error) {
 	var summary notificationSummary
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `SELECT (SELECT COALESCE(MAX(id),0) FROM workspace_notifications),
-			COUNT(*) FROM workspace_notifications n JOIN runs r ON r.id=n.source_id
-			LEFT JOIN run_detection d ON d.run_id=r.id
-			WHERE n.read_at IS NULL AND (r.status='success' AND d.judgment IS NULL OR r.status<>'success')`).Scan(&summary.Latest, &summary.Unread)
+			COUNT(*),(SELECT COUNT(judgment) FROM run_detection) FROM workspace_notifications n
+			LEFT JOIN run_detection d ON d.run_id=n.source_id
+			WHERE n.read_at IS NULL AND (n.outcome<>'success' OR d.judgment IS NULL)`).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
 	})
 	return summary, err
 }
@@ -64,6 +70,28 @@ var notificationFailureReasons = map[string]string{
 const notificationPageSize = 20
 
 func (s *store) notifications(before, after int64) (notificationPage, error) {
+	return s.notificationFeed(before, after, "")
+}
+
+const latestWorks = `SELECT work.id,ROW_NUMBER() OVER (
+	PARTITION BY work.station_id,grp.group_id,BINARY work.model
+	ORDER BY CAST(REPLACE(work.created_at,'Z','+00:00') AS DATETIME(6)) DESC,work.id DESC
+	) AS position_in_group FROM runs work JOIN run_groups grp ON grp.run_id=work.id WHERE work.status='success'`
+
+const pendingWork = `n.outcome='success' AND latest.position_in_group=1 AND d.judgment IS NULL`
+
+var notificationViews = map[string]string{
+	"":           `(n.outcome='success' AND d.judgment IS NULL OR n.outcome<>'success' AND n.read_at IS NULL)`,
+	"pending":    pendingWork + ` AND (n.kind='review_reminder' OR NOT EXISTS(SELECT 1 FROM workspace_notifications reminder WHERE reminder.kind='review_reminder' AND reminder.source_id=n.source_id))`,
+	"exceptions": `n.outcome<>'success'`,
+	"all":        `TRUE`,
+}
+
+func (s *store) notificationFeed(before, after int64, view string) (notificationPage, error) {
+	return s.queryNotifications(before, after, view, 0)
+}
+
+func (s *store) queryNotifications(before, after int64, view string, id int64) (notificationPage, error) {
 	page := notificationPage{Items: []notification{}}
 	// Incremental reads move forward even when more than a page arrived between polls.
 	order := "n.id < ? ORDER BY n.id DESC"
@@ -72,14 +100,22 @@ func (s *store) notifications(before, after int64) (notificationPage, error) {
 		order = "n.id > ? ORDER BY n.id ASC"
 		cursor = after
 	}
+	if id > 0 {
+		order, cursor = "n.id = ?", id
+	}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT n.id,n.kind,CAST(UNIX_TIMESTAMP(n.created_at)*1000 AS SIGNED),
-			n.read_at IS NOT NULL,n.source_id,n.outcome,r.station_id,r.station_name,g.group_id,g.group_name,
-			g.multiplier,r.model,r.created_at,d.judgment,m.duration_ms,COALESCE(m.failure_kind, '')
+			n.read_at IS NOT NULL OR (n.outcome='success' AND d.judgment IS NOT NULL),
+			n.source_id,n.outcome,r.station_id,r.station_name,g.group_id,g.group_name,
+			g.multiplier,r.model,r.created_at,d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
+			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,'')
 			FROM workspace_notifications n JOIN runs r ON r.id=n.source_id
 			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
+			LEFT JOIN (`+latestWorks+`) latest ON latest.id=r.id
+			LEFT JOIN run_request_details details ON details.run_id=r.id
+			LEFT JOIN notification_triggers tr ON tr.run_id=r.id
 			LEFT JOIN run_generation_metrics m ON m.run_id=r.id
-			WHERE ((r.status='success' AND d.judgment IS NULL) OR (r.status<>'success' AND n.read_at IS NULL)) AND `+order+" LIMIT ?", cursor, notificationPageSize+1)
+			WHERE `+notificationViews[view]+` AND `+order+" LIMIT ?", cursor, notificationPageSize+1)
 		if err != nil {
 			return err
 		}
@@ -90,11 +126,18 @@ func (s *store) notifications(before, after int64) (notificationPage, error) {
 				break
 			}
 			var item notification
-			var failure string
+			var failure, trigger string
+			var automatic bool
 			r := &item.Run
-			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &r.Status,
-				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &item.Duration, &failure); err != nil {
+			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &item.Result,
+				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &item.Duration, &failure,
+				&item.Pending, &automatic, &trigger); err != nil {
 				return err
+			}
+			item.classify(automatic, trigger)
+			r.Status = item.Result
+			if item.Result == "fail" {
+				r.Status = "success"
 			}
 			if r.Status != "success" {
 				// Never copy upstream error text into the global feed.
@@ -146,7 +189,21 @@ func (h *benchmarkHandler) getNotifications(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "通知分页参数无效。")
 		return
 	}
-	page, err := db.notifications(before, after)
+	view := q.Get("view")
+	var id int64
+	if q.Has("id") {
+		id, err = strconv.ParseInt(q.Get("id"), 10, 64)
+		if err != nil || id <= 0 || q.Has("before") || q.Has("after") || q.Has("view") {
+			writeError(w, http.StatusBadRequest, "通知编号无效。")
+			return
+		}
+		view = "all"
+	}
+	if _, exists := notificationViews[view]; !exists {
+		writeError(w, http.StatusBadRequest, "通知分类无效。")
+		return
+	}
+	page, err := db.queryNotifications(before, after, view, id)
 	writeStoreResult(w, http.StatusOK, page, err)
 }
 

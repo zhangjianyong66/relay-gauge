@@ -280,9 +280,9 @@
     renderNavigation(run);
   }
 
-  function showReview(run) {
+  function showReview(run, nextReview) {
     reviewPanel.hidden = run.status !== "success" || run.group_id == null;
-    currentReview = reviewPanel.hidden ? null : { run };
+    currentReview = reviewPanel.hidden ? null : { run, nextReview };
     fingerprintHistory.replaceChildren();
     fingerprintPanel.hidden = !currentReview;
     window.clearTimeout(fingerprintTimer);
@@ -305,7 +305,7 @@
     const sequence = reviewSequence(currentReview.run);
     const index = sequence.findIndex((item) => item.id === currentReview.run.id);
     const target = sequence[index + direction];
-    if (target) openPreview(target);
+    if (target) openPreview(target, currentReview.nextReview);
   }
 
   function nextUnjudgedReview(runID) {
@@ -326,12 +326,26 @@
     renderReview();
     try {
       const result = await request(`/api/runs/${runId}/judgment`, { judgment });
+      review.run = { ...review.run, judgment: result.judgment };
       runs = runs.map((run) => run.id === runId ? { ...run, judgment: result.judgment } : run);
       renderHistory();
-      const shouldAdvance = currentReview?.run.id === runId && previewDialog.open;
-      const next = shouldAdvance ? nextUnjudgedReview(runId) : null;
-      if (next) openPreview(next);
-      else if (shouldAdvance) setMessage("已保存判断，当前历史中没有更多待判断作品。");
+      if (currentReview === review && previewDialog.open) {
+        if (review.nextReview) {
+          try {
+            const next = await review.nextReview();
+            if (currentReview === review && previewDialog.open) {
+              if (next) next();
+              else setMessage("已保存判断，没有更多待评审作品。");
+            }
+          } catch {
+            if (currentReview === review) setMessage("已保存判断，下一份作品读取失败，请从铃铛继续。", true);
+          }
+        } else {
+          const next = nextUnjudgedReview(runId);
+          if (next) openPreview(next);
+          else setMessage("已保存判断，当前历史中没有更多待判断作品。");
+        }
+      }
       await loadState();
     } catch (error) {
       if (currentReview?.run.id === runId) setMessage(error.message, true);

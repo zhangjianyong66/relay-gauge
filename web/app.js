@@ -97,7 +97,8 @@ async function request(path, data, { signal, method = "POST" } = {}) {
   if (signal) options.signal = signal;
   const response = await fetch(path, options);
   if (response.status === 401) {
-    window.location.replace("/login");
+    const target = window.location.hash;
+    window.location.replace(/^#notification=[1-9]\d*$/.test(target) ? "/login" + target : "/login");
     throw new Error("会话已过期，请重新登录。");
   }
   if (!response.ok) {
@@ -1563,13 +1564,13 @@ async function showRunDetails(run) {
   dialog.showModal();
 }
 
-function openPreview(run) {
+function openPreview(run, nextReview) {
   byId("preview-title").textContent = run.model;
   byId("preview-title").classList.add("preview-model-title");
   const multiplier = multiplierLabel(run.group_multiplier);
   byId("preview-detail").textContent = `${runTitle(run)}${multiplier ? ` · ${multiplier}` : ""} · ${dateLabel(run.created_at)}`;
   singlePreview.src = previewPath(run.id);
-  detectionView?.showReview(run);
+  detectionView?.showReview(run, nextReview);
   previewDialog.showModal();
 }
 
