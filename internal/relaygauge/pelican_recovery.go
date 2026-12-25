@@ -75,6 +75,9 @@ func reviewPelicanRecovery(ctx context.Context, tx *sql.Tx, target detectionTarg
 		return err
 	}
 	if judgment == "pass" {
+		if err := clearRecoveredPause(ctx, tx, target); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM pelican_recovery_plans WHERE `+recoveryTargetSQL,
 			target.StationID, target.GroupID, target.Model)
 		return err

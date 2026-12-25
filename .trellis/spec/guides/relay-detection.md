@@ -55,7 +55,7 @@
 [评审通知](batch-generation.md#评审通知)共用 `workspace_notifications` 事件。工作台通过 `GET /api/notifications?view=pending|exceptions|all` 分页，`after` 升序、`before` 倒序；`/#notification=<通知编号>` 登录后用 `GET /api/notifications?id=<通知编号>` 定位历史。链接不携带判定操作或登录信息。
 
 - 自动任务认领事务中，`setPelicanNotificationTrigger` 固化可订阅原因（`first`、`expired`、`count`、`recovery`）。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮各渠道最多一次。执行中追加的原因保留在任务详情，不改变通知分类。沿用终态通知，不在尝试级写入。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。
-- `notifyQualityPaused(ctx, tx, runID)` 传导致暂停的人工不过关作品，重复请求复用该编号；`notifyRecoveryExhausted(ctx, tx, runID)` 传计划最后一次失败或判不过关的任务；`notifyReviewReminder(ctx, tx, runID)` 仅为最新未评审的成功作品追加第二轮。均按事件类型和任务编号去重；调用方负责判断业务触发条件与时机。
+- `notifyQualityPaused(ctx, tx, runID)` 在通知事务中按模型认领 `codex_quality_pauses`，首个入口的不过关作品用于定位。各入口出口差异、连续不过关和临时放行不重开周期；已保存渠道有效过关或保存过关路由时清除暂停。`notifyRecoveryExhausted(ctx, tx, runID)` 传计划最后一次失败或判不过关的任务；`notifyReviewReminder(ctx, tx, runID)` 仅为最新未评审的成功作品追加第二轮。通知仍按事件类型和任务编号去重；调用方负责判断业务触发条件与时机。
 - 推送端用 `s.notificationFeed(0, after, "all")` 增量读 `Items` 和 `More`，`ID` 是通知游标，`Event` 为订阅事件，`Round` 为轮次，`Result` 为当时结果（含 `fail` 人工不过关），`Link` 为工作台相对链接。作品提醒须检查 `Pending`，不能以 `Read` 代替。`s.notificationSubscription("browser" 或 "feishu")` 取得渠道配置，用 `Accepts(event)` 检查是否启用并订阅。`GET /api/notifications/subscriptions` 回显两渠道，POST 同路径按 `channel`、`enabled`、`events` 单独保存。
 
 ### 发起检测

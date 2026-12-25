@@ -444,6 +444,10 @@ func (s *store) initialize(ctx context.Context) error {
 			UNIQUE KEY codex_model_route_channel_group (model, group_id),
 			KEY codex_model_route_channel_group_id (group_id)
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS codex_quality_pauses (
+			model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+			source_id BIGINT NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS codex_model_route_health (
 			model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
 			group_id BIGINT NOT NULL,

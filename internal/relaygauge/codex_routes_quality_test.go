@@ -237,6 +237,51 @@ func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
 	checkStatus("fail", true)
 }
 
+func TestCodexRouteQualitySharedPauseMySQL(t *testing.T) {
+	admin, relay, database := testNodePair(t)
+	primary := saveCodexFixtureGroup(t, admin, "primary", qualityModel)
+	backup := saveCodexFixtureGroup(t, admin, "backup", qualityModel)
+	order := []int64{primary, backup}
+	for _, group := range order {
+		saveCodexRoutePassingWork(t, admin, database, group, qualityModel)
+	}
+	if err := admin.saveCodexModelChannels(qualityModel, order); err != nil {
+		t.Fatal(err)
+	}
+	judge := func(group int64, day int, verdict string) {
+		t.Helper()
+		work := saveCodexRouteTestWork(t, database, group, qualityModel, fmt.Sprintf("2026-12-%02dT01:00:00Z", day))
+		if err := admin.saveDetectionJudgment(work, verdict); err != nil {
+			t.Fatal(err)
+		}
+	}
+	judge(primary, 8, "fail")
+	judge(backup, 9, "fail")
+	var target detectionTarget
+	if err := database.QueryRow(`SELECT station_id FROM station_groups WHERE id=?`, backup).Scan(&target.StationID); err != nil {
+		t.Fatal(err)
+	}
+	blockPelicanExit(t, database, relay, target)
+	paused := func(entry *store, want int) {
+		t.Helper()
+		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
+		if response := post(); response.Code != 503 || !strings.Contains(response.Body.String(), "relay_quality_unavailable") {
+			t.Fatal("expected quality pause")
+		}
+		page, err := admin.notificationFeed(0, 0, "exceptions")
+		if err != nil || len(page.Items) != want {
+			t.Fatalf("got %d alerts for %d pause periods: %v", len(page.Items), want, err)
+		}
+	}
+	paused(admin, 1)
+	paused(relay, 1)
+	judge(primary, 10, "fail")
+	paused(admin, 1)
+	judge(primary, 11, "pass")
+	judge(primary, 12, "fail")
+	paused(relay, 2)
+}
+
 func TestCodexRouteQualityPauseNotificationMySQL(t *testing.T) {
 	admin, relay, db := testNodePair(t)
 	group := saveCodexFixtureGroup(t, admin, "primary", qualityModel)

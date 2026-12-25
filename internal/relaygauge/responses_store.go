@@ -354,6 +354,9 @@ func (s *store) saveCodexRelayGroup(groupID int64) error {
 		for _, model := range models {
 			routes[model] = groupID
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses`); err != nil {
+			return err
+		}
 		return writeCodexModelRoutes(ctx, tx, routes)
 	})
 }
@@ -399,6 +402,9 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 			return err
 		}
 		if err := writeCodexRouteChannels(ctx, tx, channels); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses WHERE model=?`, model); err != nil {
 			return err
 		}
 		retained := make(map[int64]bool, len(groupIDs))

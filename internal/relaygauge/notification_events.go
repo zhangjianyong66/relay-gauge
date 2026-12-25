@@ -53,7 +53,24 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 }
 
 func notifyQualityPaused(ctx context.Context, tx *sql.Tx, runID int64) error {
+	claim, err := tx.ExecContext(ctx, `INSERT INTO codex_quality_pauses(model,source_id)
+		SELECT r.model,r.id FROM runs r JOIN run_detection d ON d.run_id=r.id
+		WHERE r.id=? AND d.judgment='fail' ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
+	if err != nil {
+		return err
+	}
+	if created, err := claim.RowsAffected(); err != nil || created == 0 {
+		return err
+	}
 	return notifyReviewException(ctx, tx, "quality_paused", runID)
+}
+
+func clearRecoveredPause(ctx context.Context, tx *sql.Tx, target detectionTarget) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses WHERE model=? AND (
+		EXISTS(SELECT 1 FROM codex_model_route_channels WHERE model=? AND group_id=?) OR
+		EXISTS(SELECT 1 FROM run_groups WHERE run_id=codex_quality_pauses.source_id AND group_id=?))`,
+		target.Model, target.Model, target.GroupID, target.GroupID)
+	return err
 }
 
 func notifyRecoveryExhausted(ctx context.Context, tx *sql.Tx, runID int64) error {
