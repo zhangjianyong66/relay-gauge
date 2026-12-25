@@ -1,17 +1,31 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 
+	"relaygauge/internal/fingerprint"
 	"relaygauge/internal/logging"
 	"relaygauge/internal/relaygauge"
 )
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "fingerprint-score" || os.Args[1] == "--fingerprint-score") {
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "fingerprint-score does not accept command-line arguments")
+			os.Exit(2)
+		}
+		packageDir, packageDigest := fingerprint.ParseEnvironment(os.Environ())
+		os.Clearenv()
+		if err := fingerprint.FingerprintScoreCommand(context.Background(), os.Stdin, os.Stdout, []string{packageDir, packageDigest}); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	addr := flag.String("listen", "127.0.0.1:8769", "HTTP 监听地址")
 	defaultConfigDir := os.Getenv("RELAYGAUGE_CONFIG_DIR")
 	if defaultConfigDir == "" {
