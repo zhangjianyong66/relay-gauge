@@ -3,13 +3,41 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strconv"
 )
 
-func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigger string) error {
+func isNotificationTrigger(trigger string) bool {
 	switch trigger {
 	case "first", "expired", "count", "recovery":
-	default:
+		return true
+	}
+	return false
+}
+
+func setPelicanNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64) error {
+	var data []byte
+	err := tx.QueryRowContext(ctx, `SELECT reasons FROM pelican_demand_details WHERE run_id=?`, runID).Scan(&data)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var reasons []string
+	if err := json.Unmarshal(data, &reasons); err != nil {
+		return err
+	}
+	for _, reason := range reasons {
+		if isNotificationTrigger(reason) {
+			return setNotificationTrigger(ctx, tx, runID, reason)
+		}
+	}
+	return nil
+}
+
+func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigger string) error {
+	if !isNotificationTrigger(trigger) {
 		return validationError("检测触发原因无效。")
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO notification_triggers(run_id,reason) VALUES (?,?)`, runID, trigger)

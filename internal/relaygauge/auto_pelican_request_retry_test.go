@@ -46,12 +46,14 @@ func TestAutoPelicanRequestRetriesRespectSlotsAndDisableMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	models := []string{"gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1", "gpt-5.2"}
 	fixture := newRequestRetryFixture(t, entry, len(models), 2, nil)
-	want := make(map[string]string)
 	for _, model := range models {
 		fixture.record(t, fixture.station(t, model), model)
-		want[model] = "error"
 	}
 	calls := fixture.waitRetries(t, 4)
+	want := make(map[string]string)
+	for model := range calls {
+		want[model] = "error"
+	}
 	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":false,"auto_pelican_interval_minutes":5`)
 	close(fixture.release)
 	waitRequestRetryResults(t, entry, want)

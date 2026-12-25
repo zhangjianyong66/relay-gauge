@@ -110,6 +110,7 @@ type runView struct {
 	Error             *string         `json:"error"`
 	Judgment          *string         `json:"judgment"`
 	Metrics           *openai.Metrics `json:"metrics,omitempty"`
+	PelicanReasons    []string        `json:"pelican_reasons,omitempty"`
 	UpstreamRequestID string          `json:"-"`
 }
 
@@ -118,6 +119,7 @@ type benchmarkState struct {
 	Runs                 []runView             `json:"runs"`
 	Prompt               string                `json:"prompt"`
 	DetectionConclusions []detectionConclusion `json:"detection_conclusions"`
+	PelicanDemands       []pelicanDemand       `json:"pelican_demands,omitempty"`
 }
 
 type runTask struct {
@@ -281,6 +283,9 @@ func (s *store) start(ctx context.Context, database string) error {
 }
 
 func (s *store) initialize(ctx context.Context) error {
+	if err := s.initCodexQuality(ctx); err != nil {
+		return err
+	}
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{
@@ -701,6 +706,9 @@ func (s *store) initialize(ctx context.Context) error {
 			enabled BOOLEAN NOT NULL,
 			events_json TEXT NOT NULL
 		) ENGINE=InnoDB`,
+		reviewReminderQueueSchema,
+		reviewReminderSettingsSchema,
+		`INSERT IGNORE INTO review_reminder_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS notification_triggers (
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			reason VARCHAR(16) CHARACTER SET ascii NOT NULL
@@ -732,6 +740,13 @@ func (s *store) initialize(ctx context.Context) error {
             KEY auto_target_group (group_id),
             KEY auto_target_run (run_id)
         ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS pelican_demand_details (
+			target_id BIGINT NOT NULL PRIMARY KEY,
+			reasons JSON NOT NULL,
+			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			last_used_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			run_id BIGINT NULL UNIQUE
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS run_owners (
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -831,6 +846,9 @@ func (s *store) initialize(ctx context.Context) error {
 				AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), o.instance_id)) = 1`,
 			restartedMessage, stoppedMessage, instanceLockPrefix)
 		if err != nil {
+			return err
+		}
+		if err := finishInterruptedPelicanRuns(ctx, tx, ""); err != nil {
 			return err
 		}
 		if err := notifyInterruptedRuns(ctx, tx, ""); err != nil {
@@ -1038,16 +1056,21 @@ func (s *store) state() (any, error) {
 		if err := s.loadStationViews(ctx, tx, &state); err != nil {
 			return err
 		}
+		state.PelicanDemands, err = pendingPelicanDemands(ctx, tx, false)
+		if err != nil {
+			return err
+		}
 
 		runs, err := tx.QueryContext(ctx, `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
 			run_groups.group_name, run_groups.multiplier, runs.model, runs.created_at,
 			CASE WHEN generation_jobs.phase = 'queued' THEN 'queued'
 				WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
-				ELSE runs.status END, runs.error, run_detection.judgment,
+			ELSE runs.status END, runs.error, run_detection.judgment, demand.reasons,
 			m.started_at_ms, m.last_output_at_ms, m.first_text_ms, m.duration_ms,
 			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json
 			FROM runs JOIN run_groups ON runs.id = run_groups.run_id
 			LEFT JOIN generation_jobs ON generation_jobs.run_id = runs.id
+			LEFT JOIN pelican_demand_details demand ON demand.run_id = runs.id
 			LEFT JOIN run_detection ON run_detection.run_id = runs.id
 			LEFT JOIN run_generation_metrics m ON m.run_id = runs.id
             LEFT JOIN run_generation_usage ru ON ru.run_id = runs.id
@@ -1066,12 +1089,18 @@ func (s *store) state() (any, error) {
 			var started sql.NullInt64
 			var metrics openai.Metrics
 			var automatic sql.NullBool
+			var reasons []byte
 			var priceJSON sql.NullString
 			if err := runs.Scan(&item.ID, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.Multiplier,
-				&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment,
+				&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &reasons,
 				&started, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS,
 				&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON); err != nil {
 				return err
+			}
+			if reasons != nil {
+				if err := json.Unmarshal(reasons, &item.PelicanReasons); err != nil {
+					return err
+				}
 			}
 			if started.Valid {
 				metrics.StartedAtMS = started.Int64
@@ -1263,6 +1292,14 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
 			VALUES ('detection', ?, ?)`, id, outcome); err != nil {
+			return err
+		}
+		if outcome == "success" {
+			if err := scheduleReviewReminder(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		if err := finishPelicanRun(ctx, tx, id, outcome); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE generation_jobs SET phase = 'finished' WHERE run_id = ?", id)

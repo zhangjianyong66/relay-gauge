@@ -128,6 +128,7 @@ class Option extends Element {
 
 async function routePage({
   initialRoutes = {}, initialKeyID = "key-id", failRead = false, rankingOverrides = {},
+  quality,
   sidebarStorage = new Map(), sidebarMobile = false,
 } = {}) {
   const document = new Element("document");
@@ -255,7 +256,8 @@ async function routePage({
           const groups = state.stations.flatMap(station => station.groups.filter(group => group.codex_routable)
             .map(group => ({ id: group.id, station_id: station.id, station: station.name,
               name: group.name, models: group.models })));
-          return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups });
+          const route_channels = quality && Object.fromEntries([...routes].map(([model, id]) => [model, [id]]));
+          return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups, route_channels });
         }
         case "/api/group-rankings": {
           const model = url.searchParams.get("model");
@@ -285,7 +287,17 @@ async function routePage({
           keyID = "";
           return Response.json({ ok: true });
         }
+        case "/api/codex/quality": {
+          assert.equal(options.method, "POST");
+          quality = { ...JSON.parse(options.body), needs_confirmation: false };
+          return Response.json(quality);
+        }
         case "/api/codex/routes": {
+          if (quality && !options.method) {
+            return Response.json({ quality, routes: [{ model: primaryModel, group_id: primaryGroup.id,
+              quality_status: quality.policy === "strict" ? "paused" : "fail", strict_paused: true,
+              channels: [{ group_id: primaryGroup.id, judgment: "fail", status: "available" }] }] });
+          }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
           mutations.push({ method: options.method, ...data });
@@ -824,6 +836,32 @@ test("available saved routes warn after a missing or failing manual review", asy
   await page.review(1, primaryGroup.id, primaryModel, "fail");
   assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
   assert.equal(page.row(primaryModel).retestButton.hidden, false);
+  assert.deepEqual(page.mutations, []);
+});
+
+test("升级预览严格模式影响，确认后暂停并可立即复测或修改路由", async () => {
+  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+    quality: { policy: "notify_only", needs_confirmation: true } });
+  await page.open();
+  const policy = page.node("route-quality-policy");
+  assert.equal(policy.value, "notify_only");
+  assert.match(page.node("route-quality-preview").textContent, /升级.*gpt-5/);
+  assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
+  policy.value = "strict";
+  policy.dispatchEvent(new Event("change"));
+  page.answerConfirmation(false);
+  page.node("route-quality-save").click();
+  assert.equal(page.requests.includes("/api/codex/quality"), false);
+  page.answerConfirmation(true);
+  page.node("route-quality-save").click();
+  await settle();
+  assert.equal(page.requests.filter(path => path === "/api/codex/quality").length, 1);
+  assert.match(page.row(primaryModel).status.textContent, /无过关渠道.*暂停/);
+  assert.doesNotMatch(page.row(primaryModel).status.textContent, /仍在转发/);
+  assert.equal(page.row(primaryModel).editButton.disabled, false);
+  page.row(primaryModel).retestButton.click();
+  await settle();
+  assert.equal(page.node("history-ranking-model").value, primaryModel);
   assert.deepEqual(page.mutations, []);
 });
 
