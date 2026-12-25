@@ -218,7 +218,7 @@ func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
-	for _, event := range []string{"tamper", "revoke", "disable", "switch"} {
+	for _, event := range []string{"tamper", "revoke", "disable", "switch", "unavailable", "rotate", "missing"} {
 		t.Run(event, func(t *testing.T) {
 			owner, peer, db := testNodePair(t)
 			first, second := releaseFixture(t, "first"), releaseFixture(t, "second")
@@ -253,6 +253,17 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			station := saved.(stationView)
+			groupID := station.Groups[0].ID
+			bindUnavailable := func() {
+				connection, err := owner.saveRelayConnection(relayConnection{Provider: "newapi", PanelURL: upstream.URL, BaseURL: upstream.URL, Name: "fixture", AccountID: "42", Session: []byte(`{}`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				hash := relayIdentity("one")
+				if _, err := db.Exec(`INSERT INTO relay_group_bindings(group_id,connection_id,remote_id,remote_hash,remote_key_id,stable_id) VALUES(?,?,'one',?,'one',1)`, groupID, connection.ID, hash[:]); err != nil {
+					t.Fatal(err)
+				}
+			}
 			work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "direct")
 			queued := insertReviewableWork(t, db, station.ID, station.Groups[1].ID, "direct")
 			if _, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710001"); err != nil {
@@ -270,6 +281,17 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 				releaseRequest(t, entry, releaseAction(second), 200)
 			}
 			switch event {
+			case "unavailable":
+				bindUnavailable()
+				_, err = db.Exec(`UPDATE relay_group_bindings SET unavailable=1 WHERE group_id=?`, groupID)
+			case "rotate":
+				sealed, sealErr := owner.encryptGroupKey(groupID, "rotated-fixture")
+				if sealErr != nil {
+					t.Fatal(sealErr)
+				}
+				_, err = db.Exec(`UPDATE station_group_secrets SET ciphertext=? WHERE group_id=?`, sealed, groupID)
+			case "missing":
+				_, err = db.Exec(`DELETE FROM station_group_secrets WHERE group_id=?`, groupID)
 			case "tamper":
 				path := filepath.Join(first.Directory, dubiaspackage.DetectorName)
 				if err := os.Chmod(path, 0600); err != nil {
@@ -285,6 +307,9 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 				releaseRequest(t, peer, `{"action":"revoke","version":"first"}`, 200)
 			case "disable":
 				releaseRequest(t, peer, `{"action":"disable"}`, 200)
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			close(release)
 			for _, id := range []int64{work, queued} {
@@ -309,6 +334,12 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 			want := int32(1)
 			if event == "switch" {
 				want = 3
+			} else if event == "unavailable" || event == "rotate" || event == "missing" {
+				want = 2
+				_, history := fingerprintHistoryAt(t, peer, work, "error")
+				if len(history.Questions) != 2 || history.Questions[1].Sent || history.Questions[1].Status != "target_invalid" {
+					t.Fatal("invalid target used for a subsequent question")
+				}
 			}
 			if calls.Load() != want {
 				t.Fatalf("%s: sent %d, want %d", event, calls.Load(), want)

@@ -95,29 +95,8 @@ func (s *store) validateFingerprintTask(task fingerprintTask) error {
 		return err
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		route, err := s.siteEgressNode(ctx, tx, task.StationID)
-		if err != nil {
-			return errors.New("模型指纹出站路线已失效。")
-		}
-		if route.auto != task.Route.auto || route.id != task.Route.id || route.version != task.Route.version {
-			return errors.New("模型指纹出站路线已变更。")
-		}
-		var valid bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
-			SELECT 1 FROM runs r
-			JOIN run_groups rg ON rg.run_id=r.id
-			JOIN stations s ON s.id=r.station_id
-			JOIN station_groups sg ON sg.id=rg.group_id AND sg.station_id=r.station_id
-			LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
-			WHERE r.id=? AND r.station_id=? AND r.status='success' AND r.html IS NOT NULL
-			AND sg.id=? AND sg.active=1 AND r.model=?
-			AND COALESCE(generation.base_url,s.base_url)=?
-		)`, task.WorkID, task.StationID, task.GroupID, task.Model, task.BaseURL).Scan(&valid)
-		if err != nil {
+		if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
 			return err
-		}
-		if !valid {
-			return errors.New("模型指纹采样目标已失效。")
 		}
 		if task.ID > 0 {
 			var cancelled, expired bool

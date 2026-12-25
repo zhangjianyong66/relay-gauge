@@ -130,6 +130,65 @@ func validFingerprintSubmissionID(value string) bool {
 	return err == nil
 }
 
+func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID int64, task *fingerprintTask, source *fingerprintRouteSnapshot) error {
+	var sealed []byte
+	var unavailable, relay bool
+	err := tx.QueryRowContext(ctx, `SELECT r.station_id,sg.id,r.model,
+		COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
+		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
+		IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
+		COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
+		COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,'')
+		FROM runs r JOIN run_groups rg ON rg.run_id=r.id
+		JOIN stations s ON s.id=r.station_id
+		JOIN station_groups sg ON sg.id=rg.group_id AND sg.station_id=r.station_id
+		JOIN station_group_secrets sgs ON sgs.group_id=sg.id
+		LEFT JOIN relay_group_bindings b ON b.group_id=sg.id
+		LEFT JOIN relay_group_quotes q ON q.group_id=sg.id
+		LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
+		LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
+		LEFT JOIN run_request_details rd ON rd.run_id=r.id
+		WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL AND sg.active=1 FOR UPDATE`, workID).
+		Scan(&task.StationID, &task.GroupID, &task.Model, &task.BaseURL, &sealed,
+			&unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt, &source.Mode, &source.Name, &source.NodeName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return validationError("作品不存在、尚不可评审或原分组已不可用。")
+	}
+	if err != nil {
+		return err
+	}
+	if unavailable {
+		return errRelayGroupUnavailable
+	}
+	if err := validateGPTModel(task.Model); err != nil {
+		return err
+	}
+	task.APIKey, err = s.decryptGroupKey(task.GroupID, sealed)
+	if err != nil {
+		return err
+	}
+	task.WorkID = workID
+	task.Relay = relay
+	task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *store) recheckFingerprintTarget(ctx context.Context, tx *sql.Tx, task fingerprintTask) error {
+	var current fingerprintTask
+	if err := s.loadFingerprintTarget(ctx, tx, task.WorkID, &current, &fingerprintRouteSnapshot{}); err != nil {
+		return err
+	}
+	if current.StationID != task.StationID || current.GroupID != task.GroupID || current.Model != task.Model ||
+		current.BaseURL != task.BaseURL || current.Relay != task.Relay || current.APIKey != task.APIKey ||
+		current.Route.auto != task.Route.auto || current.Route.id != task.Route.id || current.Route.version != task.Route.version {
+		return validationError("模型指纹采样目标已失效。")
+	}
+	return nil
+}
+
 func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, error) {
 	if workID <= 0 || !validFingerprintSubmissionID(submissionID) {
 		return 0, validationError("作品或提交编号无效。")
@@ -170,37 +229,8 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		task.Package.Candidates = slices.Clone(task.Package.Candidates)
 		task.Package.Metadata = slices.Clone(task.Package.Metadata)
 
-		var sealed []byte
-		var unavailable, relay bool
-		var sourceMode, sourceProxy, sourceNode string
-		err = tx.QueryRowContext(ctx, `SELECT r.station_id,sg.id,r.model,
-			COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
-			COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
-			IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
-			COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
-			COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,'')
-			FROM runs r JOIN run_groups rg ON rg.run_id=r.id
-			JOIN stations s ON s.id=r.station_id
-			JOIN station_groups sg ON sg.id=rg.group_id AND sg.station_id=r.station_id
-			JOIN station_group_secrets sgs ON sgs.group_id=sg.id
-			LEFT JOIN relay_group_bindings b ON b.group_id=sg.id
-			LEFT JOIN relay_group_quotes q ON q.group_id=sg.id
-			LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
-			LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
-			LEFT JOIN run_request_details rd ON rd.run_id=r.id
-			WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL AND sg.active=1 FOR UPDATE`, workID).
-			Scan(&task.StationID, &task.GroupID, &task.Model, &task.BaseURL, &sealed,
-				&unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt, &sourceMode, &sourceProxy, &sourceNode)
-		if errors.Is(err, sql.ErrNoRows) {
-			return validationError("作品不存在、尚不可评审或原分组已不可用。")
-		}
-		if err != nil {
-			return err
-		}
-		if unavailable {
-			return errRelayGroupUnavailable
-		}
-		if err := validateGPTModel(task.Model); err != nil {
+		var sourceRoute fingerprintRouteSnapshot
+		if err := s.loadFingerprintTarget(ctx, tx, workID, &task, &sourceRoute); err != nil {
 			return err
 		}
 		var occupied bool
@@ -214,20 +244,9 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		if occupied {
 			return errGroupRunActive
 		}
-		task.APIKey, err = s.decryptGroupKey(task.GroupID, sealed)
-		if err != nil {
-			return err
-		}
-		task.WorkID = workID
-		task.Relay = relay
 		task.Total = fingerprintTotalTimeout
 		task.Idle = fingerprintIdleTimeout
-		task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
-		if err != nil {
-			return err
-		}
 		samplingRoute := fingerprintRouteSnapshot{Mode: task.Route.mode(), NodeName: s.nodeID, NodeID: task.Route.id, Name: task.Route.name, Version: task.Route.version}
-		sourceRoute := fingerprintRouteSnapshot{Mode: sourceMode, Name: sourceProxy, NodeName: sourceNode}
 		sourceJSON, err := json.Marshal(sourceRoute)
 		if err != nil {
 			return err
@@ -520,6 +539,9 @@ func (s *store) authorizeFingerprintSend(runContext context.Context, task finger
 		}
 		if expired {
 			return context.DeadlineExceeded
+		}
+		if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
+			return err
 		}
 		var result fingerprintResult
 		if len(previous) != 0 {
