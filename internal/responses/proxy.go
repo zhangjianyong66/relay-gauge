@@ -809,8 +809,10 @@ func codexRecordPhase(record RequestRecord) string {
 
 func relayFailureReason(err error) string {
 	switch {
-	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
-		return err.Error()
+	case errors.Is(err, relaytransport.ErrNoRoute):
+		return relaytransport.ErrNoRoute.Error()
+	case errors.Is(err, relaytransport.ErrProxyUnavailable):
+		return relaytransport.ErrProxyUnavailable.Error()
 	case errors.Is(err, ErrUnauthorized):
 		return ErrUnauthorized.Error()
 	case errors.Is(err, ErrUnconfigured):
@@ -826,10 +828,14 @@ func relayFailureReason(err error) string {
 
 func writeRelayLookupError(w http.ResponseWriter, err error, model string) {
 	switch {
+	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
+		code := "egress_unavailable"
+		if errors.Is(err, ErrUnavailable) {
+			code = "relay_unavailable"
+		}
+		relayError(w, http.StatusServiceUnavailable, code, relayFailureReason(err))
 	case errors.Is(err, ErrUnavailable):
 		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "模型 "+model+" 配置的中转分组不可用或不支持该模型。")
-	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
-		relayError(w, 503, "egress_unavailable", err.Error())
 	case errors.Is(err, ErrUnauthorized):
 		rejectResponsesKey(w)
 	case errors.Is(err, ErrUnconfigured):
