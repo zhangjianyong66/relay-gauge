@@ -14,8 +14,11 @@ func (s *store) processAutoPelican(now time.Time) error {
 			return err
 		}
 		settings, err := lockAutoPelican(ctx, tx)
-		if err != nil || !settings.Enabled || settings.Mode == autoPelicanModeCombined {
+		if err != nil || !settings.Enabled {
 			return err
+		}
+		if settings.Mode == autoPelicanModeCombined {
+			return expireIdlePelicanDemands(ctx, tx)
 		}
 		var targets []detectionTarget
 		if settings.Mode == autoPelicanModeRequests {
@@ -74,19 +77,20 @@ func (s *store) processAutoPelican(now time.Time) error {
 }
 
 func (s *store) drainAutoPelican() error {
-	var targets []pelicanDemand
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		targets, err = pendingPelicanDemands(ctx, tx, true)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	for _, target := range targets {
-		_, err := s.enqueueGenerationRuns([]RunTarget{{StationID: target.StationID, GroupID: target.GroupID}}, target.Model, target.id)
+	for {
+		var targets []pelicanDemand
+		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			targets, err = pendingPelicanDemands(ctx, tx, true)
+			return err
+		})
+		if err != nil || len(targets) == 0 {
+			return err
+		}
+		target := targets[0]
+		_, err = s.enqueueGenerationRuns([]RunTarget{{StationID: target.StationID, GroupID: target.GroupID}}, target.Model, target.id)
 		if errors.Is(err, errGroupRunActive) {
-			continue
+			return nil
 		}
 		var invalid validationError
 		if errors.As(err, &invalid) || errors.Is(err, errRelayGroupUnavailable) {
@@ -94,9 +98,7 @@ func (s *store) drainAutoPelican() error {
 				if err := lockGenerationScheduler(ctx, tx); err != nil {
 					return err
 				}
-				_, err := tx.ExecContext(ctx, `DELETE a,d FROM auto_pelican_targets a
-					LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.id=? AND a.run_id IS NULL`, target.id)
-				return err
+				return discardPelicanDemand(ctx, tx, target.id)
 			}); err != nil {
 				return err
 			}
@@ -106,7 +108,6 @@ func (s *store) drainAutoPelican() error {
 			return err
 		}
 	}
-	return nil
 }
 
 func cancelQueuedAutoPelican(ctx context.Context, tx *sql.Tx) error {

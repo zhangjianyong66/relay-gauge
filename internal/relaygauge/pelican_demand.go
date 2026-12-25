@@ -74,19 +74,103 @@ func mergePelicanDemand(ctx context.Context, tx *sql.Tx, target detectionTarget,
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO pelican_demand_details(target_id,reasons,run_id) VALUES(?,?,?)
-		ON DUPLICATE KEY UPDATE reasons=?,last_used_at=CURRENT_TIMESTAMP(3)`, id, string(encoded), runID, string(encoded))
+		ON DUPLICATE KEY UPDATE reasons=?,last_used_at=IF(?='recovery',last_used_at,CURRENT_TIMESTAMP(3))`,
+		id, string(encoded), runID, string(encoded), reason)
 	return err
 }
 
 const pelicanSlotAvailableSQL = `NOT EXISTS(SELECT 1 FROM generation_jobs WHERE phase='queued')
 	AND (SELECT COUNT(*) FROM generation_jobs WHERE phase='running') < ?`
 
-func eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64) (bool, error) {
-	var eligible bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets a WHERE a.id=? AND a.run_id IS NULL
-		AND `+pelicanBackoffElapsedSQL+`)
-		AND `+pelicanSlotAvailableSQL, id, workerCount).Scan(&eligible)
-	return eligible, err
+const pelicanDemandOrderSQL = ` ORDER BY GREATEST(1,
+	CASE WHEN JSON_CONTAINS(d.reasons,'"first"') OR JSON_CONTAINS(d.reasons,'"expired"') THEN 1
+		WHEN JSON_CONTAINS(d.reasons,'"count"') THEN 2
+		WHEN JSON_CONTAINS(d.reasons,'"recovery"') THEN 3 ELSE 2 END
+	- (GREATEST(0, COALESCE(TIMESTAMPDIFF(MINUTE,d.created_at,CURRENT_TIMESTAMP(3)),0)) DIV 10)), a.id`
+
+func discardPelicanDemand(ctx context.Context, tx *sql.Tx, id int64) error {
+	_, err := tx.ExecContext(ctx, `DELETE a,d FROM auto_pelican_targets a
+		LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.id=? AND a.run_id IS NULL`, id)
+	return err
+}
+
+func checkPelicanRelayModel(ctx context.Context, tx *sql.Tx, groupID int64, model string) error {
+	var cached []byte
+	err := tx.QueryRowContext(ctx, "SELECT m.models_json "+codexGroupSourceSQL+" AND g.id=? FOR UPDATE", groupID).Scan(&cached)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errRelayGroupUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	models, err := codexGroupModels(cached)
+	if err != nil || !slices.Contains(models, model) {
+		return errRelayGroupUnavailable
+	}
+	return nil
+}
+
+func expireIdlePelicanDemands(ctx context.Context, tx *sql.Tx) error {
+	const idle = `auto_pelican_targets a JOIN pelican_demand_details d ON d.target_id=a.id
+		WHERE a.run_id IS NULL AND d.last_used_at < CURRENT_TIMESTAMP(3) - INTERVAL 30 MINUTE`
+	if _, err := tx.ExecContext(ctx, `DELETE a,d FROM `+idle+` AND NOT JSON_CONTAINS(d.reasons,'"recovery"')`); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE auto_pelican_targets a JOIN pelican_demand_details d ON d.target_id=a.id
+		SET d.reasons=JSON_ARRAY('recovery') WHERE a.run_id IS NULL AND JSON_LENGTH(d.reasons)>1
+		AND d.last_used_at < CURRENT_TIMESTAMP(3) - INTERVAL 30 MINUTE AND JSON_CONTAINS(d.reasons,'"recovery"')`)
+	return err
+}
+
+func eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64, settings autoPelicanSettings) (bool, error) {
+	if !settings.Enabled {
+		return false, cancelQueuedAutoPelican(ctx, tx)
+	}
+	var routes []byte
+	if settings.Mode == autoPelicanModeCombined {
+		if err := expireIdlePelicanDemands(ctx, tx); err != nil {
+			return false, err
+		}
+		var err error
+		routes, err = lockCodexModelRoutes(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+	}
+	ready, err := pendingPelicanDemands(ctx, tx, true)
+	if err != nil || len(ready) == 0 || ready[0].id != id {
+		return false, err
+	}
+	if settings.Mode != autoPelicanModeCombined {
+		return true, nil
+	}
+	demand := ready[0]
+	channels, err := loadCodexRouteChannels(ctx, tx, routes)
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(channels[demand.Model], demand.GroupID) {
+		return false, discardPelicanDemand(ctx, tx, id)
+	}
+	due, err := pelicanTriggerReasons(ctx, tx, demand.detectionTarget, settings)
+	if err != nil {
+		return false, err
+	}
+	reasons := slices.DeleteFunc(demand.Reasons, func(reason string) bool {
+		return reason != "recovery" && !slices.Contains(due, reason)
+	})
+	if len(reasons) == 0 {
+		return false, discardPelicanDemand(ctx, tx, id)
+	}
+	if len(reasons) != len(demand.Reasons) {
+		encoded, err := json.Marshal(reasons)
+		if err != nil {
+			return false, err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE pelican_demand_details SET reasons=? WHERE target_id=?", encoded, id)
+		return false, err
+	}
+	return true, nil
 }
 
 func pendingPelicanDemands(ctx context.Context, tx *sql.Tx, readyOnly bool) ([]pelicanDemand, error) {
@@ -99,7 +183,11 @@ func pendingPelicanDemands(ctx context.Context, tx *sql.Tx, readyOnly bool) ([]p
 			AND ` + pelicanBackoffElapsedSQL + ` AND ` + pelicanSlotAvailableSQL
 		args = append(args, workerCount)
 	}
-	rows, err := tx.QueryContext(ctx, query+" ORDER BY a.id", args...)
+	query += pelicanDemandOrderSQL
+	if readyOnly {
+		query += " LIMIT 1"
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -30,7 +30,9 @@ func pelicanTestTarget(t *testing.T, entry *store, generate http.HandlerFunc) de
 		t.Fatal(err)
 	}
 	station := saved.(stationView)
-	return detectionTarget{StationID: station.ID, GroupID: station.Groups[0].ID, Model: "gpt-5"}
+	target := detectionTarget{StationID: station.ID, GroupID: station.Groups[0].ID, Model: "gpt-5"}
+	setPelicanTestRoutes(t, entry, target)
+	return target
 }
 
 func pelicanBusinessRequest(entry *store, target detectionTarget, cli bool, respond func() int) int {

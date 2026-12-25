@@ -658,6 +658,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	var autoRetries int
 	var autoGeneration uint64
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var combined bool
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
@@ -666,12 +667,13 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			if err != nil {
 				return err
 			}
-			eligible, err := eligiblePelicanDemand(ctx, tx, automaticID)
-			if err != nil || !settings.Enabled || !eligible {
+			eligible, err := eligiblePelicanDemand(ctx, tx, automaticID, settings)
+			if err != nil || !eligible {
 				return err
 			}
 			autoRetries = settings.RetryCount
 			autoGeneration = settings.Generation
+			combined = settings.Mode == autoPelicanModeCombined
 		}
 		conditions := make([]string, 0, len(uniqueTargets))
 		arguments := make([]any, 0, len(uniqueTargets)*2)
@@ -769,6 +771,11 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			group := found[target]
 			if group.unavailable {
 				return errRelayGroupUnavailable
+			}
+			if combined && group.relay {
+				if err := checkPelicanRelayModel(ctx, tx, group.groupID, detectionModel); err != nil {
+					return err
+				}
 			}
 			if detectionModel != "" {
 				group.model = detectionModel
