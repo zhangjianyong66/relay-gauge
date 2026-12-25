@@ -17,16 +17,17 @@ type responsesRoute struct {
 }
 
 type responsesRouteGroup struct {
-	GroupID      int64  `json:"group_id"`
-	Position     int    `json:"position"`
-	StationID    int64  `json:"station_id"`
-	StationName  string `json:"station_name"`
-	GroupName    string `json:"group_name"`
-	Status       string `json:"status"`
-	Judgment     string `json:"judgment,omitempty"`
-	judgedRunID  int64
-	FreezeReason string `json:"freeze_reason,omitempty"`
-	FrozenUntil  string `json:"frozen_until,omitempty"`
+	GroupID       int64  `json:"group_id"`
+	Position      int    `json:"position"`
+	StationID     int64  `json:"station_id"`
+	StationName   string `json:"station_name"`
+	GroupName     string `json:"group_name"`
+	Status        string `json:"status"`
+	Judgment      string `json:"judgment,omitempty"`
+	OverrideUntil string `json:"override_until,omitempty"`
+	judgedRunID   int64
+	FreezeReason  string `json:"freeze_reason,omitempty"`
+	FrozenUntil   string `json:"frozen_until,omitempty"`
 }
 
 func (s *store) listResponsesRoutes() ([]responsesRoute, error) {

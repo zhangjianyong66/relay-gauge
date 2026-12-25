@@ -108,6 +108,7 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 	}
 	if mode == "accept" {
 		checkLocalModelCatalog(t, db, key, client, bench.baseURL)
+		t.Run("QualityOverride", checkQualityOverrideBrowser)
 	}
 }
 

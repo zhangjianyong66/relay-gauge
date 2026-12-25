@@ -709,6 +709,8 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.RouteSwitched = routePosition > 1
 		if status == "unreviewed" && quality.Policy == qualityStrict {
 			upstream.RouteReason = "历史渠道未评审，请尽快复测并评审"
+		} else if status == "override" {
+			upstream.RouteReason = "人工评审不过关，按管理员临时放行转发"
 		} else if upstream.RouteSwitched {
 			upstream.RouteReason = "前序渠道临时冻结或不可用"
 			for _, earlier := range candidates[:routePosition-1] {

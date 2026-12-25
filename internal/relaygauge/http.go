@@ -135,6 +135,9 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/quality":
 		h.codexQuality(w, r)
 		return
+	case "/api/codex/quality/override":
+		h.codexQualityOverride(w, r)
+		return
 	}
 
 	switch r.Method {
