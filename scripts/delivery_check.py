@@ -1,6 +1,7 @@
 """只读核对父子工单、PR、合并提交 CI 与交付证据。"""
 
 import argparse
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -8,12 +9,31 @@ import sys
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from issue_check import VerificationError, check_issues, print_report, read_api
+from issue_check import VerificationError, check_issues, list_rows, print_report, read_api
 
 
 ROOT = "repos/{owner}/{repo}"
 REQUIRED = ("Security checks", "Quick checks", "Full suite with isolated MySQL",
             "Browser acceptance with isolated MySQL")
+
+
+@dataclass
+class AuditResult:
+    blockers: list[str] = field(default_factory=list)
+    pending: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def report(self, phase):
+        for reason in self.blockers:
+            print(f"阻塞：{reason}")
+        for reason in self.pending:
+            print(f"待人工确认：{reason}")
+        if self.errors:
+            raise VerificationError("；".join(self.errors))
+        if self.blockers or self.pending:
+            return 1
+        print("关单后复核通过" if phase == "after" else "关单前检查通过")
+        return 0
 
 
 def sha(value):
@@ -70,7 +90,7 @@ def numbers(values):
     return "、".join(f"#{number}" for number in sorted(values)) or "无"
 
 
-def check_scope(pr, issues, blockers, pending):
+def check_scope(pr, issues, result):
     parent = issues[0]
     body = VisibleBody(pr.get("body_html"), parent.repository)
     declared = set()
@@ -83,57 +103,60 @@ def check_scope(pr, issues, blockers, pending):
             if re.fullmatch(r"#[1-9][0-9]{0,15}", reference):
                 declared.add(int(reference[1:]))
             else:
-                pending.append("PR 声明无法完整识别，请逐项使用 Refs #编号")
+                result.pending.append("PR 声明无法完整识别，请逐项使用 Refs #编号")
                 break
     local = {issue.number for issue in issues if issue.repository == parent.repository}
     print(f"PR 声明：{numbers(declared)}；未声明：{numbers(local - declared)}")
     if parent.number not in declared:
-        blockers.append("PR 未声明父工单")
+        result.blockers.append("PR 未声明父工单")
+    undeclared = local - declared - {parent.number}
+    if undeclared:
+        result.pending.append(f"未声明子工单归属：{numbers(undeclared)}")
     if declared - local:
-        pending.append(f"声明超出父子范围：{numbers(declared - local)}")
+        result.pending.append(f"声明超出父子范围：{numbers(declared - local)}")
     return declared & local
 
 
-def check_phase(args, issues, scope, blockers, pending):
+def check_phase(args, issues, scope, result):
     closing = (args.closing or args.parent) if args.phase == "before" else None
     print(f"关单前：#{closing}" if closing else "关单后：复核全部工单")
     if closing and closing not in scope:
-        blockers.append(f"PR 未声明待关工单 #{closing} 或不在父子范围")
+        result.blockers.append(f"PR 未声明待关工单 #{closing} 或不在父子范围")
     for issue in issues:
         if issue.repository != issues[0].repository:
-            pending.append(f"跨仓库工单 {issue.repository}#{issue.number} 需单独核对")
+            result.pending.append(f"跨仓库工单 {issue.repository}#{issue.number} 需单独核对")
             continue
         current = issue.number == closing
         if closing and closing != args.parent and not current and issue.state == "open":
             continue
         if not issue.has_checklist:
-            pending.append(f"#{issue.number} 无清单")
+            result.pending.append(f"#{issue.number} 无清单")
         elif not issue.complete:
-            blockers.append(f"#{issue.number} 清单未完成")
+            result.blockers.append(f"#{issue.number} 清单未完成")
         if issue.state == "closed":
             if issue.state_reason == "completed":
                 continue
         elif current:
             continue
-        blockers.append(f"#{issue.number} 未以完成状态关闭")
+        result.blockers.append(f"#{issue.number} 未以完成状态关闭")
 
 
-def check_pr(pr, args, repository, blockers):
+def check_pr(pr, args, repository, result):
     if (not isinstance(pr, dict) or pr.get("number") != args.pr or type(pr.get("merged")) is not bool
             or pr.get("state") not in ("open", "closed") or type(pr.get("draft")) is not bool
             or not isinstance(pr.get("base"), dict) or not isinstance(pr["base"].get("repo"), dict)):
         raise VerificationError("PR 编号或字段异常")
     base = pr["base"]
     if base["repo"].get("full_name") != repository:
-        blockers.append("目标仓库不符")
+        result.blockers.append("目标仓库不符")
     if base.get("ref") != args.branch:
-        blockers.append("目标分支不符")
+        result.blockers.append("目标分支不符")
     if not pr["merged"]:
         state = "草稿" if pr["draft"] else "已提交" if pr["state"] == "open" else "已关闭"
-        blockers.append(f"PR #{args.pr} {state}，未合并")
+        result.blockers.append(f"PR #{args.pr} {state}，未合并")
     elif pr["state"] != "closed" or pr["draft"] or not sha(pr.get("merge_commit_sha")):
         raise VerificationError("PR 合并提交或状态异常")
-    elif not blockers:
+    elif not result.blockers:
         return pr["merge_commit_sha"]
 
 
@@ -162,21 +185,32 @@ def run_path(run, repository, branch, commit):
     return f"actions/runs/{run['id']}/attempts/{run['run_attempt']}"
 
 
+OUTCOMES = {"missing": "未运行", "in_progress": "运行中", "waiting": "等待", "unknown": "未知",
+            "success": "成功", "failure": "失败", "cancelled": "取消", "skipped": "跳过",
+            "timed_out": "超时", "action_required": "需操作", "neutral": "中性"}
+
+
 def outcome(item):
     if item is None:
-        return "未运行"
+        return "missing"
     if item.get("status") != "completed":
         if item.get("status") == "in_progress":
-            return "运行中"
-        return "等待" if item.get("status") in ("pending", "queued", "requested", "waiting") else "未知"
+            return "in_progress"
+        return "waiting" if item.get("status") in ("pending", "queued", "requested", "waiting") else "unknown"
     result = item.get("conclusion")
-    if not isinstance(result, str):
-        return "未知"
-    return {"success": "成功", "failure": "失败", "cancelled": "取消", "skipped": "跳过",
-            "timed_out": "超时", "action_required": "需操作", "neutral": "中性"}.get(result, "未知")
+    return result if isinstance(result, str) and result in OUTCOMES else "unknown"
 
 
-def check_jobs(run, path, blockers):
+def require_success(label, item, result):
+    status = outcome(item)
+    message = f"{label}：{OUTCOMES[status]}"
+    if status == "success":
+        print(message)
+    else:
+        result.blockers.append(message)
+
+
+def check_jobs(run, path, result):
     jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs")
     for job in jobs:
         if (job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
@@ -187,14 +221,18 @@ def check_jobs(run, path, blockers):
         matches = [job for job in jobs if job.get("name") == name]
         if len(matches) > 1:
             raise VerificationError(f"{name} 重复")
-        result = outcome(matches[0] if matches else None)
-        if result == "成功":
-            print(f"{name}：成功")
-        else:
-            blockers.append(f"{name}：{result}")
+        require_success(name, matches[0] if matches else None, result)
 
 
-def check_ci(repository, branch, merge, blockers):
+def contains_merge(merge, commit):
+    comparison = read_api(f"{ROOT}/compare/{merge}...{commit}?per_page=1")
+    return (isinstance(comparison, dict) and comparison.get("status") == "ahead"
+            and isinstance(comparison.get("base_commit"), dict) and comparison["base_commit"].get("sha") == merge
+            and isinstance(comparison.get("merge_base_commit"), dict)
+            and comparison["merge_base_commit"].get("sha") == merge)
+
+
+def check_ci(repository, branch, merge, merged_at, result):
     print(f"已合并：{merge}")
     ref = quote(branch, safe="")
     target = read_api(f"{ROOT}/branches/{ref}")
@@ -210,37 +248,34 @@ def check_ci(repository, branch, merge, blockers):
     if run is not None:
         path = run_path(run, repository, branch, merge)
         print(f"CI：https://github.com/{repository}/{path}")
-    if outcome(run) != "成功":
-        blockers.append(f"合并提交 CI：{outcome(run)}")
-    else:
-        print("合并提交 CI：成功")
+    require_success("合并提交 CI", run, result)
     if run is not None:
-        check_jobs(run, path, blockers)
-    if tip == merge:
-        return
-    comparison = read_api(f"{ROOT}/compare/{merge}...{tip}?per_page=1")
-    contains = (isinstance(comparison, dict) and comparison.get("status") == "ahead"
-                and isinstance(comparison.get("base_commit"), dict) and comparison["base_commit"].get("sha") == merge
-                and isinstance(comparison.get("merge_base_commit"), dict)
-                and comparison["merge_base_commit"].get("sha") == merge)
-    if not contains:
-        blockers.append("无法证明目标分支包含合并提交")
-    relation = "包含合并提交" if contains else "未证实包含合并提交"
-    print(f"替代候选：{tip} {relation}，不能替代原提交 CI")
-    candidates = pages(f"{runs_url}&head_sha={tip}&per_page=100", "workflow_runs")
-    if not candidates:
-        print("分支最新提交 CI：未运行")
+        check_jobs(run, path, result)
+    if not isinstance(merged_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", merged_at):
+        raise VerificationError("缺少有效合并时间")
+    relations = {tip: tip == merge or contains_merge(merge, tip)}
+    if not relations[tip]:
+        result.blockers.append("无法证明目标分支包含合并提交")
+    candidates = pages(f"{runs_url}&created={quote('>=' + merged_at)}&per_page=100", "workflow_runs")
+    seen = set()
     for candidate in candidates:
-        path = run_path(candidate, repository, branch, tip)
-        print(f"分支最新提交 CI：{outcome(candidate)} https://github.com/{repository}/{path}")
-
-
-def list_rows(endpoint, label):
-    result = read_api(endpoint, "--paginate", "--slurp")
-    if (not isinstance(result, list) or not result
-            or any(not isinstance(page, list) or (not page and len(result) > 1) for page in result)):
-        raise VerificationError(f"{label} 分页格式异常")
-    return [row for page in result for row in page]
+        commit = candidate.get("head_sha")
+        if not sha(commit):
+            raise VerificationError("候选运行提交异常")
+        path = run_path(candidate, repository, branch, commit)
+        if candidate["id"] in seen:
+            raise VerificationError("候选运行重复")
+        seen.add(candidate["id"])
+        if commit == merge:
+            continue
+        if commit not in relations:
+            relations[commit] = contains_merge(merge, commit)
+        relation = "包含合并提交" if relations[commit] else "未证实包含合并提交"
+        print(f"替代候选：{commit} {relation}，不能替代原提交 CI")
+        label = "分支最新提交" if commit == tip else "后续提交"
+        print(f"{label} CI：{OUTCOMES[outcome(candidate)]} https://github.com/{repository}/{path}")
+    if tip != merge and not any(candidate["head_sha"] == tip for candidate in candidates):
+        print(f"分支最新提交 CI：未运行 {tip}")
 
 
 def pr_commits(pr):
@@ -252,100 +287,101 @@ def pr_commits(pr):
     return {pr["merge_commit_sha"], *(row["sha"] for row in rows)}
 
 
-def check_explanation(issue, text, pending):
+UNRESOLVED = re.compile(
+    r"(?:未|没有|不)(?:全部|能|完全|能全部)?(?:通过|完成|成功|验证|验收|测试|运行|执行|结束|成立|属实)"
+    r"|待(?:确认|验收|验证|测试|复核|人工|上线|办|执行|补充|处理)|仍需|尚需|未解决|阻塞|撤销|撤回|作废|否定"
+    r"|不认可|(?:结论|结果|验收|记录|证据)(?:已)?(?:无效|有误|错误|失效)"
+    r"|(?:已|被)(?:取消|跳过)|(?:取消|跳过)(?!、|和|用例|场景|状态)"
+    r"|等待|预计|[?？]|失败(?!即停|用例|场景|回滚)|\b(?:failed|pending|blocked|skipped)\b", re.IGNORECASE)
+
+
+def check_explanation(issue, text, result):
     number = issue.number
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     summary = any(len(line) >= 6 and not re.match(
         r"(?:合并提交|相关提交|主要提交|验证|测试|回归|验收|人工|CI|PR|\d{4}-|https?://)", line) for line in lines)
     if not summary:
-        pending.append(f"#{number} 缺少改动摘要")
+        result.pending.append(f"#{number} 缺少改动摘要")
     verified = re.search(r"(?:测试|回归|检查|实测|复验|验收|affected|full|race|accept|\bCI)"
                          r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?![?？])", text, re.IGNORECASE)
-    unresolved = re.search(r"(?:未|没有|不)(?:全部|能|完全|能全部)?(?:通过|完成|成功|验证|验收|测试|运行|结束)"
-                           r"|待(?:确认|验收|验证|测试|复核|人工|上线|办)|仍需|尚需|未解决|阻塞|取消了验证"
-                           r"|等待|被跳过|预计通过|[?？]|失败(?!即停|用例|场景|回滚)|\b(?:failed|pending|blocked)\b",
-                           text, re.IGNORECASE)
-    if not verified or unresolved:
-        pending.append(f"#{number} 验证说明缺失、未通过或存在待办")
+    if not verified or UNRESOLVED.search(text):
+        result.pending.append(f"#{number} 验证说明缺失、未通过或存在待办")
     requirements = VisibleBody(issue.body_html, issue.repository).text
     if re.search(r"(?:人工|手动)验收", text + "\n" + requirements):
         print(f"人工验收：#{number} 仅核对记录，不代替人工判断")
         if not re.search(r"(?:人工|手动)验收[：: ]*已?(?:通过|完成|不适用)", text):
-            pending.append(f"#{number} 人工验收未确认")
+            result.pending.append(f"#{number} 人工验收未确认")
 
 
-def check_record(issue, commits, pending):
+def check_record(issue, commits, result):
     repository, number = issue.repository, issue.number
     endpoint = f"{ROOT}/issues/{number}/comments?per_page=100"
     seen = set()
-    records = []
+    record = correction = None
     for comment in list_rows(endpoint, f"#{number} 评论"):
         if (not isinstance(comment, dict) or not positive(comment.get("id")) or comment["id"] in seen
                 or comment.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{number}"):
             raise VerificationError(f"#{number} 评论来源或编号异常")
         seen.add(comment["id"])
-        if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR"):
-            records.append(comment)
+        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            continue
+        body = VisibleBody(comment.get("body_html"), repository)
+        if body.commits or re.search(r"(?:交付|改动|变更|提交|验证|测试|验收)[：:]", body.text):
+            record = comment["id"], body
+            correction = None
+        elif UNRESOLVED.search(body.text):
+            correction = comment["id"]
     if type(issue.comment_count) is not int or issue.comment_count != len(seen):
         raise VerificationError(f"#{number} 评论数量不符")
-    if not records:
-        pending.append(f"#{number} 缺少可信交付记录")
+    if not record:
+        result.pending.append(f"#{number} 缺少可信交付记录")
         return
-    record = records[-1]
-    body = VisibleBody(record.get("body_html"), repository)
-    print(f"交付评论：https://github.com/{repository}/issues/{number}#issuecomment-{record['id']}")
+    record_id, body = record
+    permalink = f"https://github.com/{repository}/issues/{number}#issuecomment-"
+    print(f"交付评论：{permalink}{record_id}")
+    if correction:
+        result.pending.append(f"#{number} 交付后有否定或待办：{permalink}{correction}")
     links = body.commits & commits
     if not links:
-        pending.append(f"#{number} 缺少本次交付的永久提交链接")
+        result.pending.append(f"#{number} 缺少本次交付的永久提交链接")
     for commit in sorted(links):
         print(f"  https://github.com/{repository}/commit/{commit}")
-    check_explanation(issue, body.text, pending)
+    check_explanation(issue, body.text, result)
 
 
 def audit(args):
     issues = check_issues(args.parent)
     print_report(issues)
-    blockers = []
-    pending = []
-    errors = []
+    result = AuditResult()
     repository = issues[0].repository
     print(f"PR #{args.pr} 预期目标：{repository}:{args.branch}")
     pr = read_api(f"{ROOT}/pulls/{args.pr}")
-    merge = check_pr(pr, args, repository, blockers)
-    scope = check_scope(pr, issues, blockers, pending)
-    check_phase(args, issues, scope, blockers, pending)
+    merge = check_pr(pr, args, repository, result)
+    scope = check_scope(pr, issues, result)
+    check_phase(args, issues, scope, result)
     if args.closing and args.closing != args.parent:
         print(f"本次仅检查 #{args.closing} 的交付记录，不代表父单可关闭")
         scope &= {args.closing}
     if not pr["merged"]:
-        pending.append("合并后再核对 CI 与交付记录")
+        result.pending.append("合并后再核对 CI 与交付记录")
     if merge:
         print(f"永久链接：https://github.com/{repository}/commit/{merge}")
         try:
-            check_ci(repository, args.branch, merge, blockers)
+            check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
         except VerificationError as error:
-            errors.append(f"CI：{error}")
+            result.errors.append(f"CI：{error}")
         try:
             commits = pr_commits(pr)
         except VerificationError as error:
-            errors.append(f"PR 提交：{error}")
+            result.errors.append(f"PR 提交：{error}")
         else:
             for issue in issues:
                 if issue.repository == repository and issue.number in scope:
                     try:
-                        check_record(issue, commits, pending)
+                        check_record(issue, commits, result)
                     except VerificationError as error:
-                        errors.append(f"交付评论 #{issue.number}：{error}")
-    for reason in blockers:
-        print(f"阻塞：{reason}")
-    for reason in pending:
-        print(f"待人工确认：{reason}")
-    if errors:
-        raise VerificationError("；".join(errors))
-    if blockers or pending:
-        return 1
-    print("关单后复核通过" if args.phase == "after" else "关单前检查通过")
-    return 0
+                        result.errors.append(f"交付评论 #{issue.number}：{error}")
+    return result.report(args.phase)
 
 
 if __name__ == "__main__":

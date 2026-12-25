@@ -1,43 +1,17 @@
 """只通过临时 gh 和合成的 GitHub REST 数据运行工单检查。"""
 
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 
-SCRIPT = Path(__file__).resolve().with_name("issue_check.py")
-sys.path.insert(0, str(SCRIPT.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gh_fixture import GitHubFixture
 from issue_check import VerificationError, check_issues
 
-
-FAKE_GH = '''
-import json
-from pathlib import Path
-import sys
-
-args = sys.argv[1:]
-prefix = ["api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
-root = "repos/{owner}/{repo}/issues/256"
-data = json.loads(Path(__file__).with_name("fixtures.json").read_text())
-if args == prefix + [root]:
-    result = data["parent"]
-elif args == prefix + [root + "/sub_issues?per_page=100", "--paginate", "--slurp"]:
-    result = data["pages"]
-else:
-    sys.exit("unexpected request")
-if result == "denied":
-    print("private-response", file=sys.stdout)
-    sys.exit("HTTP 403 private-diagnostic")
-if result == "truncated":
-    print("[[")
-    sys.exit(0)
-print(json.dumps(result))
-'''
+SCRIPT = Path(__file__).resolve().with_name("issue_check.py")
 
 
 def task(label, checked=False):
@@ -51,29 +25,19 @@ def issue(number, body_html, state="closed"):
             "repository_url": "https://api.github.com/repos/example/project"}
 
 
-class IssueCheckTests(unittest.TestCase):
+class IssueCheckTests(GitHubFixture):
     def setUp(self):
-        workspace = tempfile.TemporaryDirectory()
-        self.addCleanup(workspace.cleanup)
-        self.root = Path(workspace.name)
-        gh = self.root / "gh"
-        gh.write_text(f"#!{sys.executable} -I\n" + FAKE_GH)
-        gh.chmod(0o700)
+        super().setUp()
         self.parent = issue(256, task("整体验收", True))
         self.parent["sub_issues_summary"] = {"total": 1}
         self.pages = [[issue(261, task("复核", True))]]
 
     def prepare(self):
-        fixtures = {"parent": self.parent, "pages": self.pages}
-        (self.root / "fixtures.json").write_text(json.dumps(fixtures))
-        return {"PATH": str(self.root), "HOME": str(self.root)}
+        endpoint = "repos/{owner}/{repo}/issues/256"
+        return self.prepare_gh({endpoint: self.parent, endpoint + "/sub_issues?per_page=100": self.pages})
 
     def check(self, status):
-        result = subprocess.run([sys.executable, "-I", SCRIPT, "256"], cwd=self.root,
-                                env=self.prepare(),
-                                capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-        return result.stdout + result.stderr
+        return self.run_check(status, self.prepare(), SCRIPT, "256")
 
     def test_completed_parent_and_child(self):
         report = self.check(0)

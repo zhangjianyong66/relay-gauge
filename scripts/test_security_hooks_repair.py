@@ -44,10 +44,6 @@ class RepairTests(HookFixture):
         self.assertIsNotNone(match, output)
         return match[1]
 
-    def snapshot(self):
-        return {path: (path.stat().st_mtime_ns, path.stat().st_mode, path.read_bytes())
-                for path in self.home.rglob('*') if path.is_file()}
-
     def refused(self, reason):
         before = self.snapshot()
         output = self.repair('preview', status=1)
@@ -82,7 +78,7 @@ class RepairTests(HookFixture):
         self.repair('apply', self.preview('private'))
         self.diagnose('mode=private', 'private=ok', status=0)
         sample = self.repo / 'example.txt'
-        for violation, rule in [('marker.invalid', 'private-1'), ('sk-' + 'x' * 24, 'literal-api-token')]:
+        for violation, rule in [('MARKER.invalid', 'private-1'), ('sk-' + 'x' * 24, 'literal-api-token')]:
             for content, message in [(violation, 'safe'), ('safe', violation)]:
                 sample.write_text(content)
                 self.git('add', sample)
@@ -94,6 +90,10 @@ class RepairTests(HookFixture):
 
     def test_private_migration_requires_both_safe_identical_rule_files(self):
         old, new = self.private()
+        new.write_text('["Marker.invalid"]')
+        self.refused('私有规则')
+        new.write_text('[ "marker.invalid" ]\n')
+        self.preview('private')
         new.write_text('["different"]')
         self.refused('私有规则')
         new.write_bytes(old.read_bytes())
@@ -167,6 +167,34 @@ class RepairTests(HookFixture):
             self.assertIn('锁', self.repair('apply', plan, status=1))
             self.assertTrue(before == self.snapshot())
             lock.unlink()
+
+    def test_unlock_failure_after_commit_reports_retained_migration_without_success(self):
+        result = self.repair('apply', self.preview(), status=2, fault='''
+def inject(event, args):
+    if event == 'os.remove' and Path(args[0]).name == 'config.lock':
+        raise OSError('marker.invalid')
+''')
+        self.assertNotIn('config=active', result)
+        self.assertIn('残留锁：共享配置', result)
+        self.assertIn('保留迁移结果，未回滚', result)
+        self.assertTrue((self.metadata / 'config.lock').is_file())
+        self.assertFalse(self.legacy.exists())
+        self.assertTrue(self.settings.exists())
+        self.diagnose('config=active', status=0)
+
+    def test_unlock_failure_does_not_hide_rollback(self):
+        self.fail_after_switch()
+        result = self.repair('apply', self.preview(), status=2, fault='''
+def inject(event, args):
+    if event == 'os.remove' and Path(args[0]).name.endswith('security.config.lock'):
+        raise OSError('marker.invalid')
+''')
+        self.assertIn('已回滚原配置', result)
+        self.assertIn('残留锁：新配置', result)
+        self.assertIn('残留锁：旧配置', result)
+        self.assertFalse((self.metadata / 'config.lock').exists())
+        self.assertTrue(self.legacy.exists())
+        self.assertFalse(self.settings.exists())
 
     def test_lost_lock_during_backup_preserves_foreign_lock_and_never_switches(self):
         before = self.snapshot()
@@ -300,6 +328,45 @@ def inject(event, args):
         self.git('worktree', 'add', '-q', '--detach', linked)
         gitdir = Path((linked / '.git').read_text().removeprefix('gitdir: ').strip())
         return linked, f'includeIf.gitdir:{gitdir}.path'
+
+    def other_config(self):
+        linked, _ = self.linked()
+        self.git('config', 'extensions.worktreeConfig', 'true')
+        gitdir = Path((linked / '.git').read_text().removeprefix('gitdir: ').strip())
+        self.env['OTHER_CONFIG'] = str(gitdir / 'config.worktree')
+
+    def test_other_tree_can_acquire_a_legacy_reference_during_backup(self):
+        self.other_config()
+        original = self.shared.read_bytes(), self.legacy.read_bytes()
+        result = self.repair('apply', self.preview(), status=1, fault='''
+def inject(event, args):
+    if event == 'open' and '.relaygauge-hooks-' in str(args[0]) and str(args[0]).endswith('/config'):
+        legacy = Path('.git/modelcheck-security.config').resolve()
+        Path(os.environ['OTHER_CONFIG']).write_text(f'[include]\\npath = {legacy}\\n')
+''')
+        self.assertIn('其他工作树', result)
+        self.assertTrue(original == (self.shared.read_bytes(), self.legacy.read_bytes()))
+        self.assertFalse(self.settings.exists())
+
+    def test_postcheck_restores_legacy_reference_needed_by_other_worktree(self):
+        self.other_config()
+        self.fail_after_switch('git config --file "$OTHER_CONFIG" include.path "$PWD/.git/modelcheck-security.config"; '
+                               'exec "$REAL_TOOL" "$@"')
+        original = self.shared.read_bytes(), self.legacy.read_bytes()
+        result = self.repair('apply', self.preview(), status=2)
+        self.assertIn('已回滚', result)
+        self.assertTrue(original == (self.shared.read_bytes(), self.legacy.read_bytes()))
+        self.assertFalse(self.settings.exists())
+        self.assertTrue(Path(self.env['OTHER_CONFIG']).is_file())
+
+    def test_postcheck_keeps_new_file_if_another_tree_now_needs_it(self):
+        self.other_config()
+        self.fail_after_switch('git config --file "$OTHER_CONFIG" include.path "$PWD/.git/relaygauge-security.config"')
+        original = self.shared.read_bytes(), self.legacy.read_bytes()
+        result = self.repair('apply', self.preview(), status=2)
+        self.assertIn('未恢复：新配置', result)
+        self.assertTrue(original == (self.shared.read_bytes(), self.legacy.read_bytes()))
+        self.assertTrue(self.settings.is_file())
 
     def test_other_worktree_including_old_or_future_settings_blocks_repair(self):
         _, key = self.linked()

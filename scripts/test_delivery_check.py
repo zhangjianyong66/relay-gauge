@@ -1,12 +1,12 @@
 """通过隔离的 gh 和合成 REST 数据验证联合交付报告。"""
 
-import json
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 import unittest
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gh_fixture import GitHubFixture
 
 SCRIPT = Path(__file__).resolve().with_name("delivery_check.py")
 ROOT = "repos/{owner}/{repo}"
@@ -15,29 +15,10 @@ MERGE = "a" * 40
 HEAD = "b" * 40
 RUNS = ROOT + "/actions/workflows/ci.yml/runs?branch=reg&event=push"
 EXACT = RUNS + f"&head_sha={MERGE}&per_page=100"
+SINCE_MERGE = RUNS + "&created=%3E%3D2026-01-01T00%3A00%3A00Z&per_page=100"
 JOBS = ROOT + "/actions/runs/81/attempts/2/jobs?per_page=100"
 NAMES = ["Security checks", "Quick checks", "Full suite with isolated MySQL",
          "Browser acceptance with isolated MySQL"]
-FAKE_GH = '''
-import json
-from pathlib import Path
-import sys
-
-args = sys.argv[1:]
-prefix = ["api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
-data = json.loads(Path("fixtures.json").read_text())
-if args[:5] != prefix or len(args) < 6 or args[5] not in data:
-    Path("unexpected").touch()
-    sys.exit(1)
-endpoint = args[5]
-options = ["--paginate", "--slurp"] if "per_page=100" in endpoint else []
-if args[6:] != options:
-    Path("unexpected").touch()
-    sys.exit(1)
-if data[endpoint] == "denied":
-    sys.exit("private-diagnostic")
-print(json.dumps(data[endpoint]))
-'''
 
 
 def issue(number):
@@ -53,17 +34,13 @@ def comment(number):
                          '<p>验证：隔离回归测试通过。</p>'}
 
 
-class DeliveryTests(unittest.TestCase):
+class DeliveryTests(GitHubFixture):
     def setUp(self):
-        workspace = tempfile.TemporaryDirectory()
-        self.addCleanup(workspace.cleanup)
-        self.root = Path(workspace.name)
-        gh = self.root / "gh"
-        gh.write_text(f"#!{sys.executable} -I\n" + FAKE_GH)
-        gh.chmod(0o700)
+        super().setUp()
         self.parent = dict(issue(320), sub_issues_summary={"total": 1})
         self.child = issue(322)
         self.pr = {"number": 325, "base": {"repo": {"full_name": REPO}, "ref": "reg"},
+                   "merged_at": "2026-01-01T00:00:00Z",
                    "head": {"sha": HEAD}, "body_html": "<p>Refs #320 · Refs #322</p>",
                    "state": "closed", "merged": True, "draft": False, "merge_commit_sha": MERGE, "commits": 1}
         self.data = {ROOT + "/issues/320": self.parent,
@@ -76,6 +53,7 @@ class DeliveryTests(unittest.TestCase):
                       "head_branch": "reg", "status": "completed", "conclusion": "success"}
                      for name in NAMES]
         self.data[EXACT] = [{"total_count": 1, "workflow_runs": [self.run_info]}]
+        self.data[SINCE_MERGE] = self.data[EXACT]
         self.data[JOBS] = [{"total_count": 4, "jobs": self.jobs}]
         self.data[ROOT + "/branches/reg"] = {"name": "reg", "commit": {"sha": MERGE}}
         self.data[ROOT + "/pulls/325/commits?per_page=100"] = [[{"sha": HEAD}]]
@@ -84,16 +62,7 @@ class DeliveryTests(unittest.TestCase):
             self.data[f"{ROOT}/issues/{number}/comments?per_page=100"] = [[record]]
 
     def check(self, expected, phase="before", *options):
-        (self.root / "fixtures.json").write_text(json.dumps(self.data))
-        result = subprocess.run([sys.executable, "-I", SCRIPT, "320", "325", "--phase", phase, *options],
-                                cwd=self.root, env={"HOME": str(self.root), "PATH": str(self.root)},
-                                capture_output=True, text=True, timeout=10)
-        report = result.stdout + result.stderr
-        self.assertFalse((self.root / "unexpected").exists(), report)
-        self.assertNotIn("Traceback", report)
-        self.assertNotIn("private-", report)
-        self.assertEqual(result.returncode, expected, report)
-        return report
+        return self.run_check(expected, self.prepare_gh(self.data), SCRIPT, "320", "325", "--phase", phase, *options)
 
     def test_draft_does_not_use_test_merge_sha(self):
         self.pr.update(state="open", merged=False, draft=True)
@@ -152,7 +121,7 @@ class DeliveryTests(unittest.TestCase):
         self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
         comparison = {"status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
         self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = comparison
-        self.data[EXACT.replace(MERGE, HEAD)] = [
+        self.data[SINCE_MERGE] = [
             {"total_count": 1, "workflow_runs": [dict(self.run_info, id=82, head_sha=HEAD)]}]
         self.run_info["conclusion"] = "cancelled"
         report = self.check(1)
@@ -164,15 +133,42 @@ class DeliveryTests(unittest.TestCase):
         self.run_info["conclusion"] = "success"
         self.assertIn("无法证明目标分支包含合并提交", self.check(1))
 
+    def test_intermediate_runs_have_individual_relationships_even_without_tip_ci(self):
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        middle, unrelated = "c" * 40, "d" * 40
+        for commit in (HEAD, middle, unrelated):
+            self.data[f"{ROOT}/compare/{MERGE}...{commit}?per_page=1"] = {
+                "status": "diverged" if commit == unrelated else "ahead",
+                "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
+        self.data[SINCE_MERGE] = [
+            {"total_count": 3, "workflow_runs": [dict(self.run_info, id=83, head_sha=unrelated)]},
+            {"total_count": 3, "workflow_runs": [dict(self.run_info, id=82, head_sha=middle), self.run_info]}]
+        self.run_info["conclusion"] = "cancelled"
+        report = self.check(1)
+        self.assertIn("合并提交 CI：取消", report)
+        self.assertIn("分支最新提交 CI：未运行", report)
+        self.assertIn(f"替代候选：{middle} 包含合并提交", report)
+        self.assertIn(f"替代候选：{unrelated} 未证实包含合并提交", report)
+        self.assertIn("成功 https://github.com/example/project/actions/runs/82/attempts/2", report)
+        self.assertIn("不能替代", report)
+
+    def test_parent_only_cannot_vouch_for_undeclared_child_without_evidence(self):
+        self.pr["body_html"] = "<p>Refs #320</p>"
+        self.child["comments"] = 0
+        self.data[ROOT + "/issues/322/comments?per_page=100"] = [[]]
+        for phase in ("before", "after"):
+            self.assertIn("待人工确认：未声明子工单归属：#322", self.check(1, phase))
+
     def test_only_explicit_declarations_define_delivery_scope(self):
         self.parent["sub_issues_summary"]["total"] = 2
         self.data[ROOT + "/issues/320/sub_issues?per_page=100"][0].append(issue(321))
         self.pr["body_html"] = ('<p>背景 #321</p><pre>Refs #321</pre><blockquote>Refs #321</blockquote>'
                                 '<p>Refs <a href="https://github.com/example/project/issues/320">#320</a>'
                                 '<br>Closes #322</p>')
-        report = self.check(0)
+        report = self.check(1)
         self.assertIn("PR 声明：#320、#322", report)
         self.assertIn("未声明：#321", report)
+        self.assertIn("待人工确认：未声明子工单归属：#321", report)
         for body in ("<p>关联 #320</p>", "<p>Refs other/project#320</p>", "<code>Refs #320</code>",
                      '<p>Refs <a href="https://github.com/other/project/issues/320">#320</a></p>'):
             self.pr["body_html"] = body + "<p>Refs #322</p>"
@@ -214,6 +210,20 @@ class DeliveryTests(unittest.TestCase):
         self.data[endpoint] = [[comment(320)]]
         self.assertIn("无法核实", self.check(2))
 
+    def test_thanks_do_not_replace_delivery_but_corrections_still_block(self):
+        self.child["comments"] = 3
+        later = dict(comment(322), id=423, body_html="谢谢，辛苦了！")
+        thanks = dict(later, id=424)
+        self.data[ROOT + "/issues/322/comments?per_page=100"] = [[self.comments[322]], [later, thanks]]
+        self.assertIn("issuecomment-422", self.check(0))
+        for note in ("撤回此前结论", "实测未通过", "原验收结论无效", "不认可此前交付", "仍有待办", "待补充证据",
+                     "改动：补充校验，验证：回归测试通过"):
+            with self.subTest(note=note):
+                later["body_html"] = note
+                self.assertIn("待人工确认：#322", self.check(1))
+        later["body_html"] = comment(322)["body_html"]
+        self.assertIn("issuecomment-423", self.check(0))
+
     def test_permalink_must_target_this_merge_or_a_commit_listed_in_this_pr(self):
         self.pr["commits"] = 2
         self.data[ROOT + "/pulls/325/commits?per_page=100"] = [[{"sha": "c" * 40}], [{"sha": HEAD}]]
@@ -223,11 +233,29 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn(f"https://github.com/{REPO}/commit/{HEAD}", self.check(0))
         for invalid in (original.replace(MERGE, "d" * 40), original.replace(MERGE, MERGE[:7]),
                         original.replace(REPO, "other/project"), original.replace(MERGE, MERGE + "?x"),
-                        original.replace("/commit/", "/blob/"), f"<blockquote>{original}</blockquote>",
-                        f"<pre>{original}</pre>", f"<!--{original}-->"):
+                        original.replace("/commit/", "/blob/")):
             with self.subTest(invalid=invalid):
                 record["body_html"] = invalid
                 self.assertIn("#322 缺少本次交付的永久提交链接", self.check(1))
+        for hidden in (f"<blockquote>{original}</blockquote>", f"<pre>{original}</pre>", f"<!--{original}-->"):
+            record["body_html"] = hidden
+            self.assertIn("#322 缺少可信交付记录", self.check(1))
+
+    def test_partial_or_predicted_success_is_not_verification(self):
+        record = self.comments[322]
+        original = record["body_html"]
+        for note in ("预计隔离测试通过，实际未执行", "单元测试通过，集成测试尚未执行", "测试通过，浏览器验收已跳过",
+                     "预计隔离测试通过", "测试通过，但验收结论已撤销"):
+            with self.subTest(note=note):
+                record["body_html"] = original.replace("验证：隔离回归测试通过。", note)
+                self.assertIn("待人工确认：#322 验证说明", self.check(1))
+
+    def test_summary_describing_cancelled_runs_is_not_a_cancelled_verification(self):
+        record = self.comments[322]
+        record["body_html"] = record["body_html"].replace("实现工单清单核对", "区分 CI 取消、跳过和替代运行")
+        self.assertIn("关单前检查通过", self.check(0))
+        record["body_html"] += "<p>浏览器验收已取消</p>"
+        self.assertIn("待人工确认：#322 验证说明", self.check(1))
 
     def test_only_a_concrete_positive_verification_without_pending_work_counts(self):
         record = self.comments[322]

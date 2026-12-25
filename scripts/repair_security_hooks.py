@@ -25,11 +25,12 @@ class Plan:
     legacy: Path
     current: Path
     mode: str
-    original: bytes
-    previous: bytes
-    updated: bytes
-    settings: bytes
+    config_before: bytes
+    legacy_settings: bytes
+    config_after: bytes
+    current_settings: bytes
     components: str
+    worktrees: str
     digest: str
 
 
@@ -37,7 +38,7 @@ def private_paths():
     base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
     paths = [base / project / 'sensitive-patterns.json' for project in ('modelcheck', 'relaygauge')]
     try:
-        read = load_scanner()['read_private_rules']
+        read = load_scanner()['read_private_settings']
         if read(paths[0]) == read(paths[1]):
             return paths
     except (ValueError, OSError, TypeError):
@@ -67,32 +68,60 @@ def backup_home():
     return home
 
 
-def worktree_state(config, legacy, current):
+def worktree_configs():
     trees = git('worktree', 'list', '--porcelain', '-z')
-    state = []
+    home = backup_home()
     for field in trees.split('\0'):
         if not field.startswith('worktree '):
             continue
         root = Path(field.removeprefix('worktree ')).resolve(strict=True)
-        if backup_home().is_relative_to(root):
+        if home.is_relative_to(root):
             raise Refused('备份位置必须在所有工作树之外。')
         records = git('-C', str(root), 'config', '--show-origin', '-z', '--list')
         fields = records.split('\0')[:-1]
-        state.append((root, records))
-        for origin, entry in zip(fields[::2], fields[1::2]):
-            key, _, value = entry.partition('\n')
-            if not re.fullmatch(r'include(if\..*)?\.path', key, re.DOTALL):
+        yield root, zip(fields[::2], fields[1::2])
+
+
+def include_target(root, origin, entry):
+    key, _, value = entry.partition('\n')
+    if not re.fullmatch(r'include(if\..*)?\.path', key, re.DOTALL):
+        return None
+    if not origin.startswith('file:'):
+        raise Refused('存在无法核实的条件引用。')
+    return ((root / origin[5:]).parent / Path(value).expanduser()).resolve()
+
+
+def worktree_state(config, expected, forbidden):
+    state = []
+    for root, records in worktree_configs():
+        state.append(root)
+        managed = 0
+        for origin, entry in records:
+            if root == ROOT and origin == f'file:{expected}':
                 continue
-            if not origin.startswith('file:'):
-                raise Refused('存在无法核实的条件引用。')
-            source = root / origin[5:]
-            target = (source.parent / Path(value).expanduser()).resolve()
-            if target not in (legacy, current):
+            target = include_target(root, origin, entry)
+            if target not in (expected, forbidden):
+                state.append((origin, entry))
                 continue
-            if (source.resolve() != config or key != f'includeif.gitdir:{legacy.parent}.path' or
-                    value != str(legacy)):
+            if ((root / origin[5:]).resolve() != config or
+                    entry != f'includeif.gitdir:{expected.parent}.path\n{expected}'):
                 raise Refused('存在其他工作树或自定义引用，不能安全迁移。')
-    return state
+            managed += 1
+        if managed != 1:
+            raise Refused('工作树条件引用缺失或重复。')
+    return hashlib.sha256(repr(state).encode()).hexdigest()
+
+
+def verify_worktrees(plan, switched=False):
+    expected, forbidden = (plan.current, plan.legacy) if switched else (plan.legacy, plan.current)
+    try:
+        if worktree_state(plan.config, expected, forbidden) != plan.worktrees:
+            raise Refused('工作树状态已变化，停止修复。')
+    except Refused as error:
+        if not switched:
+            raise
+        print(error)
+        raise OSError from error
 
 
 def fingerprint(*paths):
@@ -146,7 +175,7 @@ def preview():
     digest = hashlib.sha256(repr((ROOT, Path.home(), gitdir, fingerprint(config, legacy), checked, state)).encode())
     return Plan(config, legacy, current, mode, original, installer_settings('modelcheck', old), updated,
                 installer_settings('relaygauge', new),
-                checked, digest.hexdigest())
+                checked, state, digest.hexdigest())
 
 
 def write_new(path, data):
@@ -158,7 +187,7 @@ def write_new(path, data):
 
 
 @contextmanager
-def git_lock(path):
+def git_lock(path, label):
     lock = Path(str(path) + '.lock')
     try:
         stream = lock.open('xb')
@@ -169,8 +198,16 @@ def git_lock(path):
         try:
             yield lock, info
         finally:
-            if os.path.lexists(lock) and unchanged(lock, info, b''):
+            try:
+                if not unchanged(lock, info, b''):
+                    raise OSError
                 lock.unlink()
+            except FileNotFoundError:
+                print(f'{label}锁已丢失，请人工核对。')
+                raise
+            except OSError:
+                print(f'解锁失败，可能有残留锁：{label}。停止提交，核实锁归属后再处理。')
+                raise
 
 
 def verify_locks(locks):
@@ -223,17 +260,26 @@ def publish(path, data, permissions, replace=None):
 
 
 def apply(plan):
-    with ExitStack() as stack:
-        locks = [stack.enter_context(git_lock(path)) for path in (plan.config, plan.legacy, plan.current)]
-        if preview() != plan:
-            raise Refused('预览已过期，请重新核对。')
-        migrate(plan, locks)
+    committed = False
+    try:
+        with ExitStack() as stack:
+            targets = ((plan.config, '共享配置'), (plan.legacy, '旧配置'), (plan.current, '新配置'))
+            locks = [stack.enter_context(git_lock(path, label)) for path, label in targets]
+            if preview() != plan:
+                raise Refused('预览已过期，请重新核对。')
+            migrate(plan, locks)
+            committed = True
+    except OSError:
+        if committed:
+            print('复诊后解锁异常，保留迁移结果，未回滚；请核对现场和备份。')
+        raise
+    print('config=active：已迁移并通过复诊。')
 
 
 def save_backup(plan):
     try:
         backup = Path(tempfile.mkdtemp(prefix='.relaygauge-hooks-', dir=backup_home()))
-        files = [(backup / plan.config.name, plan.original), (backup / plan.legacy.name, plan.previous)]
+        files = [(backup / plan.config.name, plan.config_before), (backup / plan.legacy.name, plan.legacy_settings)]
         saved = [(path, write_new(path, data), data) for path, data in files]
         if (not owned(backup) or stat.S_IMODE(backup.lstat().st_mode) != 0o700 or
                 any(stat.S_IMODE(info.st_mode) != 0o600 or not unchanged(path, info, data)
@@ -253,15 +299,20 @@ def rollback(plan, locks, original, legacy, created, switched, removed):
         elif not unchanged(plan.legacy, *legacy):
             raise OSError
         remaining.pop(0)
+        verify_locks(locks)
         if switched:
-            publish(plan.config, plan.original, stat.S_IMODE(original.st_mode), (switched, plan.updated))
-        elif not unchanged(plan.config, original, plan.original):
+            publish(plan.config, plan.config_before, stat.S_IMODE(original.st_mode), (switched, plan.config_after))
+        elif not unchanged(plan.config, original, plan.config_before):
             raise OSError
         remaining.pop(0)
-        if not unchanged(plan.current, created, plan.settings):
+        if any(include_target(root, origin, entry) == plan.current
+               for root, records in worktree_configs() for origin, entry in records):
+            raise OSError
+        verify_locks(locks)
+        if not unchanged(plan.current, created, plan.current_settings):
             raise OSError
         plan.current.unlink()
-    except OSError:
+    except (OSError, Refused, RuntimeError, ValueError, subprocess.SubprocessError):
         print('回滚未完成，未恢复：' + '、'.join(remaining) + '。保留现场，请根据备份人工核对。')
     else:
         print('修复或复诊失败，已回滚原配置。')
@@ -269,37 +320,41 @@ def rollback(plan, locks, original, legacy, created, switched, removed):
 
 def migrate(plan, locks):
     original = plan.config.lstat()
-    legacy = plan.legacy.lstat(), plan.previous
+    legacy = plan.legacy.lstat(), plan.legacy_settings
     save_backup(plan)
+    verify_worktrees(plan)
     verify_locks(locks)
-    if (components(plan.mode) != plan.components or not unchanged(plan.config, original, plan.original) or
+    if (components(plan.mode) != plan.components or not unchanged(plan.config, original, plan.config_before) or
             not unchanged(plan.legacy, *legacy)):
         raise Refused('预览已过期，未修改原配置。')
     try:
-        created = publish(plan.current, plan.settings, 0o600)
+        created = publish(plan.current, plan.current_settings, 0o600)
     except OSError:
         print('新配置创建失败，未修改原配置，不删除已有文件。')
         raise
     switched = None
     removed = False
     try:
+        verify_worktrees(plan)
         verify_locks(locks)
-        switched = publish(plan.config, plan.updated, stat.S_IMODE(original.st_mode), (original, plan.original))
+        switched = publish(plan.config, plan.config_after, stat.S_IMODE(original.st_mode), (original, plan.config_before))
+        verify_worktrees(plan, switched=True)
+        verify_locks(locks)
         if not unchanged(plan.legacy, *legacy):
             raise OSError
         plan.legacy.unlink()
         removed = True
         report = diagnose()
+        verify_worktrees(plan, switched=True)
         verify_locks(locks)
         if (not report.healthy or report.config.mode != plan.mode or inspect_config() != report.config or
                 components(plan.mode) != plan.components or
-                not unchanged(plan.config, switched, plan.updated) or
-                not unchanged(plan.current, created, plan.settings)):
+                not unchanged(plan.config, switched, plan.config_after) or
+                not unchanged(plan.current, created, plan.current_settings)):
             raise ValueError
     except BaseException:
         rollback(plan, locks, original, legacy, created, switched, removed)
         raise
-    print('config=active：已迁移并通过复诊。')
 
 
 def main(args):

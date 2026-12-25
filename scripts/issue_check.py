@@ -26,6 +26,14 @@ def read_api(endpoint, *options):
         raise VerificationError("GitHub 返回的 JSON 无效或不完整") from None
 
 
+def list_rows(endpoint, label):
+    result = read_api(endpoint, "--paginate", "--slurp")
+    if (not isinstance(result, list) or not result
+            or any(not isinstance(page, list) or (not page and len(result) > 1) for page in result)):
+        raise VerificationError(f"{label} 分页格式异常")
+    return [row for page in result for row in page]
+
+
 class Checklist(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -114,11 +122,8 @@ def check_issues(parent_number: int) -> list[Issue]:
     if not isinstance(summary, dict) or type(summary.get("total")) is not int or summary["total"] < 0:
         raise VerificationError("缺少有效的子工单总数")
     expected = summary["total"]
-    pages = read_api(endpoint + "/sub_issues?per_page=100", "--paginate", "--slurp")
-    if (not isinstance(pages, list) or not pages
-            or any(not isinstance(page, list) or (not page and len(pages) > 1) for page in pages)):
-        raise VerificationError("子工单分页数据不完整")
-    children = [parse_issue(child) for page in pages for child in page]
+    rows = list_rows(endpoint + "/sub_issues?per_page=100", "子工单")
+    children = [parse_issue(child) for child in rows]
     if len(children) != expected:
         raise VerificationError(f"应有 {expected} 个子工单，实际返回 {len(children)} 个")
     issues = [parent, *children]

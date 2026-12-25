@@ -16,7 +16,7 @@ HEADER = '#!/usr/bin/env bash\nset -euo pipefail\n'
 RUNNER = (HEADER + 'export PATH="$PATH:$HOME/.local/bin"\n'
           'exec python3 -I "$(dirname -- "$0")/check_sensitive.py" "$@"\n')
 SCANNER = ROOT / 'scripts/check_sensitive.py'
-SCANNER_SHA256 = '47d730325822165070ce192a888a19d5301ee865fa0545d2ee35c6653e60a031'
+SCANNER_SHA256 = '4f5d5972e9fe10d58134570eebd54106509102ceb3f695e667af87c82fbaff87'
 HOOKS = {
     'pre-commit': HEADER + 'exec ./scripts/check-sensitive.sh staged\n',
     'commit-msg': HEADER + 'exec ./scripts/check-sensitive.sh message "$1"\n',
@@ -162,6 +162,18 @@ def tool_status():
     return 'ok' if version.strip() == b'8.30.1' else 'wrong-version'
 
 
+PUBLIC_PROBES = {
+    'github-pat': 'ghp_' + 'abc123XYZ' * 4,
+    'literal-api-token': 'sk-' + 'x' * 24,
+    'authorization-header': 'Authorization: Bearer ' + 'x' * 24,
+    'credential-url': 'mysql://fixture:' + 'x' * 24 + '@localhost/db',
+    'private-key-header': '-----BEGIN ' + 'PRIVATE KEY-----',
+    'local-user-directory': '/home/' + 'fixture' + '/data',
+    'database-password': 'DB_PASSWORD=' + 'abc123XYZ' * 3,
+    'deployment-identity': 'RELAYGAUGE_REMOTE_HOST=' + 'x' * 24,
+}
+
+
 def public_status(scanner, tool):
     for path in (scanner['CONFIG'], scanner['REVIEWED']):
         if path.is_symlink() or not path.is_file():
@@ -176,9 +188,9 @@ def public_status(scanner, tool):
             return 'unchecked'
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / 'probe.txt').write_bytes(b'sk-' + b'x' * 24)
-            findings = scanner['run_gitleaks'](folder, {'probe.txt': 'probe'})
-            if ('probe', 1, 'literal-api-token') not in list(findings):
+            (folder / 'probe.txt').write_text('\n'.join(PUBLIC_PROBES.values()))
+            findings = set(scanner['run_gitleaks'](folder, {'probe.txt': 'probe'}))
+            if any(('probe', line, rule) not in findings for line, rule in enumerate(PUBLIC_PROBES, 1)):
                 return 'invalid'
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError):
         return 'invalid'

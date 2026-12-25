@@ -32,6 +32,10 @@ class HookFixture(unittest.TestCase):
         self.key = f'includeIf.gitdir:{self.metadata}.path'
         self.settings = self.metadata / 'relaygauge-security.config'
 
+    def snapshot(self):
+        return {path: (path.stat().st_mtime_ns, path.stat().st_mode, path.read_bytes())
+                for path in self.home.rglob('*') if path.is_file()}
+
     def install(self, *args):
         self.assertIsNotNone(shutil.which('gitleaks', path=self.env['PATH']))
         subprocess.run(['./scripts/install-security-hooks.sh', *args], cwd=self.repo, env=self.env,
@@ -89,22 +93,27 @@ class HookTests(HookFixture):
         private.chmod(0o600)
         self.install('--private')
 
-        def snapshot():
-            return {item: (item.stat().st_mtime_ns, item.stat().st_mode, item.read_bytes())
-                    for item in self.home.rglob('*') if item.is_file()}
-
-        before = snapshot()
+        before = self.snapshot()
         self.diagnose('mode=private', 'private=ok', status=0)
-        self.assertTrue(before == snapshot(), 'doctor changed files')
+        self.assertTrue(before == self.snapshot(), 'doctor changed files')
         private.chmod(0o644)
         self.diagnose('private=invalid')
         private.chmod(0o600)
         private.write_text('marker.invalid')
         self.diagnose('private=invalid')
         private.unlink()
-        before = snapshot()
+        before = self.snapshot()
         self.diagnose('private=missing', '禁止降级')
-        self.assertTrue(before == snapshot(), 'doctor changed files')
+        self.assertTrue(before == self.snapshot(), 'doctor changed files')
+
+    def test_token_probe_alone_cannot_certify_partial_public_rules(self):
+        self.install()
+        rules = self.repo / '.gitleaks.toml'
+        original = rules.read_text()
+        for incomplete in (original.rsplit('[[rules]]', 1)[0], original.replace('useDefault = true', 'useDefault = false')):
+            with self.subTest(defaults='useDefault = true' in incomplete):
+                rules.write_text(incomplete)
+                self.diagnose('public=invalid')
 
     def test_public_rules_must_detect_a_synthetic_violation(self):
         self.install()
