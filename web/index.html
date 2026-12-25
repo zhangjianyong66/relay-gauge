@@ -19,6 +19,7 @@
   <script src="/official-prices.js" defer></script>
   <script src="/workspace-settings.js" defer></script>
   <script src="/relay-quotes.js" defer></script>
+  <script src="/review-reminders.js" defer></script>
   <script src="/notifications.js" defer></script>
 </head>
 <body>
@@ -432,6 +433,17 @@
       <button class="button button-quiet button-small" type="button" data-close>关闭</button>
     </div>
     <p class="field-note">站内通知始终保留。桌面通知还需扩展授权，飞书还需配置机器人。</p>
+    <form id="review-reminder-form" aria-label="待评审作品补提醒" novalidate>
+      <label><input id="review-reminder-enabled" type="checkbox" disabled>待评审作品补提醒</label>
+      <label>生成后
+        <span class="settings-input-unit"><input id="review-reminder-interval" type="number" min="1" max="1440" step="1" required disabled aria-label="补提醒间隔（分钟）"><span>分钟</span></span>
+      </label>
+      <p class="field-note">仅当同一站点、分组和模型仍在使用，且作品仍是最新、尚未评审时，再提醒一次。已读不影响补提醒。</p>
+      <div class="modal-actions">
+        <span id="review-reminder-status" class="action-message" role="status"></span>
+        <button id="review-reminder-save" class="button button-outline button-small" type="submit" disabled>保存补提醒</button>
+      </div>
+    </form>
     <p class="action-message" id="notification-settings-message" role="status" hidden></p>
     <form id="notification-browser" aria-label="浏览器桌面通知"></form>
     <form id="notification-feishu" aria-label="飞书通知"></form>

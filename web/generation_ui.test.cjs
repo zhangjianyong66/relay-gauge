@@ -1781,6 +1781,43 @@ test("保存判断失败时不切换预览作品", async () => {
   assert.match(page.node("preview-review-message").textContent, /判断保存失败/);
 });
 
+test("通知设置独立加载与保存补提醒，拒绝越界间隔，关闭时保留分钟数", async () => {
+  const { context, node } = await generationPage();
+  const saves = [];
+  context.fetch = async (path, options) => {
+    assert.equal(path, "/api/notifications/reminder");
+    if (options.body) saves.push(JSON.parse(options.body));
+    return Response.json(saves.at(-1) ?? { enabled: true, interval_minutes: 15 });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "review-reminders.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  const enabled = node("review-reminder-enabled");
+  const interval = node("review-reminder-interval");
+  const submit = () => node("review-reminder-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  assert.equal(enabled.checked, true);
+  assert.equal(interval.value, "15");
+  for (const value of ["", "0", "1.5", "1441"]) {
+    interval.value = value;
+    submit();
+    assert.match(node("review-reminder-status").textContent, /1–1440/);
+  }
+  interval.value = "1440";
+  submit();
+  await settle();
+  enabled.checked = false;
+  enabled.dispatchEvent(new Event("change"));
+  assert.equal(interval.disabled, true);
+  submit();
+  await settle();
+  assert.deepEqual(saves, [{ enabled: true, interval_minutes: 1440 }, { enabled: false, interval_minutes: 1440 }]);
+  node("notification-settings").click();
+  await settle();
+  assert.equal(enabled.checked, false);
+  assert.equal(interval.value, "1440");
+  assert.equal(interval.disabled, true);
+});
+
 test("站内通知只弹出新增消息，点击打开对应作品，全部已读限定在列表最新编号", async () => {
   const page = await generationPage();
   const { node, context, document } = page;
