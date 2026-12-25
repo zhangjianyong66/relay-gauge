@@ -32,7 +32,7 @@ type codexRelaySettings struct {
 	KeyID         string             `json:"key_id"`
 	KeyViewable   bool               `json:"key_viewable"`
 	Routes        map[string]int64   `json:"routes"`
-	RouteChannels map[string][]int64 `json:"route_channels,omitempty"`
+	RouteChannels map[string][]int64 `json:"route_channels"`
 	Groups        []codexRelayGroup  `json:"groups"`
 }
 
@@ -542,58 +542,15 @@ func (s *store) availableCodexModels(ctx context.Context, tx *sql.Tx, routes map
 func (s *store) availableCodexRouteModels(ctx context.Context, tx *sql.Tx, channels map[string][]int64) ([]string, error) {
 	models := make([]string, 0, len(channels))
 	for _, model := range slices.Sorted(maps.Keys(channels)) {
-		for _, groupID := range channels[model] {
-			frozen, err := codexRouteFrozen(ctx, tx, model, groupID)
-			if err != nil {
-				return nil, err
-			}
-			if frozen {
-				continue
-			}
-			available, err := s.codexRouteGroupAvailable(ctx, tx, model, groupID)
-			if err != nil {
-				return nil, err
-			}
-			if available {
-				models = append(models, model)
-				break
-			}
+		candidates, err := s.routeCandidates(ctx, tx, model, channels[model], nil)
+		if err != nil {
+			return nil, err
+		}
+		if choice, _ := chooseCodexRoute(candidates, qualityNotify); choice.GroupID != 0 {
+			models = append(models, model)
 		}
 	}
 	return models, nil
-}
-
-func (s *store) codexRouteGroupAvailable(ctx context.Context, tx *sql.Tx, model string, groupID int64) (bool, error) {
-	var cached, sealed []byte
-	err := tx.QueryRowContext(ctx, "SELECT m.models_json, k.ciphertext "+codexGroupSourceSQL+" AND g.id = ?", groupID).
-		Scan(&cached, &sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if _, err := s.decryptGroupKey(groupID, sealed); err != nil {
-		return false, nil
-	}
-	models, err := codexGroupModels(cached)
-	if err != nil {
-		return false, err
-	}
-	return slices.Contains(models, model), nil
-}
-
-func codexRouteFrozen(ctx context.Context, tx *sql.Tx, model string, groupID int64) (bool, error) {
-	var until sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT frozen_until FROM codex_model_route_health
-		WHERE model = ? AND group_id = ?`, model, groupID).Scan(&until)
-	if errors.Is(err, sql.ErrNoRows) || !until.Valid {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return until.Time.After(time.Now().UTC()), nil
 }
 
 func (s *store) codexRouteHealthObserver(model string, groupID int64) func(responses.HealthResult) {
@@ -707,34 +664,52 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			outcome = responses.ErrUnconfigured
 			return nil
 		}
-		var groupID int64
-		var routePosition int
-		for index, candidate := range groupIDs {
-			frozen, err := codexRouteFrozen(ctx, tx, model, candidate)
+		quality, err := readCodexQuality(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var judgments map[detectionTarget]string
+		if quality.Policy != qualityNotify {
+			judgments, err = routeJudgments(ctx, tx, model)
 			if err != nil {
 				return err
-			}
-			if frozen {
-				continue
-			}
-			available, err := s.codexRouteGroupAvailable(ctx, tx, model, candidate)
-			if err != nil {
-				return err
-			}
-			if available {
-				groupID, routePosition = candidate, index+1
-				break
 			}
 		}
+		candidates, err := s.routeCandidates(ctx, tx, model, groupIDs, judgments)
+		if err != nil {
+			return err
+		}
+		choice, status := chooseCodexRoute(candidates, quality.Policy)
+		groupID, routePosition := choice.GroupID, choice.Position
 		if groupID == 0 {
 			outcome = responses.ErrUnavailable
+			if status == "paused" {
+				outcome = responses.ErrQualityUnavailable
+				return nil
+			}
+			for _, candidate := range candidates {
+				if candidate.Status == "egress_unavailable" {
+					snapshot, cause := s.siteEgressNode(ctx, tx, candidate.StationID)
+					upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snapshot.mode(), snapshot.id, snapshot.name
+					outcome = errors.Join(outcome, cause)
+					break
+				}
+			}
 			return nil
 		}
 		upstream.GroupID = groupID
 		upstream.RoutePosition = routePosition
 		upstream.RouteSwitched = routePosition > 1
-		if upstream.RouteSwitched {
+		if status == "unreviewed" && quality.Policy == qualityStrict {
+			upstream.RouteReason = "历史渠道未评审，请尽快复测并评审"
+		} else if upstream.RouteSwitched {
 			upstream.RouteReason = "前序渠道临时冻结或不可用"
+			for _, earlier := range candidates[:routePosition-1] {
+				if earlier.Status == "available" {
+					upstream.RouteReason = "按质量策略优先使用过关渠道"
+					break
+				}
+			}
 		}
 		var provider, panelURL, baseURL, remoteID, remoteKeyID string
 		var quoteCapturedAt []byte

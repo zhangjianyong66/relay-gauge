@@ -138,6 +138,19 @@
           <span class="route-tag" id="route-count"></span>
           <button class="button button-primary" id="route-add" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
         </div>
+        <div id="route-quality" hidden>
+          <div class="route-heading">
+            <label for="route-quality-policy">全局质量策略</label>
+            <select class="input-small" id="route-quality-policy" aria-describedby="route-quality-hint">
+              <option value="strict">严格模式</option>
+              <option value="prefer_pass">优先过关渠道</option>
+              <option value="notify_only">仅提醒</option>
+            </select>
+            <button class="button button-outline button-small" type="button" id="route-quality-save">保存策略</button>
+          </div>
+          <p class="muted" id="route-quality-hint"></p>
+          <p class="action-message" id="route-quality-preview" role="status" hidden></p>
+        </div>
         <p id="egress-message" role="status" class="action-message" hidden></p>
         <table class="route-table" id="route-table">
           <thead><tr><th scope="col">模型</th><th scope="col">中转站</th><th scope="col">分组</th><th scope="col">状态</th><th scope="col">站点出口</th><th scope="col">操作</th></tr></thead>

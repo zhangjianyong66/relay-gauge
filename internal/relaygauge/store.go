@@ -281,6 +281,9 @@ func (s *store) start(ctx context.Context, database string) error {
 }
 
 func (s *store) initialize(ctx context.Context) error {
+	if err := s.initCodexQuality(ctx); err != nil {
+		return err
+	}
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{

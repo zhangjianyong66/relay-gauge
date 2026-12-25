@@ -1,0 +1,241 @@
+package relaygauge
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func qualityAdmin(t *testing.T, workspace *store, update string, status int) string {
+	t.Helper()
+	handler := newHandler(nil, false)
+	handler.workspace = workspace
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	const path = "/api/codex/quality"
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	if update != "" {
+		request = newWebJSON(path, fmt.Sprintf(`{"policy":%q}`, update))
+	}
+	response := callWeb(handler, request, cookie)
+	if response.Code != status {
+		t.Fatalf("quality policy %s: HTTP %d, want %d", request.Method, response.Code, status)
+	}
+	var result struct {
+		Policy string `json:"policy"`
+	}
+	if status == http.StatusOK {
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return result.Policy
+}
+
+const qualityModel = "gpt-5.5"
+
+func qualityRelay(t *testing.T, workspace *store, observed func(string)) func() *httptest.ResponseRecorder {
+	t.Helper()
+	key, _, err := workspace.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newHandler(workspace, false)
+	handler.responses.SetTransportOverride(relayTestTransport(func(request *http.Request) (*http.Response, error) {
+		observed(strings.TrimSuffix(request.URL.Host, ".fixture.example"))
+		reply := `{"id":"chatcmpl-fixture","object":"chat.completion","model":"gpt-5.5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}))
+	return func() *httptest.ResponseRecorder {
+		request := newWebJSON("/v1/chat/completions", `{"model":"gpt-5.5","messages":[{"role":"user","content":"fixture"}]}`)
+		request.Header.Set("Authorization", "Bearer "+key)
+		return callWeb(handler, request, nil)
+	}
+}
+
+func TestCodexRouteQualityMySQL(t *testing.T) {
+	admin, relay, db := testNodePair(t)
+	primary := saveCodexFixtureGroup(t, admin, "primary", qualityModel)
+	backup := saveCodexFixtureGroup(t, admin, "backup", qualityModel)
+	order := []int64{primary, backup}
+	for _, group := range order {
+		saveCodexRoutePassingWork(t, admin, db, group, qualityModel)
+	}
+	if err := admin.saveCodexModelChannels(qualityModel, order); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	post := qualityRelay(t, relay, func(host string) { calls = append(calls, host) })
+	check := func(want string) {
+		t.Helper()
+		calls = nil
+		result := post()
+		if want == "primary" || want == "backup" {
+			if result.Code != 200 || !slices.Equal(calls, []string{want}) {
+				t.Fatalf("expected %s, got HTTP %d and %v", want, result.Code, calls)
+			}
+			return
+		}
+		if result.Code != 503 || len(calls) != 0 || !strings.Contains(result.Body.String(), `"`+want+`"`) {
+			t.Fatalf("expected %s without forwarding; HTTP %d, calls %v", want, result.Code, calls)
+		}
+		if want == "relay_quality_unavailable" && !strings.Contains(result.Body.String(), "复测") {
+			t.Fatal("missing recovery instructions")
+		}
+	}
+	check("primary")
+	if _, err := db.Exec(`INSERT INTO station_egress_settings
+		(node_id,station_id,mode,blocked,config_version,sequence_no,fingerprint,snapshot,due_at)
+		SELECT ?,station_id,'auto',1,1,0,'','{}',0 FROM station_groups WHERE id=?`, relay.nodeID, primary); err != nil {
+		t.Fatal(err)
+	}
+	check("backup")
+	if _, err := db.Exec(`DELETE FROM station_egress_settings WHERE node_id=?`, relay.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	fail := func(group int64) {
+		t.Helper()
+		work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T01:00:00Z")
+		if err := admin.saveDetectionJudgment(work, "fail"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail(primary)
+	saveCodexRouteTestWork(t, db, primary, qualityModel, "2026-12-09T00:00:00Z")
+	saveCodexRoutePassingWork(t, admin, db, primary, "gpt-6.3-astra")
+	check("backup")
+	qualityAdmin(t, admin, "notify_only", 200)
+	check("primary")
+	qualityAdmin(t, admin, "prefer_pass", 200)
+	check("backup")
+	freezeCodexRouteForTest(t, db, qualityModel, backup)
+	check("primary")
+	qualityAdmin(t, admin, "strict", 200)
+	check("relay_quality_unavailable")
+	resetCodexRouteHealth(t, db, qualityModel, backup)
+	fail(backup)
+	check("relay_quality_unavailable")
+	freezeCodexRouteForTest(t, db, qualityModel, primary)
+	freezeCodexRouteForTest(t, db, qualityModel, backup)
+	check("relay_unavailable")
+	resetCodexRouteHealth(t, db, qualityModel, primary, backup)
+	recovered := saveCodexRouteTestWork(t, db, backup, qualityModel, "2026-12-10T00:00:00Z")
+	if err := admin.saveDetectionJudgment(recovered, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	check("backup")
+	settings := requireCodexRoutes(t, admin, map[string]int64{qualityModel: primary})
+	if !slices.Equal(settings.RouteChannels[qualityModel], order) {
+		t.Fatal("quality routing changed the saved order")
+	}
+}
+
+func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
+	admin, relay, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, admin, "legacy", qualityModel)
+	if _, err := db.Exec(`INSERT INTO codex_model_routes (id,routes_json) VALUES (1,?)`, fmt.Sprintf(`{"gpt-5.5":%d}`, group)); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan string, 1), make(chan struct{})
+	post := qualityRelay(t, relay, func(host string) {
+		started <- host
+		<-release
+	})
+	checkStatus := func(want string, strictPaused bool) {
+		t.Helper()
+		handler := newHandler(nil, false)
+		handler.workspace = admin
+		cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+		response := callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/codex/routes", nil), cookie)
+		var result struct {
+			Routes []struct {
+				Status       string `json:"quality_status"`
+				StrictPaused bool   `json:"strict_paused"`
+			} `json:"routes"`
+		}
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &result) != nil || len(result.Routes) != 1 ||
+			result.Routes[0].Status != want || result.Routes[0].StrictPaused != strictPaused {
+			t.Fatalf("route view should show %q, strict pause %t, got %+v", want, strictPaused, result.Routes)
+		}
+	}
+	checkStatus("unreviewed", false)
+	done := make(chan int, 1)
+	go func() { done <- post().Code }()
+	func() {
+		defer close(release)
+		select {
+		case host := <-started:
+			if host != "legacy" {
+				t.Fatal("wrong historical route")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("unreviewed historical route did not forward")
+		}
+		work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T00:00:00Z")
+		if err := admin.saveDetectionJudgment(work, "fail"); err != nil {
+			t.Fatal(err)
+		}
+		failed, err := db.Exec(`INSERT INTO runs (station_id,station_name,base_url,model,created_at,status)
+			SELECT station_id,station_name,base_url,model,'2026-12-09T00:00:00Z','error' FROM runs WHERE id=?`, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failedID, err := failed.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO run_groups (run_id,group_id,group_name) VALUES (?,?,'legacy')`, failedID, group); err != nil {
+			t.Fatal(err)
+		}
+		checkStatus("paused", true)
+	}()
+	if <-done != 200 || post().Code != 503 {
+		t.Fatal("only new requests should be paused")
+	}
+	qualityAdmin(t, admin, "notify_only", 200)
+	checkStatus("fail", true)
+}
+
+func TestCodexRouteQualityPolicyMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	if got := qualityAdmin(t, first, "", 200); got != "strict" {
+		t.Fatalf("new installation policy = %q", got)
+	}
+	qualityAdmin(t, second, "prefer_pass", 200)
+	qualityAdmin(t, first, "invalid", 400)
+	if got := qualityAdmin(t, first, "", 200); got != "prefer_pass" {
+		t.Fatalf("shared policy = %q", got)
+	}
+	if got := qualityAdmin(t, secondRelayTestStore(t, db), "", 200); got != "prefer_pass" {
+		t.Fatalf("policy after startup = %q", got)
+	}
+}
+
+func TestCodexRouteQualityUpgradeMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	target := enrollTestDatabase(t, db, key)
+	if _, err := db.Exec(`CREATE TABLE auto_pelican_settings (id TINYINT PRIMARY KEY,
+		enabled BOOLEAN DEFAULT FALSE, interval_minutes INT DEFAULT 5, next_check_ms BIGINT DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	first, err := startTestStore(t, db, target, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(first.close)
+	second := secondRelayTestStore(t, db)
+	if got := qualityAdmin(t, second, "", 200); got != "notify_only" {
+		t.Fatalf("upgraded policy = %q", got)
+	}
+	qualityAdmin(t, first, "strict", 200)
+	if got := qualityAdmin(t, second, "", 200); got != "strict" {
+		t.Fatalf("confirmed policy = %q", got)
+	}
+}
