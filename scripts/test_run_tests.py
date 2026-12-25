@@ -14,6 +14,49 @@ import db_traffic
 
 
 class TrafficTests(unittest.TestCase):
+    def test_paired_verdict_rejects_incomplete_measurement_and_lost_work(self):
+        def phase(scenario, seconds, history):
+            relay, reads, subscriptions, due, watch = db_traffic.expected(scenario, seconds)
+            work = dict(History=history, Terminal=relay, TerminalErrors=0, Queued=relay, Matched=relay,
+                        Due=due, Generated=due, GenerationErrors=0, WatchMS=watch, Drained=True,
+                        BacklogBefore=0, BacklogAfter=0)
+            for name in db_traffic.OPERATIONS:
+                count = {'Workspace': reads, 'Subscriptions': subscriptions}.get(name, relay)
+                work[name] = dict(Started=count, Completed=count, Errors=0, P95MS=1 if count else 0)
+            return work
+
+        windows = []
+        for scenario, pair, arm in db_traffic.schedule(False):
+            warmup = phase(scenario, 120, 16000)
+            count = 100 if arm == 'A' else 5
+            lease = dict(Pool='main', Business='lease', Kind='read', SQL=1, Sent=1, Received=1)
+            node = dict(Total=dict(SQL=1, Sent=1, Received=1), Rows=[lease])
+            windows.append(dict(scenario=scenario, pair=pair, arm=arm, Seconds=300, gaps=[], Nodes=[node, node],
+                                total=dict(SQL=count, Sent=count, Received=count), Warmup=warmup,
+                                Work=phase(scenario, 300, 16000 + warmup['Terminal'])))
+
+        def verdict():
+            return db_traffic.evaluate(dict(windows=windows, smoke=False, paired_versions=True, errors=[]))
+
+        self.assertEqual(verdict(), '整体及空闲流量达标')
+        candidate = next(window for window in windows if window['arm'] == 'B' and window['scenario'] == 'mixed')
+        with patch.dict(candidate, gaps=['Questions']):
+            self.assertEqual(verdict(), '不可判定')
+        with patch.dict(candidate, Nodes=[candidate['Nodes'][0], dict(Total={}, Rows=[])]):
+            self.assertEqual(verdict(), '业务失败')
+        with patch.dict(candidate, Seconds=302, gaps=['duration']):
+            self.assertIn('duration', db_traffic.validate_work(candidate, False))
+            self.assertEqual(verdict(), '业务失败')
+        unrelated = next(window for window in windows if window['arm'] == 'A' and
+                         window['scenario'] == 'mixed' and window['pair'] != candidate['pair'])
+        unrelated['Work']['StartWrite']['P95MS'] = 5
+        with patch.dict(candidate['Work']['StartWrite'], P95MS=1.2):
+            self.assertEqual(verdict(), 'P95 回归')
+        with patch.dict(candidate['Work'], Queued=0, Matched=0):
+            self.assertEqual(verdict(), '业务失败')
+        with patch.dict(candidate['Warmup']['Relay'], Errors=1):
+            self.assertEqual(verdict(), '业务失败')
+
     def test_incomplete_pairs_and_missing_work_never_pass(self):
         traffic = dict(windows=[], smoke=False, paired_versions=True, errors=[])
         self.assertEqual(db_traffic.evaluate(traffic), '不可判定')
@@ -169,6 +212,17 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(selected["node"])
         self.assertTrue(selected["needs_mysql"])
         self.assertEqual(selected["go_packages"], {"./..."})
+
+    def test_meter_changes_run_mysql_calibration(self):
+        selected = self.select('internal/dbtraffic/mysql.go')
+        self.assertTrue(selected['needs_mysql'])
+        self.assertIn('./internal/relaygauge', selected['go_packages'])
+        self.assertTrue(not selected['go_regex'] or any('DBTraffic' in regex for regex in selected['go_regex']))
+
+    def test_traffic_runner_requires_full_suite_and_opt_in_windows(self):
+        self.assertTrue(self.select('scripts/db_traffic.py')['full'])
+        self.assertEqual(test_manifest.OPTIONAL_TESTS[test_manifest.TRAFFIC_WINDOW], 'benchmark')
+        self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))
 
     def test_runner_change_runs_full_suite(self):
         selected = self.select("scripts/run_tests.py")

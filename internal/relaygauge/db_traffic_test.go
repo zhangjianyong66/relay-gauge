@@ -40,18 +40,18 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	var window databaseTrafficWindow
 	window.Warmup = work.run(scenario, warmup)
 	time.Sleep(50 * time.Millisecond)
-	work.checkMeter.Take()
+	work.checkMeter.Drain()
 	window.Before = observer.snapshot(t)
 	for _, meter := range meters {
-		meter.Take()
+		meter.Drain()
 	}
 	window.Start = time.Now()
 	window.Work = work.run(scenario, duration)
 	window.Seconds = time.Since(window.Start).Seconds()
 	for index, meter := range meters {
-		window.Nodes[index] = meter.Take()
+		window.Nodes[index] = meter.Drain()
 	}
-	window.Checks = work.checkMeter.Take().Total
+	window.Checks = work.checkMeter.Drain().Total
 	window.After = observer.snapshot(t)
 	data, err := json.Marshal(window)
 	if err != nil {
@@ -110,7 +110,7 @@ func TestDBTrafficMySQL(t *testing.T) {
 		if err := pool.QueryRow("SELECT 1").Scan(&value); err != nil || value != 1 {
 			t.Fatal("reconnect failed")
 		}
-		counts := config.meter.Take().Total
+		counts := config.meter.Drain().Total
 		after := observer.snapshot(t)
 		if after.Questions-before.Questions != counts.SQL+counts.Quit || after.Received-before.Received != counts.Sent ||
 			after.Sent-before.Sent != counts.Received || after.Connections-before.Connections != counts.Connect {
@@ -135,7 +135,7 @@ func TestDBTrafficLogMySQL(t *testing.T) {
 	previous := slog.Default()
 	defer slog.SetDefault(previous)
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
-	stop := config.meter.Report()
+	stop := config.meter.StartReporting()
 	pool, err := config.openPool(false, true)
 	if err != nil {
 		stop()
@@ -174,11 +174,11 @@ func TestDBTrafficRankingFallbackMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer storage.close()
-	config.meter.Take()
+	config.meter.Drain()
 	if _, err := storage.listGroupRankings(t.Context(), time.Time{}, "", false); err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range config.meter.Take().Rows {
+	for _, row := range config.meter.Drain().Rows {
 		if row.Pool == "main" && row.Business == "ranking" && row.Kind == "read" && row.SQL > 0 && row.Received > 0 {
 			return
 		}

@@ -304,7 +304,41 @@ func (work *trafficWorkload) read(ctx context.Context, index int, path string) b
 			bytes.HasPrefix(response.Body.Bytes(), []byte("event: snapshot\n")) &&
 			!bytes.Contains(response.Body.Bytes(), []byte(`"partial":true`))
 	}
-	return json.Valid(response.Body.Bytes())
+	return validTrafficRead(request.URL.Path, response.Body.Bytes())
+}
+
+func validTrafficRead(path string, data []byte) bool {
+	switch path {
+	case "/api/codex/overview":
+		var overview codexOverview
+		return json.Unmarshal(data, &overview) == nil && overview.Total >= 16000 &&
+			len(overview.Requests) == 10 && len(overview.Trend) == 60
+	case "/api/codex/requests":
+		var page codexRequestListResult
+		return json.Unmarshal(data, &page) == nil && page.Total >= 16000 && len(page.Requests) == 10
+	case "/api/state":
+		var state benchmarkState
+		return json.Unmarshal(data, &state) == nil && len(state.Stations) >= 2
+	case "/api/codex/channel-stats":
+		var stats codexChannelStatsResult
+		return json.Unmarshal(data, &stats) == nil && slices.ContainsFunc(stats.Channels, func(channel codexChannelView) bool {
+			return channel.Requests > 0 && channel.Success > 0
+		})
+	case "/api/group-rankings":
+		var ranking groupRankings
+		return json.Unmarshal(data, &ranking) == nil && slices.ContainsFunc(ranking.Groups, func(group groupRanking) bool {
+			return group.Total >= 15999
+		})
+	}
+	return false
+}
+
+func TestTrafficReadRejectsEmptyData(t *testing.T) {
+	for _, path := range []string{"/api/codex/overview", "/api/codex/requests", "/api/state", "/api/codex/channel-stats", "/api/group-rankings"} {
+		if validTrafficRead(path, []byte(`{}`)) {
+			t.Fatalf("empty data accepted: %s", path)
+		}
+	}
 }
 
 func (work *trafficWorkload) watch(start, end time.Time, reads, subscriptions *trafficTimings) {
@@ -399,6 +433,13 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 	viewers.Wait()
 	result.BacklogAfter = work.backlog()
 	result.Drained = result.BacklogAfter == 0
+	for _, handler := range work.nodes {
+		select {
+		case <-handler.workspace.lost():
+			work.t.Fatal("traffic node lost its working session")
+		default:
+		}
+	}
 	after := work.snapshot()
 	result.Terminal, result.TerminalErrors = after.terminal-before.terminal, after.failed-before.failed
 	result.Queued, result.Matched = after.queued-before.queued, after.matched-before.matched

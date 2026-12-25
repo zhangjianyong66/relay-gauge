@@ -49,6 +49,11 @@ func readMySQLSettings(dir string) (mysqlSettings, error) {
 	return config, config.Target.validate()
 }
 
+func (config *mysqlSettings) startTrafficReporting() func() {
+	config.meter = new(dbtraffic.Meter)
+	return config.meter.StartReporting()
+}
+
 func (config mysqlSettings) openDatabase() (*sql.DB, error) {
 	return config.openPool(false, false)
 }
@@ -113,8 +118,7 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	// Avoid a separate prepare round trip for each relay snapshot statement
 	// over the SSH tunnel. Keep administrative commands on the original pool.
 	runtimePool := !enroll && !checkOnly && !checkRanking && os.Getenv("RELAYGAUGE_RANKING_LEGACY") != "1"
-	config.meter = new(dbtraffic.Meter)
-	defer config.meter.Report()()
+	defer config.startTrafficReporting()()
 	db, err := config.openPool(false, runtimePool)
 	if err != nil {
 		return err

@@ -61,7 +61,7 @@ func (meter *Meter) record(label Label, delta Counts) {
 	meter.rows[label] = counts
 }
 
-func (meter *Meter) Take() Sample {
+func (meter *Meter) Drain() Sample {
 	meter.mu.Lock()
 	rows := meter.rows
 	meter.rows = nil
@@ -84,7 +84,7 @@ func share(part, total int64) float64 {
 	return float64(part) / float64(total)
 }
 
-func (meter *Meter) Report() func() {
+func (meter *Meter) StartReporting() func() {
 	node := rand.Text()[:12]
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -93,14 +93,15 @@ func (meter *Meter) Report() func() {
 		defer close(done)
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
-		for {
+		for final := false; !final; {
 			select {
 			case <-ctx.Done():
+				final = true
 			case <-ticker.C:
 			}
-			sample := meter.Take()
+			sample := meter.Drain()
 			end := time.Now()
-			seconds := end.Sub(started).Seconds()
+			seconds := max(end.Sub(started), time.Nanosecond).Seconds()
 			total := sample.Total
 			slog.Info("database.traffic", "event", "database.traffic", "node", node, "seconds", seconds,
 				"measured", total, "sql_per_second", float64(total.SQL)/seconds, "bytes", total.Sent+total.Received)
@@ -111,16 +112,13 @@ func (meter *Meter) Report() func() {
 					"bytes", row.Sent+row.Received, "byte_share", share(row.Sent+row.Received, total.Sent+total.Received))
 			}
 			started = end
-			if ctx.Err() != nil {
-				return
-			}
 		}
 	}()
 	return func() { cancel(); <-done }
 }
 
 var categories = []struct{ match, name string }{
-	{"_lock(", "lease"}, {"group_ranking_", "ranking"}, {"codex_relay_active", "progress"},
+	{"codex_relay_active", "progress"}, {"_lock(", "lease"}, {"group_ranking_", "ranking"},
 	{"codex_relay_billing", "billing"}, {"codex_relay_request_cost", "cost"},
 	{"codex_relay_request", "requests"}, {"codex_", "routing"}, {"official_", "prices"},
 	{"auto_pelican", "auto"}, {"model_fingerprint", "fingerprint"}, {"generation_", "generation"},

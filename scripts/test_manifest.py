@@ -6,6 +6,13 @@ import re
 
 TEST_DOMAINS = (
     {
+        "name": "dbtraffic",
+        "kind": "go_package",
+        "prefixes": ("internal/dbtraffic/",),
+        "packages": ("./internal/dbtraffic", "./internal/relaygauge"),
+        "mysql": True,
+    },
+    {
         "name": "openai",
         "kind": "go_package",
         "prefixes": ("internal/openai/",),
@@ -53,8 +60,12 @@ TEST_DOMAINS = (
     },
 )
 
+TRAFFIC_PACKAGE = "./internal/relaygauge"
+TRAFFIC_CALIBRATIONS = ("TestDBTrafficMySQL", "TestDBTrafficLogMySQL", "TestDBTrafficRankingFallbackMySQL")
+TRAFFIC_WINDOW = "TestDBTrafficWindowMySQL"
+
 OPTIONAL_TESTS = {
-    "TestDBTrafficWindowMySQL": "benchmark",
+    TRAFFIC_WINDOW: "benchmark",
     "TestGroupRankingsWriteGateMySQL": "benchmark",
     "TestGroupRankingsScaleMySQL": "benchmark",
     "TestGroupRankingsIncrementalMySQL": "benchmark",
