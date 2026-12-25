@@ -1,4 +1,4 @@
-package fingerprinttest_test
+package relaygauge
 
 import (
 	"bytes"

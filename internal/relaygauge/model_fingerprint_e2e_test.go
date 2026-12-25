@@ -259,22 +259,16 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 	}
 	calibrated := releaseFixture(t, "synthetic-calibrated")
 	rankingOnly := releaseFixtureWithCalibration(t, "synthetic-ranking", false)
-	var packages []map[string]any
 	trusted := map[string]string{
 		"synthetic-calibrated": "d81047b0f7bd0e61a0775c276de39f719bb0c75863559e5325664717204fd130",
 		"synthetic-ranking":    "b6341b37654891dcaef19c700cccf9cbb6e3fbc3f8d67ca874fc6b68403e3084",
 	}
 	for _, pkg := range []fingerprintPackage{calibrated, rankingOnly} {
 		if pkg.Digest != trusted[pkg.Version] {
-			t.Errorf("review changed synthetic package %s: %s", pkg.Version, pkg.Digest)
+			t.Fatalf("review changed synthetic package %s: %s", pkg.Version, pkg.Digest)
 		}
-		packages = append(packages, map[string]any{"version": pkg.Version, "directory": pkg.Directory, "digest": trusted[pkg.Version], "reviewed": true, "replayed": true})
 	}
-	catalog := filepath.Join(t.TempDir(), "catalog.json")
-	data, err := json.Marshal(map[string]any{"nodes": nodes, "packages": packages})
-	if err != nil || os.WriteFile(catalog, data, 0600) != nil {
-		t.Fatal("cannot prepare independent test catalog")
-	}
+	catalog := writeFingerprintCatalog(t, nodes, calibrated, rankingOnly)
 	first := startFingerprintEntry(t, dirs[0], catalog, server.URL)
 	second := startFingerprintEntry(t, dirs[1], catalog, server.URL)
 	var before, after benchmarkState

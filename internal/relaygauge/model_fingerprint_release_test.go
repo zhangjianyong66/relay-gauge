@@ -1,10 +1,12 @@
 package relaygauge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -158,21 +160,39 @@ func TestFingerprintReleaseVerificationAllowsCancelMySQL(t *testing.T) {
 	}
 }
 
-func configureReleases(t *testing.T, entry *store, packages ...fingerprintPackage) {
+func TestFingerprintInvalidCatalogEvent(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	t.Setenv("RELAYGAUGE_FINGERPRINT_RELEASES", filepath.Join(t.TempDir(), "private-fixture"))
+	configureFingerprintRunner(&store{})
+	var record map[string]any
+	if json.Unmarshal(output.Bytes(), &record) != nil || record["event"] != "fingerprint.catalog_invalid" || strings.Contains(output.String(), "private-fixture") {
+		t.Fatal("invalid catalog requires a stable, sanitized event")
+	}
+}
+
+func writeFingerprintCatalog(t *testing.T, nodes []string, packages ...fingerprintPackage) string {
 	t.Helper()
 	var items []map[string]any
 	for _, pkg := range packages {
 		items = append(items, map[string]any{"version": pkg.Version, "directory": pkg.Directory, "digest": pkg.Digest, "reviewed": true, "replayed": true})
 	}
 	path := filepath.Join(t.TempDir(), "catalog.json")
-	data, err := json.Marshal(map[string]any{"nodes": []string{"node-a", "node-b"}, "packages": items})
+	data, err := json.Marshal(map[string]any{"nodes": nodes, "packages": items})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("RELAYGAUGE_FINGERPRINT_RELEASES", path)
+	return path
+}
+
+func configureReleases(t *testing.T, entry *store, packages ...fingerprintPackage) {
+	t.Helper()
+	t.Setenv("RELAYGAUGE_FINGERPRINT_RELEASES", writeFingerprintCatalog(t, []string{"node-a", "node-b"}, packages...))
 	configureFingerprintRunner(entry)
 }
 

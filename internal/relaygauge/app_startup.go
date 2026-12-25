@@ -236,7 +236,7 @@ func configureFingerprintRunner(store *store) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(data, &catalog) != nil {
-		slog.Warn("fingerprint.catalog_invalid")
+		slog.Warn("fingerprint.catalog_invalid", "event", "fingerprint.catalog_invalid")
 		return
 	}
 	slices.Sort(catalog.Nodes)
