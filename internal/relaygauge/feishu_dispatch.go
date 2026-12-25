@@ -1,0 +1,132 @@
+package relaygauge
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"time"
+)
+
+func prepareFeishuSubscription(ctx context.Context, tx *sql.Tx, enabled bool) error {
+	_, err := tx.ExecContext(ctx, `UPDATE feishu_robot SET revision=revision+1,
+		cursor_id=IF(? AND NOT EXISTS(SELECT 1 FROM notification_subscriptions WHERE channel='feishu' AND enabled),
+		(SELECT COALESCE(MAX(id),0) FROM workspace_notifications),cursor_id) WHERE id=1`, enabled)
+	return err
+}
+
+func (h *benchmarkHandler) dispatchFeishu() {
+	defer h.workspace.group.Done()
+	ctx := h.workspace.ctx
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for ctx.Err() == nil && h.nextFeishu(ctx) {
+			}
+		}
+	}
+}
+
+func (h *benchmarkHandler) nextFeishu(ctx context.Context) bool {
+	store := h.workspace
+	var cursor, revision int64
+	err := store.db.QueryRowContext(ctx, `SELECT cursor_id,revision FROM feishu_robot
+		WHERE id=1 AND EXISTS(SELECT 1 FROM notification_subscriptions WHERE channel='feishu' AND enabled)
+		AND cursor_id < (SELECT MAX(id) FROM workspace_notifications)`).Scan(&cursor, &revision)
+	if err != nil {
+		return false
+	}
+	page, err := store.notificationFeed(0, cursor, "all")
+	if err != nil || len(page.Items) == 0 {
+		return false
+	}
+	sub, err := store.notificationSubscription("feishu")
+	if err != nil || !sub.Enabled {
+		return false
+	}
+	robot, status, err := store.feishuConfig("", nil)
+	if err != nil || !status.Configured {
+		return false
+	}
+	for _, item := range page.Items {
+		completed := item.Created
+		if item.Round == 2 && item.Pending && sub.Accepts(item.Event) {
+			err := store.db.QueryRowContext(ctx, `SELECT CAST(UNIX_TIMESTAMP(created_at)*1000 AS SIGNED)
+				FROM workspace_notifications WHERE kind='detection' AND source_id=?`, item.Run.ID).Scan(&completed)
+			if err != nil && err != sql.ErrNoRows {
+				return false
+			}
+			if err == sql.ErrNoRows {
+				created, _ := time.Parse(time.RFC3339, item.Run.CreatedAt)
+				completed = created.UnixMilli()
+			}
+		}
+		if !store.claimFeishu(cursor, revision, item.ID, robot.sealed) {
+			return false
+		}
+		cursor = item.ID
+		if !sub.Accepts(item.Event) || (item.Result == "success" && !item.Pending) {
+			continue
+		}
+		return h.sendFeishu(ctx, robot, robot.text(item, completed), "通知") == nil
+	}
+	return page.More
+}
+
+func (s *store) claimFeishu(cursor, revision, id int64, sealed []byte) bool {
+	var changed int64
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if id > cursor+1 {
+			var earlier int64
+			err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_notifications WHERE id>? AND id<? ORDER BY id LIMIT 1 FOR SHARE`, cursor, id).Scan(&earlier)
+			if err != sql.ErrNoRows {
+				return err
+			}
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE feishu_robot SET cursor_id=? WHERE id=1 AND cursor_id=? AND revision=? AND credentials=?`, id, cursor, revision, sealed)
+		if err != nil {
+			return err
+		}
+		changed, err = result.RowsAffected()
+		return err
+	})
+	return err == nil && changed == 1
+}
+
+var feishuReasons = map[string]string{
+	"first": "首次使用", "expired": "检测过期", "count": "请求量达标", "recovery": "恢复检测", "manual": "手动检测",
+}
+
+func (robot feishuRobot) text(item notification, completed int64) string {
+	run := item.Run
+	summary := "站点：" + robot.field(run.StationName) + "\n分组：" + robot.field(run.GroupName) + "\n模型：" + robot.field(run.Model)
+	link := robot.Origin + item.Link
+	if item.Result == "success" {
+		generated := time.UnixMilli(completed).UTC().Format(time.RFC3339)
+		return summary + "\n触发原因：" + feishuReasons[item.Event] + "\n生成时间：" + generated + "\n评审：" + link
+	}
+	result := map[string]string{"timeout": "生成超时", "error": "生成失败", "fail": "人工判定不过关"}[item.Result]
+	switch item.Event {
+	case "quality_paused":
+		result = "因质量暂停转发：无过关渠道"
+	case "recovery_exhausted":
+		result = "恢复额度耗尽，最后结果：" + result
+	case "auto_failed":
+		result = "自动任务最终" + result
+	case "manual_failed":
+		result = "手动检测" + result
+	}
+	return summary + "\n" + result + "\n处理：" + link
+}
+
+func (robot feishuRobot) field(value string) string {
+	if strings.ContainsAny(value, "<>\r\n") || strings.Contains(value, "://") ||
+		strings.Contains(value, robot.Webhook[strings.LastIndexByte(robot.Webhook, '/')+1:]) ||
+		robot.Secret != "" && strings.Contains(value, robot.Secret) {
+		return "已隐藏"
+	}
+	return value
+}
