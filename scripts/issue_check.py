@@ -1,7 +1,7 @@
 """只读核对 GitHub 父工单和直接子工单的验收清单。"""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 import json
 import re
@@ -60,6 +60,8 @@ class Issue:
     state_reason: Optional[str]
     checked: int
     missing: list[str]
+    body_html: str = field(default="", repr=False)
+    comment_count: Optional[int] = None
 
     @property
     def has_checklist(self):
@@ -95,7 +97,8 @@ def parse_issue(raw):
     for parts in checklist.missing:
         text = " ".join("".join(parts).split())
         missing.append("".join(char for char in text if char.isprintable()))
-    return Issue(match[1], raw["number"], raw["state"], raw.get("state_reason"), checklist.checked, missing)
+    return Issue(match[1], raw["number"], raw["state"], raw.get("state_reason"),
+                 checklist.checked, missing, html, raw.get("comments"))
 
 
 def check_issues(parent_number: int) -> list[Issue]:
