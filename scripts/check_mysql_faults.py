@@ -1,0 +1,85 @@
+"""核验收割器在清理后生成的真实 MySQL 故障凭证。"""
+
+import json
+import signal
+import sys
+
+
+REQUIRED_SELF_TESTS = frozenset({
+    "test_repeated_interrupt_waits_before_removing_directory",
+    "test_error_flood_does_not_create_disk_log",
+    "test_diagnostics_only_emit_error_codes",
+    "test_interrupts_deferred_through_pid_handoff",
+    "test_shutdown_timeout_kills_and_reaps_before_cleanup",
+    "test_unconfirmed_exit_preserves_directory",
+    "test_stalled_guard_is_reaped_without_disk_retry",
+    "test_stopped_guard_before_pid_handoff_processes_disconnect",
+    "test_unexpected_clean_exit_fails",
+    "test_guard_interruption_reaps_server",
+    "test_tmpfs_directory_full_retries_on_disk",
+    "test_tmpfs_failed_cleanup_prevents_disk_start",
+    "test_guard_recovery_deadline_starts_at_injection",
+    "test_faults_cannot_silently_change_storage",
+    "test_checker_rejects_silently_skipped_directory_cleanup",
+    "test_interrupted_final_cleanup_cannot_issue_success",
+    "test_interrupted_checker_removes_private_directory",
+    "test_killed_runner_does_not_leave_running_server",
+    "test_completed_initialization_is_not_a_successful_injection",
+    "test_ci_requires_verified_faults_not_just_phase_names",
+    "test_empty_successful_checker_is_not_coverage",
+    "test_failed_checker_cannot_claim_clean_database",
+    "test_interrupted_orchestrator_waits_for_checker_cleanup",
+    "test_real_mysql_faults_run_on_full_suites_only",
+    "test_fault_injection_checks_control_instance_after_each_phase",
+    "test_successful_empty_framework_suite_is_rejected",
+    "test_framework_rejects_unexpected_skips",
+})
+
+
+def verify_self_tests(passed):
+    if not isinstance(passed, list) or not all(isinstance(name, str) for name in passed):
+        raise RuntimeError("缺少编排器自测结果")
+    missing = REQUIRED_SELF_TESTS.difference(passed)
+    if missing:
+        raise RuntimeError("必要的 MySQL 自测未通过: " + ", ".join(sorted(missing)))
+
+
+def verify_receipt(receipt, phase, storage):
+    guard = phase == "guard"
+    if not isinstance(receipt, dict):
+        raise RuntimeError("缺少 MySQL 故障凭证")
+    killed = -signal.SIGKILL
+    expected = dict(runner_exit=0 if guard else killed, guard_exit=killed if guard else 0,
+                    server_exit=killed if guard else None)
+    for key, value in expected.items():
+        if key not in receipt or type(receipt[key]) is not type(value) or receipt[key] != value:
+            raise RuntimeError(f"MySQL 故障凭证退出状态不符: {phase}/{key}")
+    elapsed = receipt.get("recovery_ms")
+    if (receipt.get("phase") != phase or storage not in ("tmpfs", "磁盘") or receipt.get("storage") != storage
+            or receipt.get("state") != "T" or receipt.get("cleanup") != "pass"
+            or type(elapsed) is not int or not 0 <= elapsed <= 5000):
+        raise RuntimeError(f"MySQL 故障凭证不符: {phase}")
+
+
+def verify_report(report):
+    verify_self_tests(report.get("orchestrator_passed"))
+    required = ["initialize", "running", "guard"]
+    evidence = report.get("mysql_fault_evidence")
+    for name in ("orchestrator_tests", "mysql_fault_tests"):
+        statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
+        if statuses != ["pass"]:
+            raise RuntimeError(f"缺少唯一成功阶段: {name}")
+    if (report.get("mode") != "full" or report.get("status") != "pass" or report.get("cleanup") != "pass"
+            or report.get("mysql_fault_cleanup") != "pass"
+            or report.get("mysql_faults") != required or not isinstance(evidence, list) or len(evidence) != len(required)):
+        raise RuntimeError("缺少完整的真实 MySQL 故障回归或清理结果")
+    for phase, receipt in zip(required, evidence):
+        verify_receipt(receipt, phase, report.get("mysql_storage"))
+
+
+if __name__ == "__main__":
+    try:
+        with open(sys.argv[1]) as stream:
+            verify_report(json.load(stream))
+    except RuntimeError as error:
+        sys.exit(str(error))
