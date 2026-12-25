@@ -103,10 +103,24 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 	// Hash the ID so even legacy IDs fit MySQL's 64-character lock name limit.
 	digest := sha256.Sum256([]byte(record.ID))
 	lock := codexRequestLockPrefix + hex.EncodeToString(digest[:20])
+	var autoDue bool
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		var acquired bool
 		err := requestSnapshotTransaction(ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
 			inserted, err := s.writeCodexRequest(ctx, tx, record)
+			if err == nil && record.CodexCLI && record.Status == "success" && !record.FinishedAt.IsZero() {
+				result, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_cli_requests (request_id)
+					VALUES (?) ON DUPLICATE KEY UPDATE request_id = request_id`, record.ID)
+				if err != nil {
+					return fmt.Errorf("phase=write_cli_source: %w", err)
+				}
+				changed, err := result.RowsAffected()
+				if err != nil || changed == 0 {
+					return err
+				}
+				autoDue, err = countAutoPelicanRequest(ctx, tx, record.ID)
+				return err
+			}
 			if err != nil || !inserted || record.Status != "running" {
 				return err
 			}
@@ -131,6 +145,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 	})
 	if err == nil && !record.FinishedAt.IsZero() {
 		s.wakeCodexBilling()
+		if autoDue {
+			s.wakeScheduler()
+		}
 	}
 	return err
 }
@@ -181,12 +198,6 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 	}
 	if err != nil {
 		return false, fmt.Errorf("phase=clear_legacy_live_metrics: %w", err)
-	}
-	if record.CodexCLI && record.Status == "success" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_cli_requests (request_id)
- VALUES (?) ON DUPLICATE KEY UPDATE request_id = request_id`, record.ID); err != nil {
-			return false, fmt.Errorf("phase=write_cli_source: %w", err)
-		}
 	}
 	if record.StationID != 0 {
 		_, err = tx.ExecContext(ctx, `INSERT INTO codex_relay_request_stations (request_id, station_id, station_name)

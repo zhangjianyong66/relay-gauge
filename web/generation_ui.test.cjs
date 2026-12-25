@@ -453,6 +453,61 @@ test("workspace settings can enable automatic pelican checks every ten minutes",
   assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
 });
 
+test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  const retries = page.node("auto-pelican-retry-count");
+  assert.equal(retries.value, "0");
+  const save = async () => {
+    page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await settle();
+    return page.workspaceSaves.at(-1);
+  };
+  retries.value = "3";
+  const updated = await save();
+  assert.equal(updated.auto_pelican_retry_count, 3);
+  assert.deepEqual(Object.keys(updated).sort(), ["auto_pelican_retry_count", "idle_timeout_ms", "proxy_url", "total_timeout_ms"]);
+  assert.equal((await save()).auto_pelican_retry_count, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_retry_count = 10;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(retries.value, "10");
+  page.node("auto-pelican-mode").value = "requests";
+  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  const trigger = await save();
+  assert.equal(trigger.auto_pelican_mode, "requests");
+  assert.equal(trigger.auto_pelican_retry_count, undefined);
+  page.workspaceSettings.auto_pelican_request_threshold = 37;
+  retries.value = "0";
+  const disabled = await save();
+  assert.equal(disabled.auto_pelican_retry_count, 0);
+  assert.equal(disabled.auto_pelican_request_threshold, undefined);
+});
+
+test("workspace settings can select request-count pelican checks", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(page.node("auto-pelican-mode").value, "time");
+  assert.equal(page.node("auto-pelican-request-threshold").value, "200");
+  assert.equal(page.node("auto-pelican-request-threshold").disabled, true);
+  page.node("auto-pelican-enabled").checked = true;
+  page.node("auto-pelican-mode").value = "requests";
+  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
+  assert.equal(page.node("auto-pelican-custom-interval").disabled, true);
+  assert.equal(page.node("auto-pelican-request-threshold").required, true);
+  page.node("auto-pelican-request-threshold").value = "37";
+  page.node("auto-pelican-retry-count").value = "2";
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "requests");
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 37);
+  assert.equal(page.workspaceSaves[0].auto_pelican_retry_count, 2);
+});
+
 test("history cards open request details and use the saved model in the preview heading", async () => {
   const item = { ...run(1, primary), metrics: { input_tokens: 120, cached_tokens: 96, output_tokens: 24, characters: 9, duration_ms: 1400 } };
   const page = await generationPage([item], [primary]);
