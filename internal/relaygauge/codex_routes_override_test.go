@@ -58,9 +58,7 @@ func qualityOverrideRequest(t *testing.T, workspace *store, target detectionTarg
 
 func qualityOverrideClock(t *testing.T, workspace *store, now time.Time) {
 	t.Helper()
-	if _, err := workspace.conn.ExecContext(t.Context(), "SET timestamp = ?", now.Unix()); err != nil {
-		t.Fatal(err)
-	}
+	setPelicanTestClock(t, now, workspace)
 }
 
 func pausedQualityTarget(t *testing.T, admin *store, db *sql.DB) detectionTarget {
@@ -119,9 +117,11 @@ func TestCodexRouteQualityOverrideMySQL(t *testing.T) {
 
 func TestCodexRouteQualityOverrideDurationsMySQL(t *testing.T) {
 	admin, relay, db := testNodePair(t)
-	target := pausedQualityTarget(t, admin, db)
 	start := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
 	qualityOverrideClock(t, admin, start)
+	target := pausedQualityTarget(t, admin, db)
+	plan := recoveryScenario{first: admin, start: start}
+	plan.expect(t, "waiting", 3, 30)
 	for _, invalid := range []string{"null", "0", "-15", "31", "120.5", `"60"`, "121"} {
 		qualityOverrideRequest(t, admin, target, "POST", invalid, 400)
 	}
@@ -141,6 +141,7 @@ func TestCodexRouteQualityOverrideDurationsMySQL(t *testing.T) {
 		if post().Code != 503 {
 			t.Fatalf("%d-minute override outlived its deadline", minutes)
 		}
+		plan.expect(t, "waiting", 3, 30)
 		start = deadline
 	}
 }
