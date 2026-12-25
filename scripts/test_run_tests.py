@@ -717,10 +717,31 @@ if __name__ == "__main__":
                 report = json.loads(output.read_text())
                 self.assertIn((suite, "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
 
+    def test_affected_and_ci_reject_clean_exit_during_suite_loading(self):
+        suite = "scripts/test_delivery_check.py"
+        self.gitleaks("8.30.1")
+        for phase, source in (("import", "import sys\nsys.exit(0)\n"),
+                              ("load_tests", "def load_tests(loader, tests, pattern):\n    raise SystemExit(0)\n")):
+            (self.repo / suite).write_text(source)
+            for args in (("affected", "--base", self.base), ("delivery",)):
+                with self.subTest(phase=phase, mode=args[0]):
+                    output = self.repo / f"{phase}-{args[0]}.json"
+                    result = self.command(*args, "--report", str(output))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    report = json.loads(output.read_text())
+                    self.assertEqual(report["status"], "fail")
+                    self.assertIn((suite, "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
+
+    def unused_suite_path(self, name):
+        path = Path("scripts") / name
+        while (self.repo / path).exists():
+            path = path.with_stem(path.stem + "_")
+        return path.as_posix()
+
     def test_affected_and_ci_reject_unregistered_and_stale_suites(self):
         stale = "scripts/test_delivery_check.py"
-        renamed = "scripts/test_new_delivery.py"
-        extra = "scripts/test_new_guard.py"
+        renamed = self.unused_suite_path("test_new_delivery.py")
+        extra = self.unused_suite_path("test_new_guard.py")
         (self.repo / stale).rename(self.repo / renamed)
         (self.repo / extra).write_text("pass\n")
         for args in (("affected", "--base", self.base, "--dry-run"), ("delivery",)):
@@ -731,11 +752,11 @@ if __name__ == "__main__":
                     self.assertIn(item, result.stdout)
 
     def test_registering_another_shared_suite_unblocks_selection_and_execution(self):
-        extra = "scripts/test_extra_guard.py"
-        (self.repo / extra).write_text('''import unittest
+        extra = self.unused_suite_path("test_extra_guard.py")
+        (self.repo / extra).write_text(f'''import unittest
 class Extra(unittest.TestCase):
     def test_extra(self):
-        print("executed scripts/test_extra_guard.py")
+        print("executed {extra}")
 ''')
         for args in (("affected", "--base", self.base), ("delivery",)):
             result = self.command(*args)
