@@ -120,8 +120,17 @@ func (s *store) dispatchNextGeneration() bool {
 }
 
 func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error=?,finished_at=CURRENT_TIMESTAMP(3)
-		WHERE accepted_instance=? AND status IN ('queued','running')`, stoppedMessage, instance); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',
+		error=CASE status
+			WHEN 'queued' THEN '受理实例已停止，采样请求尚未发出。'
+			ELSE '受理实例已停止，请求是否已发出未知；不会重放。'
+		END,
+		finished_at=CURRENT_TIMESTAMP(3)
+		WHERE accepted_instance=? AND status IN ('queued','running')`, instance); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE c FROM model_fingerprint_cancel_requests c
+		JOIN model_fingerprint_runs r ON r.id=c.run_id WHERE r.accepted_instance=?`, instance); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM auto_pelican_targets WHERE instance_id = ? AND run_id IS NULL", instance); err != nil {

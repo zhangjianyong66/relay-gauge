@@ -22,13 +22,16 @@ var (
 	errEmptyOutput  = errors.New("模型返回的正文为空。")
 )
 
-func (completion *Completion) readStream(ctx context.Context, body io.Reader, started time.Time, idle *streamIdleTimer, progress func(Metrics)) error {
+func (completion *Completion) readStream(ctx context.Context, body io.Reader, started time.Time, idle *streamIdleTimer, progress func(Metrics), maxResponseBytes int) error {
 	var output strings.Builder
 	var decoder sse.Decoder
 	var buf [32 << 10]byte
 	var eventErr error
 	firstFrame := true
-	remaining := MaxResponseBytes
+	remaining := maxResponseBytes
+	if remaining <= 0 || remaining > MaxResponseBytes {
+		remaining = MaxResponseBytes
+	}
 	for {
 		readSize := min(len(buf), remaining+1)
 		n, readErr := body.Read(buf[:readSize])
@@ -125,6 +128,7 @@ func (completion *Completion) readEvent(frame []byte, output *strings.Builder) (
 func (completion *Completion) terminalEvent(name string, raw json.RawMessage) error {
 	var response struct {
 		Status            string          `json:"status"`
+		Model             string          `json:"model"`
 		Error             json.RawMessage `json:"error"`
 		Usage             json.RawMessage `json:"usage"`
 		IncompleteDetails struct {
@@ -134,6 +138,7 @@ func (completion *Completion) terminalEvent(name string, raw json.RawMessage) er
 	if len(raw) > 0 && json.Unmarshal(raw, &response) != nil {
 		return completion.fail("invalid_stream", errInvalidEvent)
 	}
+	completion.ResponseModel = response.Model
 	completion.recordOutputTokens(response.Usage)
 	switch {
 	case name == "response.failed" || name == "error" || response.Status == "failed":

@@ -691,6 +691,26 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		}
 		id, err := fingerprints.startFingerprintRun(input.WorkID, input.SubmissionID)
 		writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+	case "/api/model-fingerprint/cancel":
+		var input struct {
+			WorkID int64 `json:"work_id"`
+			RunID  int64 `json:"run_id"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || len(data) != 2 || input.WorkID <= 0 || input.RunID <= 0 {
+			writeError(w, http.StatusBadRequest, "作品或运行编号无效。")
+			return
+		}
+		fingerprints, ok := h.store.(interface {
+			cancelFingerprintRun(int64, int64) error
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, map[string]bool{"cancelled": true}, fingerprints.cancelFingerprintRun(input.WorkID, input.RunID))
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget

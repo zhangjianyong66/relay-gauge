@@ -25,6 +25,8 @@ type fingerprintPackage struct {
 	Version    string
 	Candidates []string
 	Calibrated bool
+	Directory  string
+	Digest     string
 }
 
 var fingerprintVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
@@ -45,6 +47,9 @@ type fingerprintTask struct {
 	Route      egressSnapshot
 	Total      time.Duration
 	Idle       time.Duration
+	progress   func(fingerprintResult)
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 type fingerprintRunView struct {
@@ -275,6 +280,9 @@ func (s *store) fingerprintRunsForWork(workID int64) ([]fingerprintRunView, erro
 				&run.SamplingRoute, &run.Parameters, &run.Price, &run.Result, &run.QueueMS, &run.TotalMS, &run.IdleMS); err != nil {
 				return err
 			}
+			if run.Status == "error" && run.Error != nil && *run.Error == "模型指纹运行已取消。" {
+				run.Status = "cancelled"
+			}
 			runs = append(runs, run)
 		}
 		return rows.Err()
@@ -282,19 +290,113 @@ func (s *store) fingerprintRunsForWork(workID int64) ([]fingerprintRunView, erro
 	return runs, err
 }
 
+func (s *store) cancelFingerprintRun(workID, runID int64) error {
+	if workID <= 0 || runID <= 0 {
+		return validationError("作品或运行编号无效。")
+	}
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.closed || s.ctx.Err() != nil {
+		return errStoreUnavailable
+	}
+	var status string
+	var currentError sql.NullString
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := lockGenerationScheduler(ctx, tx); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT status,error FROM model_fingerprint_runs WHERE id=? AND source_work_id=? FOR UPDATE`, runID, workID).Scan(&status, &currentError); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return validationError("模型指纹运行不存在。")
+			}
+			return err
+		}
+		switch status {
+		case "queued":
+			_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='模型指纹运行已取消。',finished_at=CURRENT_TIMESTAMP(3) WHERE id=? AND source_work_id=? AND status='queued'`, runID, workID)
+			return err
+		case "running":
+			_, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests (run_id) VALUES (?)`, runID)
+			return err
+		case "error":
+			if currentError.Valid && currentError.String == "模型指纹运行已取消。" {
+				return nil
+			}
+			return validationError("模型指纹运行已结束，无法取消。")
+		case "success":
+			return validationError("模型指纹运行已结束，无法取消。")
+		default:
+			return validationError("模型指纹运行状态无效。")
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if status == "queued" {
+		delete(s.fingerprintPending, runID)
+		s.wakeScheduler()
+	}
+	if cancel := s.fingerprintCancels[runID]; cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
 func (s *store) dispatchNextFingerprint() {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil || len(s.fingerprintPending) == 0 {
+	if s.closed || s.ctx.Err() != nil {
 		return
 	}
 	var expired []int64
+	var cancelling []int64
+	var queuedOwned []int64
 	var task fingerprintTask
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM model_fingerprint_runs
+		rows, err := tx.QueryContext(ctx, `SELECT r.id FROM model_fingerprint_runs r
+			JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
+			WHERE r.accepted_instance=? AND r.status='running'`, s.instanceID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			cancelling = append(cancelling, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT id FROM model_fingerprint_runs WHERE accepted_instance=? AND status='queued'`, s.instanceID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			queuedOwned = append(queuedOwned, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT id FROM model_fingerprint_runs
 			WHERE status='queued' AND accepted_instance=? AND TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) >= queue_timeout_ms*1000`, s.instanceID)
 		if err != nil {
 			return err
@@ -349,6 +451,20 @@ func (s *store) dispatchNextFingerprint() {
 	if err != nil {
 		return
 	}
+	queued := make(map[int64]bool, len(queuedOwned))
+	for _, id := range queuedOwned {
+		queued[id] = true
+	}
+	for id := range s.fingerprintPending {
+		if !queued[id] {
+			delete(s.fingerprintPending, id)
+		}
+	}
+	for _, id := range cancelling {
+		if cancel := s.fingerprintCancels[id]; cancel != nil {
+			cancel()
+		}
+	}
 	for _, id := range expired {
 		delete(s.fingerprintPending, id)
 	}
@@ -356,21 +472,38 @@ func (s *store) dispatchNextFingerprint() {
 		return
 	}
 	delete(s.fingerprintPending, task.ID)
+	task.ctx, task.cancel = context.WithCancel(s.ctx)
+	s.fingerprintCancels[task.ID] = task.cancel
 	s.group.Go(func() { s.executeFingerprint(task) })
 }
 
 func (s *store) executeFingerprint(task fingerprintTask) {
-	ctx, cancel := context.WithTimeout(s.ctx, task.Total)
+	ctx, cancel := context.WithTimeout(task.ctx, task.Total)
+	task.progress = func(result fingerprintResult) {
+		data, err := json.Marshal(result)
+		if err == nil {
+			_ = s.updateFingerprintProgress(task.ID, data)
+		}
+	}
 	result, err := task.runner(ctx, task)
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
 	cancel()
+	if task.cancel != nil {
+		task.cancel()
+	}
+	s.queueMu.Lock()
+	delete(s.fingerprintCancels, task.ID)
+	s.queueMu.Unlock()
 	reason := result.finalize(task, err)
 	data, err := json.Marshal(result)
 	if err != nil {
 		reason = "模型指纹结果无效。"
 		data = nil
+	}
+	if s.ctx.Err() != nil {
+		return
 	}
 	for s.finishFingerprintRun(task.ID, reason, data) != nil {
 		select {
@@ -382,6 +515,17 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	s.wakeScheduler()
 }
 
+func (s *store) updateFingerprintProgress(id int64, data []byte) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := lockGenerationScheduler(ctx, tx); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=?
+			WHERE id=? AND status='running' AND accepted_instance=?`, data, id, s.instanceID)
+		return err
+	})
+}
+
 func (s *store) finishFingerprintRun(id int64, reason string, data []byte) error {
 	status := "success"
 	if reason != "" {
@@ -391,8 +535,29 @@ func (s *store) finishFingerprintRun(id int64, reason string, data []byte) error
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
+		var current string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM model_fingerprint_runs WHERE id=? AND accepted_instance=? FOR UPDATE`, id, s.instanceID).Scan(&current); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if current != "running" {
+			return nil
+		}
+		var cancellationRequested bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests WHERE run_id=?)`, id).Scan(&cancellationRequested); err != nil {
+			return err
+		}
+		if cancellationRequested {
+			status, reason = "error", "模型指纹运行已取消。"
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,finished_at=CURRENT_TIMESTAMP(3)
-			WHERE id=? AND status='running' AND accepted_instance=?`, status, reason, data, id, s.instanceID)
+			WHERE id=? AND status=? AND accepted_instance=?`, status, reason, data, id, current, s.instanceID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM model_fingerprint_cancel_requests WHERE run_id=?`, id)
 		return err
 	})
 }

@@ -15,17 +15,27 @@ type fingerprintPrice struct {
 }
 
 type fingerprintQuestion struct {
-	Number        int     `json:"number"`
-	Sent          bool    `json:"sent"`
-	Completed     bool    `json:"completed"`
-	ReturnedModel string  `json:"returned_model"`
-	Parsed        int     `json:"parsed"`
-	DurationMS    int64   `json:"duration_ms"`
-	InputTokens   *int64  `json:"input_tokens"`
-	CachedTokens  *int64  `json:"cached_tokens"`
-	OutputTokens  *int64  `json:"output_tokens"`
-	EstimateUSD   *string `json:"estimate_usd"`
-	CostReason    string  `json:"cost_reason,omitempty"`
+	Number               int     `json:"number"`
+	ExpectedCount        int     `json:"expected_count"`
+	MinimumCount         int     `json:"minimum_count"`
+	Sent                 bool    `json:"sent"`
+	Completed            bool    `json:"completed"`
+	Status               string  `json:"status,omitempty"`
+	ReturnedModel        string  `json:"returned_model"`
+	ResponseModelMissing bool    `json:"response_model_missing,omitempty"`
+	ResponseModelDiffers bool    `json:"response_model_differs,omitempty"`
+	Parsed               int     `json:"parsed"`
+	Scoring              int     `json:"scoring"`
+	DurationMS           int64   `json:"duration_ms"`
+	InputTokens          *int64  `json:"input_tokens"`
+	CachedTokens         *int64  `json:"cached_tokens"`
+	TotalTokens          *int64  `json:"total_tokens"`
+	OutputTokens         *int64  `json:"output_tokens"`
+	EstimateUSD          *string `json:"estimate_usd"`
+	Currency             string  `json:"currency,omitempty"`
+	CostReason           string  `json:"cost_reason,omitempty"`
+	FailureKind          string  `json:"failure_kind,omitempty"`
+	Error                string  `json:"error,omitempty"`
 }
 
 type fingerprintCandidate struct {
@@ -35,10 +45,12 @@ type fingerprintCandidate struct {
 }
 
 type fingerprintResult struct {
-	Questions   []fingerprintQuestion  `json:"questions"`
-	EstimateUSD *string                `json:"estimate_usd"`
-	Ranking     []fingerprintCandidate `json:"ranking,omitempty"`
-	Calibration string                 `json:"calibration,omitempty"`
+	Questions      []fingerprintQuestion  `json:"questions"`
+	EstimateUSD    *string                `json:"estimate_usd"`
+	Ranking        []fingerprintCandidate `json:"ranking,omitempty"`
+	Calibration    string                 `json:"calibration,omitempty"`
+	CandidateCount int                    `json:"candidate_count"`
+	PackageVersion string                 `json:"package_version"`
 }
 
 func (result *fingerprintResult) estimate(price fingerprintPrice) {
@@ -104,6 +116,12 @@ func (result fingerprintResult) validRanking(pack fingerprintPackage) bool {
 }
 
 func (result *fingerprintResult) finalize(task fingerprintTask, runErr error) string {
+	if result.CandidateCount == 0 {
+		result.CandidateCount = len(task.Package.Candidates)
+	}
+	if result.PackageVersion == "" {
+		result.PackageVersion = task.Package.Version
+	}
 	result.estimate(task.Price)
 	result.Calibration = ""
 	reason := result.failure(task.Package, runErr)
@@ -126,13 +144,16 @@ func (result fingerprintResult) failure(pack fingerprintPackage, runErr error) s
 	case runErr != nil:
 		return "模型指纹执行器失败。"
 	}
-	minimum := [...]int{163, 172, 180}
-	if len(result.Questions) != len(minimum) {
+	if len(result.Questions) != len(fingerprintChallenges) {
 		return "模型指纹题目未完成。"
 	}
 	var model string
 	for index, question := range result.Questions {
-		if !question.Sent || !question.Completed || question.Parsed < minimum[index] {
+		minimum := question.MinimumCount
+		if minimum <= 0 {
+			minimum = minimumFingerprintNumbers(fingerprintChallenges[index].ExpectedCount)
+		}
+		if !question.Sent || !question.Completed || question.Parsed < minimum {
 			return "模型指纹回答未达到评分要求。"
 		}
 		if question.ReturnedModel != "" {

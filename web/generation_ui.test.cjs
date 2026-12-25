@@ -1724,3 +1724,55 @@ test("分组缩略图仅加载可见作品，并为连续刷新保留连接", as
   frames[1].dispatchEvent(new Event("load"));
   assert.equal(frames[3].src, undefined);
 });
+
+test("作品预览旁证默认只读历史，明确点击后才提交", async () => {
+  const current = run(8, primary);
+  const page = await generationPage([current], [primary]);
+  const originalFetch = page.context.fetch;
+  const fingerprint = [];
+  const submissions = [];
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/model-fingerprint/runs?work_id=8") return Response.json(fingerprint);
+    if (path === "/api/model-fingerprint/runs") {
+      submissions.push(JSON.parse(options.body));
+      fingerprint.push({ id: 11, work_id: 8, status: "queued", model: primary.model, created_at: new Date().toISOString() });
+      return Response.json({ id: 11 }, { status: 202 });
+    }
+    return originalFetch(path, options);
+  };
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(8).preview.click();
+  await settle();
+  assert.equal(submissions.length, 0);
+  assert.match(page.node("preview-fingerprint-status").textContent, /未运行/);
+  page.node("preview-fingerprint-start").click();
+  await settle();
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].work_id, 8);
+  assert.match(page.node("preview-fingerprint-status").textContent, /排队中/);
+});
+
+test("作品预览旁证显示运行中的当前题次和已记录事实", async () => {
+  const current = run(8, primary);
+  const page = await generationPage([current], [primary]);
+  const originalFetch = page.context.fetch;
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/model-fingerprint/runs?work_id=8") return Response.json([{
+      id: 11, work_id: 8, status: "running", model: primary.model,
+      package_version: "dubias-fixed-zh-en-zh-v1", sampling_route: { mode: "direct" },
+      created_at: new Date(Date.now() - 2500).toISOString(), started_at: new Date(Date.now() - 2000).toISOString(),
+      result: { candidate_count: 89, questions: [{ completed: true, parsed: 296, duration_ms: 700, returned_model: "gpt-5-nano" }] },
+    }]);
+    return originalFetch(path, options);
+  };
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  page.historyRow(primary).cards.get(8).preview.click();
+  await settle();
+  assert.match(page.node("preview-fingerprint-status").textContent, /采样中/);
+  assert.match(page.node("preview-fingerprint-result").textContent, /正在采样第 2\/3 题/);
+  assert.match(page.node("preview-fingerprint-result").textContent, /gpt-5-nano/);
+});

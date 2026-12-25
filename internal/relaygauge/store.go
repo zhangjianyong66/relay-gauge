@@ -160,6 +160,7 @@ type store struct {
 	pendingTasks             map[int64]runTask
 	fingerprintPackage       fingerprintPackage
 	fingerprintPending       map[int64]fingerprintTask
+	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
 	closed                   bool
 	group                    sync.WaitGroup
@@ -257,6 +258,7 @@ func (s *store) start(ctx context.Context, database string) error {
 	s.billingWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
+	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
 		return err
@@ -632,6 +634,10 @@ func (s *store) initialize(ctx context.Context) error {
 			KEY fingerprint_queue (status, id),
 			KEY fingerprint_group_active (group_id, status)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_cancel_requests (
+			run_id BIGINT NOT NULL PRIMARY KEY,
+			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,
             enabled BOOLEAN NOT NULL DEFAULT FALSE,

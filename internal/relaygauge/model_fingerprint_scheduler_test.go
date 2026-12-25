@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,6 +171,107 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 	}
 	release <- struct{}{}
 	waitFingerprintStatus(t, db, newRunID, "success")
+}
+
+func TestGenerationModelFingerprintCancellationSharedMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "指纹取消测试站", BaseURL: "https://fingerprint-cancel.workbench.test", Groups: []GroupInput{
+		{Name: "运行组", Model: "gpt-5-mini", APIKey: "fixture-key"},
+		{Name: "排队组", Model: "gpt-5-mini", APIKey: "fixture-key"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	runningWork := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "generated-route")
+	queuedWork := insertReviewableWork(t, db, station.ID, station.Groups[1].ID, "generated-route")
+	owner.fingerprintPackage = testFingerprintPackage()
+	peer.fingerprintPackage = testFingerprintPackage()
+	started := make(chan int64, 1)
+	runner := func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		started <- task.ID
+		<-ctx.Done()
+		return fingerprintResult{}, ctx.Err()
+	}
+	owner.fingerprintRunner = runner
+	peer.fingerprintRunner = runner
+
+	runningID, err := owner.startFingerprintRun(runningWork, "fe5a5aa6-9047-4b22-9c30-c340d5710010")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-started:
+		if got != runningID {
+			t.Fatalf("started run %d, want %d", got, runningID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fingerprint run did not start")
+	}
+	queuedID, err := peer.startFingerprintRun(queuedWork, "fe5a5aa6-9047-4b22-9c30-c340d5710011")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.cancelFingerprintRun(queuedWork, queuedID); err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, queuedID, "error")
+	if err := peer.cancelFingerprintRun(runningWork, runningID); err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, runningID, "error")
+	for _, workID := range []int64{runningWork, queuedWork} {
+		runs, err := peer.fingerprintRunsForWork(workID)
+		if err != nil || len(runs) != 1 || runs[0].Status != "cancelled" {
+			t.Fatalf("fingerprint cancellation view for work %d = %+v, %v", workID, runs, err)
+		}
+	}
+}
+
+func TestGenerationModelFingerprintStoppedInstanceIsNotReplayedMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "指纹中断测试站", BaseURL: "https://fingerprint-stop.workbench.test", Groups: []GroupInput{
+		{Name: "中断组", Model: "gpt-5-mini", APIKey: "fixture-key"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	workID := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "generated-route")
+	owner.fingerprintPackage = testFingerprintPackage()
+	peer.fingerprintPackage = testFingerprintPackage()
+	started := make(chan int64, 1)
+	var calls atomic.Int64
+	runner := func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		calls.Add(1)
+		started <- task.ID
+		<-ctx.Done()
+		return fingerprintResult{}, ctx.Err()
+	}
+	owner.fingerprintRunner = runner
+	peer.fingerprintRunner = runner
+	runID, err := owner.startFingerprintRun(workID, "fe5a5aa6-9047-4b22-9c30-c340d5710012")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fingerprint run did not start")
+	}
+	owner.close()
+	waitFingerprintStatus(t, db, runID, "error")
+	var message string
+	if err := db.QueryRowContext(t.Context(), `SELECT error FROM model_fingerprint_runs WHERE id=?`, runID).Scan(&message); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(message, "是否已发出未知") || !strings.Contains(message, "不会重放") {
+		t.Fatalf("interrupted run reason = %q", message)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("run was replayed after accepting instance stopped: %d executions", got)
+	}
 }
 
 func TestGenerationFingerprintIndependentSlotsMySQL(t *testing.T) {
