@@ -11,6 +11,7 @@ const workspacePages = new Set(chrome.runtime.getManifest().externally_connectab
   return url.origin + "/";
 }));
 const productionWorkspace = workspacePages.values().next().value;
+importScripts("desktop.js");
 const bridgeVersion = 9;
 const sites = new Map([
   ["neko", {

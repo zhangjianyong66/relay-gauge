@@ -32,6 +32,8 @@ func TestBrowserImportRequiresWorkspaceAndShipsLoadableExtension(t *testing.T) {
 	defer manifest.Close()
 	var extension struct {
 		ManifestVersion         int      `json:"manifest_version"`
+		Permissions             []string `json:"permissions"`
+		OptionalPermissions     []string `json:"optional_permissions"`
 		HostPermissions         []string `json:"host_permissions"`
 		OptionalHostPermissions []string `json:"optional_host_permissions"`
 		ExternallyConnectable   struct {
@@ -49,8 +51,13 @@ func TestBrowserImportRequiresWorkspaceAndShipsLoadableExtension(t *testing.T) {
 			t.Errorf("Chrome manifest is missing host permission %s", host)
 		}
 	}
-	if !slices.Equal(extension.OptionalHostPermissions, []string{"https://*/*"}) || len(extension.HostPermissions) != 3 {
+	if !slices.Equal(extension.OptionalHostPermissions, []string{"https://*/*"}) || len(extension.HostPermissions) != 5 ||
+		!slices.Equal(extension.HostPermissions[3:], extension.ExternallyConnectable.Matches) {
 		t.Error("extension should request access for arbitrary sites only when needed")
+	}
+	if !slices.Contains(extension.Permissions, "alarms") || slices.Contains(extension.Permissions, "notifications") ||
+		!slices.Contains(extension.OptionalPermissions, "notifications") {
+		t.Error("desktop notifications must require separate consent")
 	}
 	if !slices.Equal(extension.ExternallyConnectable.Matches, []string{"https://workbench.example/*", "https://secondary.workbench.example/*"}) {
 		t.Fatalf("unexpected extension workspace match patterns: %v", extension.ExternallyConnectable.Matches)

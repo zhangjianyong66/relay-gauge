@@ -158,6 +158,7 @@
     polling = true;
     try {
       const summary = await request(endpoint + "/summary");
+      if (summary.latest_id !== latest) window.relaygaugeDesktop?.seen(summary.latest_id);
       if (summary.latest_id !== latest || summary.unread !== unread || summary.judged !== judged) refreshNeeded = true;
       judged = summary.judged;
       unread = summary.unread;
@@ -284,6 +285,7 @@
         const actions = element("div", "modal-actions");
         actions.append(status, save);
         byId("notification-" + channel).replaceChildren(checkbox(channel, "启用" + title, sub.enabled), choices, actions);
+        if (channel === "browser") window.relaygaugeDesktop?.attach(byId("notification-browser"));
       }
       message.hidden = true;
     } catch (error) {

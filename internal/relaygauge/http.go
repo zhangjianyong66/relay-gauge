@@ -138,6 +138,9 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/quality":
 		h.codexQuality(w, r)
 		return
+	case "/api/codex/quality/override":
+		h.codexQualityOverride(w, r)
+		return
 	}
 
 	switch r.Method {
@@ -190,6 +193,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		writeAsset(w, "review-reminders.js", "text/javascript")
 	case "/browser-extension.zip":
 		h.writeBrowserExtension(w, r)
+	case "/desktop-notifications.js":
+		writeAsset(w, "desktop-notifications.js", "text/javascript")
 	case "/api/model-settings":
 		model, err := h.store.loadDefaultGPTModel()
 		writeStoreResult(w, http.StatusOK, map[string]string{"default_model": model}, err)
@@ -260,6 +265,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.notificationSettings(w, nil)
 	case "/api/notifications/feishu":
 		h.feishuSettings(w, r, nil)
+	case "/api/notifications/browser":
+		h.browserNotifications(w, r)
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)

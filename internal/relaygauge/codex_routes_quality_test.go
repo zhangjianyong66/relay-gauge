@@ -47,16 +47,20 @@ func qualityRelay(t *testing.T, workspace *store, observed func(string)) func() 
 		t.Fatal(err)
 	}
 	handler := newHandler(workspace, false)
-	handler.responses.SetTransportOverride(relayTestTransport(func(request *http.Request) (*http.Response, error) {
-		observed(strings.TrimSuffix(request.URL.Host, ".fixture.example"))
-		reply := `{"id":"chatcmpl-fixture","object":"chat.completion","model":"gpt-5.5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}, nil
-	}))
+	useQualityUpstream(handler, observed)
 	return func() *httptest.ResponseRecorder {
 		request := newWebJSON("/v1/chat/completions", `{"model":"gpt-5.5","messages":[{"role":"user","content":"fixture"}]}`)
 		request.Header.Set("Authorization", "Bearer "+key)
 		return callWeb(handler, request, nil)
 	}
+}
+
+func useQualityUpstream(handler *benchmarkHandler, observed func(string)) {
+	handler.responses.SetTransportOverride(relayTestTransport(func(request *http.Request) (*http.Response, error) {
+		observed(strings.TrimSuffix(request.URL.Host, ".fixture.example"))
+		reply := `{"id":"chatcmpl-fixture","object":"chat.completion","model":"gpt-5.5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}))
 }
 
 func TestCodexRouteQualityMySQL(t *testing.T) {
