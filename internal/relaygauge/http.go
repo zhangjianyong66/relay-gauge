@@ -132,6 +132,9 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/routes":
 		h.codexRoutes(w, r)
 		return
+	case "/api/codex/quality":
+		h.codexQuality(w, r)
+		return
 	}
 
 	switch r.Method {
@@ -178,6 +181,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		writeAsset(w, path[1:], "text/css")
 	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
 		writeAsset(w, path[1:], "text/javascript")
+	case "/review-reminders.js":
+		writeAsset(w, "review-reminders.js", "text/javascript")
 	case "/browser-extension.zip":
 		h.writeBrowserExtension(w, r)
 	case "/api/model-settings":
@@ -244,6 +249,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.getGroupRankings(w, r)
 	case "/api/notifications", "/api/notifications/summary":
 		h.getNotifications(w, r)
+	case "/api/notifications/reminder":
+		h.reviewReminderSettings(w, nil)
 	case "/api/notifications/subscriptions":
 		h.notificationSettings(w, nil)
 	case "/api/state":
@@ -386,6 +393,10 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "/api/notifications/subscriptions" {
 		h.notificationSettings(w, data)
+		return
+	}
+	if path == "/api/notifications/reminder" {
+		h.reviewReminderSettings(w, data)
 		return
 	}
 	if action, ok := strings.CutPrefix(path, "/api/notifications/"); ok {
