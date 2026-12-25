@@ -184,10 +184,10 @@ func (s *store) workspaceSettings() (workspaceSettings, error) {
 		}
 		result.Detection = detectionTimeoutSettingsResponse(timeouts)
 		return tx.QueryRowContext(ctx, `SELECT a.enabled, a.interval_minutes, a.next_check_ms,
-			r.mode, r.request_threshold
+			r.mode, r.request_threshold, r.retry_count
 			FROM auto_pelican_settings a JOIN auto_pelican_request_settings r ON r.id = 1
 			WHERE a.id = 1`).Scan(&result.Enabled, &result.IntervalMinutes, &result.NextCheckMS,
-			&result.Mode, &result.RequestThreshold)
+			&result.Mode, &result.RequestThreshold, &result.RetryCount)
 	})
 	return result, err
 }

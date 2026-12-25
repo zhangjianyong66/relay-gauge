@@ -12,12 +12,15 @@ type autoPelicanSettings struct {
 	NextCheckMS      int64  `json:"auto_pelican_next_check_ms"`
 	Mode             string `json:"auto_pelican_mode"`
 	RequestThreshold uint32 `json:"auto_pelican_request_threshold"`
+	RetryCount       int    `json:"auto_pelican_retry_count"`
 	requestCount     int64
+	retryCountSet    bool
 }
 
 const (
-	autoPelicanModeTime     = "time"
-	autoPelicanModeRequests = "requests"
+	autoPelicanModeTime      = "time"
+	autoPelicanModeRequests  = "requests"
+	maxAutoPelicanRetryCount = 10
 )
 
 func (settings autoPelicanSettings) validTrigger() bool {
@@ -31,10 +34,10 @@ func (settings autoPelicanSettings) intervalMS() int64 {
 func lockAutoPelican(ctx context.Context, tx *sql.Tx) (autoPelicanSettings, error) {
 	var settings autoPelicanSettings
 	err := tx.QueryRowContext(ctx, `SELECT a.enabled, a.interval_minutes, a.next_check_ms,
-  r.mode, r.request_threshold, r.request_count
+  r.mode, r.request_threshold, r.retry_count, r.request_count
   FROM auto_pelican_settings a JOIN auto_pelican_request_settings r ON r.id = 1
   WHERE a.id = 1 FOR UPDATE`).Scan(&settings.Enabled, &settings.IntervalMinutes, &settings.NextCheckMS,
-		&settings.Mode, &settings.RequestThreshold, &settings.requestCount)
+		&settings.Mode, &settings.RequestThreshold, &settings.RetryCount, &settings.requestCount)
 	return settings, err
 }
 
@@ -53,23 +56,32 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 		settings.Mode = previous.Mode
 		settings.RequestThreshold = previous.RequestThreshold
 	}
+	if !settings.retryCountSet {
+		settings.RetryCount = previous.RetryCount
+	}
+	if settings.RetryCount < 0 || settings.RetryCount > maxAutoPelicanRetryCount {
+		return validationError("自动鹈鹕测试失败重试次数必须为 0–10 次。")
+	}
 	if !settings.validTrigger() {
 		return validationError("请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
 	}
-	if previous.Enabled == settings.Enabled && previous.IntervalMinutes == settings.IntervalMinutes &&
-		previous.Mode == settings.Mode && previous.RequestThreshold == settings.RequestThreshold {
+	triggerChanged := previous.Enabled != settings.Enabled || previous.IntervalMinutes != settings.IntervalMinutes ||
+		previous.Mode != settings.Mode || previous.RequestThreshold != settings.RequestThreshold
+	if !triggerChanged && previous.RetryCount == settings.RetryCount {
 		return nil
 	}
-	if !settings.Enabled {
+	if triggerChanged && !settings.Enabled {
 		if err := cancelQueuedAutoPelican(ctx, tx); err != nil {
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE auto_pelican_settings SET enabled = ?, interval_minutes = ?,
-  next_check_ms = IF(?, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) + ?, 0) WHERE id = 1`,
-		settings.Enabled, settings.IntervalMinutes, settings.Enabled && settings.Mode == autoPelicanModeTime, settings.intervalMS())
-	if err != nil {
-		return err
+	if triggerChanged {
+		_, err = tx.ExecContext(ctx, `UPDATE auto_pelican_settings SET enabled = ?, interval_minutes = ?,
+	  next_check_ms = IF(?, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) + ?, 0) WHERE id = 1`,
+			settings.Enabled, settings.IntervalMinutes, settings.Enabled && settings.Mode == autoPelicanModeTime, settings.intervalMS())
+		if err != nil {
+			return err
+		}
 	}
 	resetRequests := previous.Enabled != settings.Enabled || previous.Mode != settings.Mode || previous.RequestThreshold != settings.RequestThreshold
 	if resetRequests {
@@ -78,8 +90,8 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 		}
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE auto_pelican_request_settings
-		SET mode = ?, request_threshold = ?, request_count = IF(?, 0, request_count)
-		WHERE id = 1`, settings.Mode, settings.RequestThreshold, resetRequests)
+		SET mode = ?, request_threshold = ?, retry_count = ?, request_count = IF(?, 0, request_count)
+		WHERE id = 1`, settings.Mode, settings.RequestThreshold, settings.RetryCount, resetRequests)
 	return err
 }
 
@@ -93,4 +105,17 @@ func countAutoPelicanRequest(ctx context.Context, tx *sql.Tx, requestID string) 
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE auto_pelican_request_settings SET request_count = request_count + 1 WHERE id = 1")
 	return settings.requestCount+1 >= int64(settings.RequestThreshold), err
+}
+
+func (s *store) prepareAutoPelicanRetry(task runTask) bool {
+	var allowed bool
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT a.enabled AND NOT EXISTS (
+			SELECT 1 FROM relay_group_bindings WHERE group_id = ? AND unavailable = 1)
+			FROM auto_pelican_settings a WHERE a.id = 1 FOR UPDATE`, task.groupID).Scan(&allowed); err != nil || !allowed {
+			return err
+		}
+		return clearGenerationProgress(ctx, tx, task.id)
+	})
+	return err == nil && allowed && s.ctx.Err() == nil
 }

@@ -399,6 +399,37 @@ test("workspace settings can enable automatic pelican checks every ten minutes",
   assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
 });
 
+test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  const retries = page.node("auto-pelican-retry-count");
+  assert.equal(retries.value, "0");
+  const save = async () => {
+    page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await settle();
+    return page.workspaceSaves.at(-1);
+  };
+  retries.value = "3";
+  const updated = await save();
+  assert.equal(updated.auto_pelican_retry_count, 3);
+  assert.equal(updated.auto_pelican_mode, "time");
+  assert.equal(updated.auto_pelican_interval_minutes, 5);
+  assert.equal((await save()).auto_pelican_retry_count, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_retry_count = 10;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(retries.value, "10");
+  page.node("auto-pelican-mode").value = "requests";
+  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  assert.equal((await save()).auto_pelican_retry_count, 10);
+  retries.value = "0";
+  const disabled = await save();
+  assert.equal(disabled.auto_pelican_retry_count, 0);
+  assert.equal(disabled.auto_pelican_request_threshold, 200);
+});
+
 test("workspace settings can select request-count pelican checks", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();

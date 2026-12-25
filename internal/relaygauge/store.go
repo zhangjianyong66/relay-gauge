@@ -133,6 +133,7 @@ type runTask struct {
 	owner           *store
 	totalTimeout    time.Duration
 	idleTimeout     time.Duration
+	autoRetries     int
 }
 
 type store struct {
@@ -651,6 +652,7 @@ func (s *store) initialize(ctx context.Context) error {
 			id TINYINT NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',
 			request_threshold INT UNSIGNED NOT NULL DEFAULT 200,
+			retry_count INT UNSIGNED NOT NULL DEFAULT 0,
 			request_count BIGINT UNSIGNED NOT NULL DEFAULT 0
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_counted_requests (
@@ -1141,6 +1143,12 @@ func (s *store) completeRun(task runTask) {
 		}
 	} else {
 		html, metrics, err = s.generateWithProgress(task)
+		for retry := 0; err != nil && retry < task.autoRetries && s.ctx.Err() == nil; retry++ {
+			if !s.prepareAutoPelicanRetry(task) {
+				break
+			}
+			html, metrics, err = s.generateWithProgress(task)
+		}
 	}
 	status := "success"
 	var output, message any = html, nil

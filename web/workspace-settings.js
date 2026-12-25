@@ -1127,6 +1127,7 @@
   const autoInterval = byId("auto-pelican-interval");
   const autoCustom = byId("auto-pelican-custom-interval");
   const autoRequestThreshold = byId("auto-pelican-request-threshold");
+  const autoRetryCount = byId("auto-pelican-retry-count");
   const autoRequestThresholdField = byId("auto-pelican-request-threshold-field");
   const syncAutoMode = () => {
     const requestMode = autoMode.value === "requests";
@@ -1161,8 +1162,12 @@
       autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
       autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
       autoRequestThreshold.value = String(settings.auto_pelican_request_threshold ?? 200);
+      autoRetryCount.value = String(settings.auto_pelican_retry_count ?? 0);
       syncAutoMode();
-      savedAuto = { enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value, threshold: Number(autoRequestThreshold.value) };
+      savedAuto = {
+        enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value,
+        threshold: Number(autoRequestThreshold.value), retryCount: Number(autoRetryCount.value),
+      };
       detectionTimeoutSave.disabled = false;
     }).catch((error) => {
       setMessage(detectionTimeoutMessage, error.message, true);
@@ -1179,14 +1184,16 @@
       mode: autoMode.value,
       interval: autoInterval.disabled ? savedAuto.interval : Number(autoInterval.value === "custom" ? autoCustom.value : autoInterval.value),
       threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
+      retryCount: Number(autoRetryCount.value),
     };
-    const changed = auto.enabled !== savedAuto.enabled || auto.interval !== savedAuto.interval || auto.mode !== savedAuto.mode || auto.threshold !== savedAuto.threshold;
+    const changed = Object.keys(auto).some((key) => auto[key] !== savedAuto[key]);
     void request("/api/workspace-settings", {
       ...(changed && {
         auto_pelican_enabled: auto.enabled,
         auto_pelican_interval_minutes: auto.interval,
         auto_pelican_mode: auto.mode,
         auto_pelican_request_threshold: auto.threshold,
+        auto_pelican_retry_count: auto.retryCount,
       }),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,

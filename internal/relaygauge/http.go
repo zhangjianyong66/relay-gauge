@@ -545,7 +545,12 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		var proxyURL string
 		var view detectionTimeoutSettingsView
 		var auto *autoPelicanSettings
-		if len(data) == 5 || len(data) == 7 {
+		fieldCount := len(data)
+		retryRaw, hasRetry := data["auto_pelican_retry_count"]
+		if hasRetry {
+			fieldCount--
+		}
+		if fieldCount == 5 || fieldCount == 7 {
 			var enabled *bool
 			var minutes int
 			if json.Unmarshal(data["auto_pelican_enabled"], &enabled) != nil || enabled == nil ||
@@ -554,12 +559,20 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			auto = &autoPelicanSettings{Enabled: *enabled, IntervalMinutes: minutes}
-			if len(data) == 7 {
+			if fieldCount == 7 {
 				if json.Unmarshal(data["auto_pelican_mode"], &auto.Mode) != nil ||
 					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
 					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
 					return
 				}
+			}
+			if hasRetry {
+				var retries *int
+				if json.Unmarshal(retryRaw, &retries) != nil || retries == nil || *retries < 0 || *retries > maxAutoPelicanRetryCount {
+					writeError(w, http.StatusBadRequest, "自动鹈鹕测试失败重试次数必须为 0–10 次。")
+					return
+				}
+				auto.RetryCount, auto.retryCountSet = *retries, true
 			}
 		}
 		if (len(data) != 3 && auto == nil) || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
