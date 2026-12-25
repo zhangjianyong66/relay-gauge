@@ -6,6 +6,11 @@ import sys
 
 
 REQUIRED_SELF_TESTS = frozenset({
+    "test_git_checks_stop_formal_execution_between_suites",
+    "test_formal_replays_selection_and_requires_completed_stages",
+    "test_formal_requires_actual_go_and_node_results",
+    "test_verify_requires_mysql_identity_inventory_faults_and_cleanup",
+    "test_browser_requires_both_executed_scenarios_and_versions",
     "test_preflight_only_is_not_a_test_or_reusable_pass",
     "test_probe_timeout_reaps_detached_child_and_reports_other_failures",
     "test_mysql_preflight_is_static_and_honors_disk_policy",
@@ -67,6 +72,12 @@ def verify_receipt(receipt, phase, storage):
 
 
 def verify_report(report):
+    if report.get("mode") != "full":
+        raise RuntimeError("需要完整 full 报告")
+    verify_faults(report)
+
+
+def verify_faults(report):
     verify_self_tests(report.get("orchestrator_passed"))
     required = ["initialize", "running", "guard"]
     evidence = report.get("mysql_fault_evidence")
@@ -74,7 +85,7 @@ def verify_report(report):
         statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
         if statuses != ["pass"]:
             raise RuntimeError(f"缺少唯一成功阶段: {name}")
-    if (report.get("mode") != "full" or report.get("status") != "pass" or report.get("cleanup") != "pass"
+    if (report.get("status") != "pass" or report.get("cleanup") != "pass"
             or report.get("mysql_fault_cleanup") != "pass"
             or report.get("mysql_faults") != required or not isinstance(evidence, list) or len(evidence) != len(required)):
         raise RuntimeError("缺少完整的真实 MySQL 故障回归或清理结果")

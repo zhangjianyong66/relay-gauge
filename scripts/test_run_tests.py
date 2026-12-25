@@ -636,7 +636,7 @@ class DeliverySelectionTests(unittest.TestCase):
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
                      "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
-                     "runner_preflight.py"):
+                     "runner_preflight.py", "runner_evidence.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
@@ -659,6 +659,285 @@ class Example(unittest.TestCase):
     def command(self, *args):
         return subprocess.run(["./scripts/test.sh", *args], cwd=self.repo, env=self.env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+
+    def commit(self):
+        (self.repo / ".gitignore").write_text("__pycache__/\n.venv/\n")
+        self.git("add", "-A")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "fixture", "--allow-empty")
+        return self.git("rev-parse", "HEAD")
+
+    def test_formal_requires_explicit_clean_revision_and_new_report(self):
+        base = self.commit()
+        (self.repo / "scripts/issue_check.py").write_text("pass\n")
+        commit = self.commit()
+        self.git("checkout", "-q", "--detach")
+        command = ("affected", "--base", base)
+        result, report = self.reported(*command)
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(report["formal"])
+        self.assertFalse(report["evidence"]["valid"])
+        self.verify(dict(report, formal=True, evidence={"valid": True, "reasons": []}), commit, code=1)
+        result, report = self.reported(*command, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["commit"], commit)
+        self.assertEqual(report["tree"], self.git("rev-parse", "HEAD^{tree}"))
+        self.assertEqual(report["base"], base)
+        self.assertTrue(report["evidence"]["valid"])
+        path = self.tools / "report.json"
+        for flags in ((), ("--report", path)):
+            self.assertNotEqual(self.command(*command, "--formal", *flags).returncode, 0)
+        self.assertEqual(json.loads(path.read_text()), report)
+        for flags in ((), ("--base", "HEAD"), ("--base", self.base), ("--base", "missing")):
+            target = self.tools / "new.json"
+            target.unlink(missing_ok=True)
+            self.assertNotEqual(self.command("affected", "--formal", *flags, "--report", target).returncode, 0)
+
+    def test_git_checks_stop_formal_execution_between_suites(self):
+        base = self.commit()
+        suite = self.repo / "scripts/test_delivery_check.py"
+        with suite.open("a") as stream:
+            stream.write('        import subprocess\n        subprocess.run(["git", "checkout", "-q", "--detach", "HEAD^"], check=True)\n')
+        (self.repo / "scripts/issue_check.py").write_text("pass\n")
+        self.commit()
+        result, report = self.reported("affected", "--base", base, "--formal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("executed scripts/test_delivery_check.py", result.stdout)
+        self.assertNotIn("executed scripts/test_issue_check.py", result.stdout)
+        self.assertIn("revision_changed", report["evidence"]["reasons"])
+        self.assertEqual(report["checkpoints"][-1]["commit"], base)
+
+    def test_final_stage_drift_invalidates_successful_stages(self):
+        base = self.commit()
+        with (self.repo / "scripts/test_issue_check.py").open("a") as stream:
+            stream.write('        from pathlib import Path\n        Path("late-change.md").touch()\n')
+        self.commit()
+        result, report = self.reported("affected", "--base", base, "--formal")
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(all(stage["status"] == "pass" for stage in report["stages"]))
+        self.assertIn("dirty", report["evidence"]["reasons"])
+        self.verify(dict(report, status="pass", evidence={"valid": True, "reasons": []}), "HEAD", code=1)
+
+    def verify(self, report, commit, *flags, code=0):
+        path = self.tools / "review.json"
+        data = json.dumps(report) if not isinstance(report, str) else report
+        path.write_text(data)
+        result = self.command("verify-report", "--report", path, "--commit", commit, *flags)
+        self.assertEqual(result.returncode, code, result.stdout)
+        self.assertNotIn("executed ", result.stdout)
+        self.assertEqual(path.read_text(), data)
+        return result.stdout
+
+    def test_verification_binds_original_commit_base_and_conditions(self):
+        base = self.commit()
+        (self.repo / "scripts/issue_check.py").write_text("pass\n")
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", base, "--formal", "--parallel", "2")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        other = self.commit()
+        self.verify(report, commit, "--mode", "affected", "--base", base, "--parallel", "2")
+        self.assertIn("同树", self.verify(report, other, code=1))
+        self.assertIn("树不同", self.verify(report, base, code=1))
+        for flags in (("--mode", "full"), ("--base", other), ("--parallel", "4"), ("--require-browser",)):
+            self.verify(report, commit, *flags, code=1)
+        self.verify(report, "missing", code=2)
+        self.verify("{", commit, code=2)
+        self.verify({}, commit, code=2)
+        self.verify(dict(report, formal=False), commit, code=1)
+
+    def test_formal_replays_selection_and_requires_completed_stages(self):
+        base = self.commit()
+        (self.repo / "README.md").touch()
+        self.commit()
+        command = ("affected", "--base", base, "--formal")
+        result, report = self.reported(*command)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(report["evidence"]["valid"])
+        (self.repo / "scripts/issue_check.py").write_text("pass\n")
+        commit = self.commit()
+        result, report = self.reported(*command)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.verify(report, commit)
+        for change in (dict(selection=dict(report["selection"], paths=[])),
+                       dict(selection=dict(report["selection"], python_tests=[], reasons=[])),
+                       dict(stages=report["stages"][:-1]), dict(stages=report["stages"] * 2),
+                       dict(stages=[*report["stages"][:-1], dict(report["stages"][-1], status="skip")]),
+                       dict(orchestrator_passed=[]), dict(preflight={}), dict(python_counts={}),
+                       dict(checkpoints=report["checkpoints"][:-1]), dict(checked_scripts=[])):
+            self.verify(dict(report, **change), commit, code=1)
+        (self.repo / "scripts/run_python_suite.py").write_text("pass\n")
+        rollback = self.commit()
+        (self.repo / "scripts/issue_check.py").write_text("# change\n")
+        self.commit()
+        result, report = self.reported("affected", "--base", rollback, "--formal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(report["evidence"]["valid"])
+
+    def go_fixture(self, events):
+        self.quick_tools()
+        (self.repo / "go.mod").write_text("module relaygauge\n\ngo 1.25.7\n")
+        package = self.repo / "internal/relaygauge"
+        package.mkdir(parents=True)
+        tests = {item["Test"] for item in events if "Test" in item}
+        (package / "fixture_test.go").write_text("".join(f"func {test}(t *testing.T) {{}}\n" for test in sorted(tests)))
+        data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
+        self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
+printf '%s\\n' '{data}' ''')
+        (self.repo / "web").mkdir()
+        (self.repo / "web/fixture.test.cjs").touch()
+        self.tool("node", '''case "$1" in
+--test) test "$2" = --help || echo '# tests 2
+# pass 2
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0';;
+*) echo v24.0.0;; esac''')
+
+    def test_formal_requires_actual_go_and_node_results(self):
+        self.go_fixture([dict(Action="output", Output="-test.shuffle 1234\n"),
+                         dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="run", Test="TestSecond"), dict(Action="pass", Test="TestSecond"),
+                         dict(Action="pass")])
+        commit = self.commit()
+        result, report = self.reported("quick", "--formal", "--shuffle")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.verify(report, commit, "--shuffle")
+        self.assertEqual(report["shuffle_seeds"], {"relaygauge/internal/relaygauge": 1234})
+        invalid_go = dict(report["preflight"]["go"], version="1.0.0")
+        self.verify(dict(report, preflight=dict(report["preflight"], go=invalid_go)), commit, code=1)
+        for change in (dict(parallel=1), dict(node="fail"), dict(node_files=[]), dict(node_counts={}), dict(go_exit=1),
+                       dict(shuffle_seeds={}), dict(tests={}), dict(tests=dict(list(report["tests"].items())[:1]))):
+            self.verify(dict(report, **change), commit, code=1)
+        for state in ("fail", "skip", "not_run"):
+            report["tests"]["relaygauge/internal/relaygauge/TestFirst"]["status"] = state
+            self.verify(report, commit, code=1)
+        self.tool("node", 'test "$1" = --test || echo v24.0.0')
+        result, report = self.reported("quick", "--formal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("tests", report)
+
+    def test_conditional_skip_cannot_be_promoted_or_hide_missing_cli(self):
+        name = "TestAstraCLI"
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="run", Test=name), dict(Action="output", Test=name, Output="    private-marker"),
+                         dict(Action="skip", Test=name), dict(Action="pass")])
+        self.commit()
+        result, report = self.reported("quick", "--formal")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("private-marker", json.dumps(report))
+        self.verify(report, "HEAD")
+        item = report["tests"]["relaygauge/internal/relaygauge/" + name]
+        item["status"] = "pass"
+        self.verify(report, "HEAD", code=1)
+
+    def mysql_report(self):
+        name = "TestLocalWorkspaceMySQL"
+        self.go_fixture([dict(Action="run", Test=name), dict(Action="pass", Test=name), dict(Action="pass")])
+        (self.repo / "requirements.txt").write_text("playwright==1.66.1\n")
+        self.commit()
+        result, report = self.reported("quick", "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        phases = dict(create_database=0.01, drop_database=0.02, drop_user=0.01)
+        report.update(mode="full", cleanup="pass", mysql_storage="磁盘", mysql_identity="pass", mysql_inventory="pass",
+                      phases=phases, create_table_seconds=0.0, mysql_faults=["initialize", "running", "guard"],
+                      mysql_fault_cleanup="pass")
+        report["tests"]["relaygauge/internal/relaygauge/" + name]["phases"] = phases
+        report["mysql_fault_evidence"] = [ExecutionPolicyTests.receipt(phase) for phase in report["mysql_faults"]]
+        probe = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01)
+        report["preflight"].update(mysql=dict(probe, version="8.4.0"), mysqld=dict(probe, version="8.4.0"),
+                                    mysql_storage=dict(probe, storage="磁盘"), mysql_identity=probe)
+        self.record_stages(report, ["node_tests", "mysql_lifecycle", "mysql_startup", "mysql_fault_tests",
+                                    "go_tests", "mysql_cleanup"])
+        return report
+
+    def record_stages(self, report, stages):
+        names = ["orchestrator", "preflight", "orchestrator_tests", *stages]
+        report["planned_stages"] = names
+        report["stages"] = [dict(report["stages"][0], name=name) for name in names]
+        points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
+        report["checkpoints"] = [dict(report["checkpoints"][0], point=point) for point in points]
+
+    def test_verify_requires_mysql_identity_inventory_faults_and_cleanup(self):
+        report = self.mysql_report()
+        self.verify(report, "HEAD", "--require-mysql")
+        for change in (dict(cleanup="unverified"), dict(mysql_identity="fail"), dict(mysql_inventory="fail"),
+                       dict(mysql_fault_evidence=[]), dict(mysql_fault_cleanup="unverified"), dict(mysql_storage="unknown"),
+                       dict(phases={}), dict(phases=dict(report["phases"], create_database=0))):
+            self.verify(dict(report, **change), "HEAD", code=1)
+
+    def test_browser_requires_both_executed_scenarios_and_versions(self):
+        report = self.mysql_report()
+        for key in ("node", "node_counts", "node_files", "mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
+            del report[key]
+        del report["preflight"]["node"]
+        versions = dict(version="142.0.0.0", playwright_version="1.66.1")
+        report["preflight"]["chromium"] = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01,
+                                               cleanup="pass", channel="chromium", **versions)
+        scenarios = [dict(scenario=name, **versions) for name in ("workspace", "route")]
+        report.update(mode="accept", accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
+        self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "go_tests", "mysql_cleanup"])
+        self.verify(report, "HEAD", "--require-browser")
+        for change in (dict(accept="not_run"), dict(browser=dict(report["browser"], scenarios=scenarios[:1])),
+                       dict(browser=dict(report["browser"], selected=False))):
+            self.verify(dict(report, **change), "HEAD", code=1)
+        scenarios[1]["version"] = "120.0.0.0"
+        self.verify(report, "HEAD", code=1)
+
+    def test_traffic_cannot_claim_calibration_and_windows_by_stage_alone(self):
+        report = self.mysql_report()
+        for key in ("node", "node_counts", "node_files", "mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence",
+                    "go_started", "go_packages", "go_seconds", "go_exit", "shuffle_seeds", "tests", "phases", "go_parallel"):
+            del report[key]
+        del report["preflight"]["node"]
+        report.update(mode="db-traffic", go_runs=[], traffic=dict(smoke=False, windows=[], errors=[], discarded=[],
+                                                              paired_versions=False, verdict="同版基线"))
+        self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "db_traffic", "mysql_cleanup"])
+        self.verify(report, "HEAD", code=1)
+
+    def test_formal_git_states_and_development_warning(self):
+        self.gitleaks("8.30.1")
+        commit = self.commit()
+        (self.repo / ".venv").mkdir()
+        (self.repo / ".venv/cache").touch()
+
+        def rejected(state):
+            result, report = self.reported("delivery", "--formal")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(report["worktree"], state)
+            self.assertNotIn("orchestrator_passed", report)
+
+        untracked = self.repo / "notes.md"
+        untracked.touch()
+        rejected("dirty")
+        untracked.unlink()
+        script = self.repo / "scripts/issue_check.py"
+        script.write_text("pass\n")
+        rejected("dirty")
+        self.git("add", "scripts")
+        rejected("dirty")
+        self.git("restore", "--source=HEAD", "--staged", "--worktree", "scripts")
+        for marker in ("MERGE_HEAD", "rebase-merge"):
+            pending = self.repo / ".git" / marker
+            pending.write_text(commit) if marker == "MERGE_HEAD" else pending.mkdir()
+            rejected("operation")
+            result, report = self.reported("delivery")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("operation", result.stdout)
+            self.assertFalse(report["evidence"]["valid"])
+            pending.unlink() if pending.is_file() else pending.rmdir()
+        self.env["GIT_INDEX_FILE"] = str(self.tools / "other-index")
+        self.git("read-tree", "HEAD")
+        rejected("unknown")
+        del self.env["GIT_INDEX_FILE"]
+        self.git("checkout", "-qb", "other")
+        script.write_text("# other\n")
+        other = self.commit()
+        self.git("checkout", "-q", "--detach", commit)
+        script.write_text("# ours\n")
+        self.commit()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "merge", other)
+        rejected("conflict")
 
     def preview(self):
         result = self.command("affected", "--base", self.base, "--dry-run")

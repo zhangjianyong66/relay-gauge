@@ -5,6 +5,7 @@ import sys
 import zipfile
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -317,5 +318,7 @@ with TemporaryDirectory() as tmp, sync_playwright() as pw:
     check_request_stalls(context)
     for viewport in (1366, 390, 320):
         check_fingerprint(context, viewport)
+    chromium_version = context.browser.version
     context.close()
     print("工作台、正式 ZIP、模拟分组读取、任务内去重、503 重试和 429 冷却通过")
+print("browser_passed workspace", chromium_version, version("playwright"))

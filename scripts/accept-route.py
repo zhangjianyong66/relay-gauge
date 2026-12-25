@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -127,5 +128,7 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     if len(final_state.get("runs") or []) != initial_runs:
         fail("页面验收期间运行作品数量发生变化")
     print("本地页面验收通过：两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线；未生成作品")
+    chromium_version = context.browser.version
     context.close()
     api.dispose()
+print("browser_passed route", chromium_version, version("playwright"))

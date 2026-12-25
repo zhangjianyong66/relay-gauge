@@ -11,6 +11,7 @@
 ```
 
 - 默认是同一构建的 A/A 自对照，适合记录未改业务的 P0 基线，不声称有优化。短窗仅作流程检查，预热 2 秒、采样 5 秒，不给达标结论。
+- [正式证据](test-environment.md#正式验收与只读核验)需显式 `--formal`，不能与 `--smoke` 合用。跨版本报告用 `verify-report --mode db-traffic --report "$OUT/comparison.json" --commit "$TARGET" --baseline "$BASELINE_COMMIT"` 核对原提交、基线、校准与窗口执行和判定。开发模式仍区分命令执行完成和流量是否达标；正式模式下不可判定或未达标不能通过。
 - `./scripts/test.sh db-traffic --baseline "$BASELINE_COMMIT" --preflight` 只核对依赖、本地提交及窗口夹具，不创建数据库、编译或回放。实际执行也先预检，按本轮解析出的提交构建；预检不保证基线能编译或产生可判定的流量数据。
 - 跨版本时，A 使用本地可信的含计量与夹具的 Git 提交，B 使用当前工作区。需要带 `tarfile.data_filter` 的 Python 补丁版本。在私有临时目录解包并编译 A，不切换分支、不改本地文件。只使用自己核对过的提交，不能把未受信任代码放进测试环境。原始业务基点 `baf2346` 本身不带夹具；用包含 #326 计量的版本复跑。每批分别以 P0 和上一批为 A，不能相加两批百分比。
 - `traffic.builds` 记录构建摘要；`go_runs` 按执行顺序列出实际二进制、校准和采样用例及建库、启动与清理耗时。同版复用 B 二进制。`--parallel` 传给单个 Go 测试，不改变回放并发；不接受 `--shuffle`。

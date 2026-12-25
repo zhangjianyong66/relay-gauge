@@ -28,6 +28,23 @@
 
 `disk` 和 `race` 是按风险选择的补充入口，不是每次合并前都要附加的重复步骤；各入口覆盖、重叠与不能删减的边界见[测试矩阵审计](test-framework.md#测试矩阵与覆盖审计)。需要在本机同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
 
+## 正式验收与只读核验
+
+默认是开发模式，即使工作树干净也不会自动切换。可带改动调试，报告可选。`operation`、`conflict`、`dirty`、`unknown` 或 `revision_changed` 提示进行中的 Git 操作、冲突、改动、无法确认状态或提交漂移。开发报告、预览、独立预检、`serve` 和 `--smoke` 不能充当正式验收。
+
+正式验收前自行确认干净提交和比较基线，把 `OUT` 指向已存在的仓库外私有目录，每次使用新文件。示例假定 `BASE` 是明确的本地比较提交，`TARGET` 是要核验的提交，且本次改动应覆盖浏览器：
+
+```bash
+./scripts/test.sh affected --formal --base "$BASE" --report "$OUT/affected.json"
+./scripts/test.sh verify-report --report "$OUT/affected.json" --commit "$TARGET" --mode affected --base "$BASE" --require-browser
+./scripts/test.sh full --formal --parallel 4 --report "$OUT/full.json"
+./scripts/test.sh verify-report --report "$OUT/full.json" --commit "$TARGET" --mode full --parallel 4 --require-mysql
+```
+
+`--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；只有文档等未命中实际检查的改动不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
+
+`verify-report` 只读本地报告和 Git 对象，无需切到旧提交，不执行报告中的代码或启动回归。除 `--report`、`--commit` 外，按目标补充 `--mode`、`--base`、`--baseline`（流量对照）、`--parallel`、`--shuffle` / `--no-shuffle`、`--require-browser`、`--require-mysql`。未指定条件不代表已覆盖，尤其 `quick` 不能当作 `full`。退出码 `0` 表示报告完整且满足条件，`1` 表示明确不符合，`2` 表示参数、格式、必要字段或本地对象不足以可靠核实。详见[报告契约](test-framework.md#正式证据契约)。
+
 ## 环境预检
 
 各模式选定范围后、编排器自测前自动预检，不提供跳过参数。不确定环境是否齐备时，可给同一命令加 `--preflight`，例如 `./scripts/test.sh full --preflight` 或 `./scripts/test.sh affected --base HEAD --preflight`。这与 `affected --dry-run` 互斥：后者只做选测，不要求业务依赖就绪。预检不执行自测、业务用例或数据库初始化，不启动工作台，不安装、下载或替换工具，不访问外部服务。预检成功不是验收，下一次执行仍重新探测。

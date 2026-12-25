@@ -15,4 +15,6 @@ if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(tests)
     if result.skipped or not result.testsRun:
         sys.exit("Python 专项不允许跳过或空跑")
-    sys.exit(not result.wasSuccessful())
+    if not result.wasSuccessful():
+        sys.exit(1)
+    print(f"\nsuite_passed={result.testsRun}")
