@@ -354,12 +354,28 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		if question == 2 && valueOrEmpty(partial.Questions[0].EstimateUSD) != "0.00066" {
 			t.Fatal("interruption lost first question cost")
 		}
+		if question == 1 {
+			second.stop()
+			checkFingerprintLog(t, second)
+			second = startFingerprintEntry(t, dirs[1], catalog, server.URL)
+		}
 		first = startFingerprintEntry(t, dirs[0], catalog, server.URL)
 		if first.submitRun(t, work, 39+question, 202) != interrupted {
 			t.Fatal("replayed an uncertain submission on restart")
 		}
-		for _, entry := range []fingerprintEntry{first, second} {
-			entry.api(t, fingerprintControlAPI, map[string]string{"action": "activate", "version": calibrated.Version}, 200, nil)
+		vote := map[string]string{"action": "activate", "version": calibrated.Version}
+		var status fingerprintPackageView
+		first.api(t, fingerprintControlAPI, vote, 200, &status)
+		if status.Enabled || status.Ready != 1 || status.Pending != calibrated.Version {
+			t.Fatal("restart reused votes from previous instances")
+		}
+		first.submitRun(t, work, 50+question, 400)
+		if question == 1 {
+			second.submitRun(t, work, 53, 400)
+		}
+		second.api(t, fingerprintControlAPI, vote, 200, &status)
+		if !status.Enabled || status.Ready != 0 {
+			t.Fatal("matching fresh votes did not restore the release")
 		}
 	}
 	first.api(t, fingerprintControlAPI, map[string]string{"action": "revoke", "version": rankingOnly.Version}, 200, nil)

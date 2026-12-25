@@ -662,6 +662,10 @@ func (s *store) initialize(ctx context.Context) error {
             activated BOOLEAN NOT NULL DEFAULT FALSE,
             revoked BOOLEAN NOT NULL DEFAULT FALSE
         ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_active_nodes (
+            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+        ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_ready (
             node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
             instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

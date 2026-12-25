@@ -16,17 +16,27 @@ import (
 
 type fingerprintRelease struct {
 	fingerprintPackageView
-	nodes    string
-	previous string
-	revoked  bool
-	updated  time.Time
+	nodes     string
+	liveNodes string
+	previous  string
+	revoked   bool
+	updated   time.Time
 }
 
-func readFingerprintRelease(ctx context.Context, tx *sql.Tx) (fingerprintRelease, error) {
+func (s *store) readFingerprintRelease(ctx context.Context, tx *sql.Tx) (fingerprintRelease, error) {
 	var current fingerprintRelease
 	err := tx.QueryRowContext(ctx, `SELECT c.enabled,COALESCE(c.package_version,''),COALESCE(c.package_digest,''),COALESCE(r.nodes,''),COALESCE(r.previous_version,''),COALESCE(r.revoked,0),c.updated_at
  FROM model_fingerprint_control c LEFT JOIN model_fingerprint_releases r ON r.version=c.package_version COLLATE ascii_bin AND r.digest=c.package_digest AND r.activated WHERE c.id=1`).Scan(&current.Enabled, &current.Version, &current.Digest, &current.nodes, &current.previous, &current.revoked, &current.updated)
+	if err == nil && current.nodes != "" && current.Enabled {
+		err = tx.QueryRowContext(ctx, `SELECT COALESCE(GROUP_CONCAT(node_id ORDER BY node_id),'')
+ FROM model_fingerprint_active_nodes WHERE (node_id<>? OR instance_id=?)
+ AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii),instance_id))=0`, s.nodeID, s.instanceID, instanceLockPrefix).Scan(&current.liveNodes)
+	}
 	return current, err
+}
+
+func (active fingerprintRelease) ready() bool {
+	return active.Enabled && active.nodes != "" && active.liveNodes == active.nodes && !active.revoked
 }
 
 func (s *store) localFingerprintRelease(active fingerprintRelease) (fingerprintPackage, fingerprintRunner) {
@@ -37,7 +47,7 @@ func (s *store) localFingerprintRelease(active fingerprintRelease) (fingerprintP
 		return s.fingerprintPackage, s.fingerprintRunner
 	}
 	pkg, ok := s.fingerprintPackages[active.Version]
-	if !ok || active.nodes == "" || active.nodes != s.fingerprintNodes || pkg.Digest != active.Digest || len(pkg.Candidates) == 0 || dubiaspackage.Verify(pkg.Directory, pkg.Digest, false) != nil {
+	if !ok || !active.ready() || active.nodes != s.fingerprintNodes || pkg.Digest != active.Digest || len(pkg.Candidates) == 0 || dubiaspackage.Verify(pkg.Directory, pkg.Digest, false) != nil {
 		return fingerprintPackage{}, nil
 	}
 	return pkg, configuredFingerprintRunnerWithPreflight(pkg.Directory, pkg.Digest, s.validateFingerprintRelease)
@@ -51,7 +61,7 @@ func (s *store) fingerprintPackageStatus() fingerprintPackageView {
 	}
 	var status fingerprintPackageView
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		active, err := readFingerprintRelease(ctx, tx)
+		active, err := s.readFingerprintRelease(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -116,7 +126,7 @@ func (s *store) prepareFingerprintRelease(input fingerprintPackage, rollback boo
 	var before fingerprintRelease
 	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		before, err = readFingerprintRelease(ctx, tx)
+		before, err = s.readFingerprintRelease(ctx, tx)
 		return err
 	}); err != nil {
 		return err
@@ -153,7 +163,7 @@ func (s *store) prepareFingerprintRelease(input fingerprintPackage, rollback boo
 			_, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_ready WHERE node_id=?`, s.nodeID)
 			return err
 		}
-		active, err := readFingerprintRelease(ctx, tx)
+		active, err := s.readFingerprintRelease(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -170,7 +180,7 @@ func (s *store) prepareFingerprintRelease(input fingerprintPackage, rollback boo
 		if !allowed {
 			return validationError("发布包已撤销或版本绑定不一致。")
 		}
-		if active.Enabled && active.nodes != "" && active.Version == pkg.Version {
+		if active.ready() && active.Version == pkg.Version {
 			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_ready WHERE version<>? OR rollback_vote<>? OR checked_at<CURRENT_TIMESTAMP(3)-INTERVAL 60 SECOND`, pkg.Version, rollback); err != nil {
@@ -185,6 +195,12 @@ func (s *store) prepareFingerprintRelease(input fingerprintPackage, rollback boo
 		}
 		if nodes != s.fingerprintNodes {
 			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_active_nodes`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO model_fingerprint_active_nodes(node_id,instance_id) SELECT node_id,instance_id FROM model_fingerprint_ready`); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_releases SET activated=1,previous_version=IF(version=?,previous_version,NULLIF(?,'')) WHERE version=?`, active.Version, active.Version, pkg.Version); err != nil {
 			return err

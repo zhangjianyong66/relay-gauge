@@ -218,7 +218,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		active, err := readFingerprintRelease(ctx, tx)
+		active, err := s.readFingerprintRelease(ctx, tx)
 		if err != nil {
 			return err
 		}
