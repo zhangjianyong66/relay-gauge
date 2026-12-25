@@ -132,6 +132,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
       setTimeout, clearTimeout,
       ...environment,
       importScripts(path) {
+        if (path === "desktop.js") return;
         assert.equal(path, "debug-log.js");
         runInContext(debugSource, context);
       },

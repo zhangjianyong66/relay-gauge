@@ -91,6 +91,7 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 		run(seed, "seed")
 		run("accept-browser.py", fmt.Sprintf("stations=%d", baseline[0]))
 		run("accept-review.py")
+		run("accept-desktop.py")
 		run(seed, "clean")
 		var remaining int
 		if err := db.QueryRow("SELECT COUNT(*) FROM codex_relay_requests").Scan(&remaining); err != nil || remaining != 0 {
