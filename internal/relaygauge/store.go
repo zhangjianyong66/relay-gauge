@@ -701,7 +701,13 @@ func (s *store) initialize(ctx context.Context) error {
 			pending_limit BOOLEAN NOT NULL DEFAULT TRUE
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO pelican_review_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS pelican_recovery_settings (
+			id TINYINT NOT NULL PRIMARY KEY,
+			enabled BOOLEAN NOT NULL DEFAULT TRUE
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO pelican_recovery_settings (id) VALUES (1)`,
 		pelicanProgressSchema,
+		pelicanRecoverySchema,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
 			id TINYINT NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',

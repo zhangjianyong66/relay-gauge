@@ -413,6 +413,23 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.notificationSettings(w, data)
 		return
 	}
+	if path == "/api/codex/quality/recovery/restart" {
+		if h.workspace == nil {
+			writeError(w, http.StatusServiceUnavailable, "恢复计划暂不可用。")
+			return
+		}
+		var confirm bool
+		if json.Unmarshal(data["confirm"], &confirm) != nil || !confirm {
+			writeError(w, http.StatusBadRequest, "请确认重启恢复计划。")
+			return
+		}
+		delete(data, "confirm")
+		target, valid := readDetectionTarget(w, data)
+		if valid {
+			writeStoreResult(w, http.StatusOK, target, h.workspace.restartPelicanRecovery(target))
+		}
+		return
+	}
 	if path == "/api/notifications/reminder" {
 		h.reviewReminderSettings(w, data)
 		return
@@ -620,8 +637,18 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		cooldownRaw, hasCooldown := data["auto_pelican_cooldown_minutes"]
 		slowdownRaw, hasSlowdown := data["auto_pelican_pass_slowdown"]
 		limitRaw, hasLimit := data["auto_pelican_pending_limit"]
-		if hasSchedule || hasRetry || hasValidity || hasCooldown || hasSlowdown || hasLimit {
+		recoveryRaw, hasRecovery := data["auto_pelican_recovery_enabled"]
+		if hasSchedule || hasRetry || hasValidity || hasCooldown || hasSlowdown || hasLimit || hasRecovery {
 			auto = &autoPelicanSettings{}
+		}
+		if hasRecovery {
+			expectedFields++
+			var enabled *bool
+			if json.Unmarshal(recoveryRaw, &enabled) != nil || enabled == nil {
+				writeError(w, http.StatusBadRequest, "请指定自动恢复检测开关。")
+				return
+			}
+			auto.RecoveryEnabled, auto.recoverySet = *enabled, true
 		}
 		if hasSlowdown {
 			expectedFields++

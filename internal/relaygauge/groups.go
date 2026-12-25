@@ -667,7 +667,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			if err != nil {
 				return err
 			}
-			eligible, err := eligiblePelicanDemand(ctx, tx, automaticID, settings)
+			eligible, err := s.eligiblePelicanDemand(ctx, tx, automaticID, settings)
 			if err != nil || !eligible {
 				return err
 			}

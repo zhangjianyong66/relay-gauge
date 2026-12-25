@@ -17,14 +17,15 @@ type responsesRoute struct {
 }
 
 type responsesRouteGroup struct {
-	GroupID       int64  `json:"group_id"`
-	Position      int    `json:"position"`
-	StationID     int64  `json:"station_id"`
-	StationName   string `json:"station_name"`
-	GroupName     string `json:"group_name"`
-	Status        string `json:"status"`
-	Judgment      string `json:"judgment,omitempty"`
-	OverrideUntil string `json:"override_until,omitempty"`
+	GroupID       int64         `json:"group_id"`
+	Position      int           `json:"position"`
+	StationID     int64         `json:"station_id"`
+	StationName   string        `json:"station_name"`
+	GroupName     string        `json:"group_name"`
+	Status        string        `json:"status"`
+	Judgment      string        `json:"judgment,omitempty"`
+	OverrideUntil string        `json:"override_until,omitempty"`
+	Recovery      *recoveryView `json:"recovery,omitempty"`
 	judgedRunID   int64
 	FreezeReason  string `json:"freeze_reason,omitempty"`
 	FrozenUntil   string `json:"frozen_until,omitempty"`
@@ -60,6 +61,10 @@ func (s *store) codexRouteOverview() ([]responsesRoute, codexQualitySettings, er
 		if err != nil {
 			return err
 		}
+		plans, err := recoveryOverview(ctx, tx)
+		if err != nil {
+			return err
+		}
 		models := slices.Sorted(maps.Keys(channels))
 		for _, model := range models {
 			list := channels[model]
@@ -70,6 +75,10 @@ func (s *store) codexRouteOverview() ([]responsesRoute, codexQualitySettings, er
 			item.Channels, err = s.routeCandidates(ctx, tx, model, list, judgments)
 			if err != nil {
 				return err
+			}
+			for index := range item.Channels {
+				channel := &item.Channels[index]
+				channel.Recovery = plans[detectionTarget{channel.StationID, channel.GroupID, model}]
 			}
 			choice, status := chooseCodexRoute(item.Channels, quality.Policy)
 			_, strictStatus := chooseCodexRoute(item.Channels, qualityStrict)

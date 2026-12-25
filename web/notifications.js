@@ -72,6 +72,10 @@
     bell.focus({ preventScroll: true });
     if (!item.read) void markRead(item.id);
     const run = item.run;
+    if (item.event === "recovery_exhausted") {
+      openWorkspaceRoute(run.model);
+      return;
+    }
     if (run.status === "success" && item.result !== "fail") {
       openPreview(run, nextReview);
       return;
@@ -99,6 +103,7 @@
     if (item.event === "quality_paused") title = "因质量暂停转发 · 无过关渠道";
     else if (item.event === "recovery_exhausted") {
       title = "恢复额度耗尽 · " + (item.result === "fail" ? "仍不过关" : titles[run.status]);
+      details.push("前往模型与接入处理计划");
     } else if (run.status === "success") {
       title = run.judgment ? (run.judgment === "pass" ? "已过关" : "不过关") : item.pending ? "待评审" : "历史作品 · 未评审";
     }

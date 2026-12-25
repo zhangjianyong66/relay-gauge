@@ -122,7 +122,7 @@ func expireIdlePelicanDemands(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64, settings autoPelicanSettings) (bool, error) {
+func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64, settings autoPelicanSettings) (bool, error) {
 	if !settings.Enabled {
 		return false, cancelQueuedAutoPelican(ctx, tx)
 	}
@@ -156,8 +156,17 @@ func eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64, settings a
 	if err != nil {
 		return false, err
 	}
+	if settings.RecoveryEnabled && slices.Contains(demand.Reasons, "recovery") {
+		recoverable, err := s.recoveryDue(ctx, tx, demand.detectionTarget)
+		if err != nil {
+			return false, err
+		}
+		if recoverable {
+			due = append(due, "recovery")
+		}
+	}
 	reasons := slices.DeleteFunc(demand.Reasons, func(reason string) bool {
-		return reason != "recovery" && !slices.Contains(due, reason)
+		return !slices.Contains(due, reason)
 	})
 	if len(reasons) == 0 {
 		return false, discardPelicanDemand(ctx, tx, id)

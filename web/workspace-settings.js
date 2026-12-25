@@ -81,11 +81,10 @@
   let detectionResume;
   let groupViewOrigin;
 
+  openWorkspaceRoute = (model, onReturn) => showWorkspacePage("models", { model, onReturn });
   const overview = createRelayOverview({
     showPage: showWorkspacePage,
-    openRoute(model, onReturn) {
-      showWorkspacePage("models", { model, onReturn });
-    },
+    openRoute: openWorkspaceRoute,
     refreshSettings: readRelaySettings,
   });
 
@@ -580,6 +579,36 @@
     parent.append(controls);
   }
 
+  function renderRecovery(parent, model, channel, buttons, multiple) {
+    const plan = channel.recovery;
+    if (!plan) return;
+    const labels = { waiting: "等待复测", running: "恢复检测中", review: "等待人工评审", backoff: "技术退避", exhausted: "恢复额度耗尽" };
+    const controls = element("div", "route-override");
+    const due = plan.due_ms ? ` · 最早 ${clock(plan.due_ms)}` : "";
+    controls.append(element("small", "", `${labels[plan.state]}${due} · 剩余 ${plan.remaining}/3`));
+    const target = { station_id: channel.station_id, group_id: channel.group_id, model };
+    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
+    if (multiple && channel.group?.models.includes(model)) {
+      const manual = routeButton("复测此渠道", label, trigger => openWorkspaceDetection(target, trigger, "模型与接入"));
+      buttons.push(manual);
+      controls.append(manual);
+    }
+    if (plan.state === "exhausted") {
+      const restart = routeButton("重启恢复计划", label, () => {
+        if (!window.confirm(`为「${label}」重启恢复计划？30 分钟后可自动复测，重新获得 3 个任务额度。每个任务可能重试并产生费用。`)) return;
+        void runRelayAction(async () => {
+          await request("/api/codex/quality/recovery/restart", { ...target, confirm: true });
+          applyRouteOverview(await request(routesPath));
+          renderRoutes();
+          setMessage(relayMessage, `${label} 已重启恢复计划。`);
+        });
+      });
+      buttons.push(restart);
+      controls.append(restart);
+    }
+    parent.append(controls);
+  }
+
   function renderRoutes() {
     const groups = new Map(settings.groups.map(group => [group.id, group]));
     const known = new Map(stations.flatMap(station => stationGroups(station)
@@ -656,6 +685,7 @@
           item.append(element("small", channel.judgment === "fail" ? "route-channel-frozen" : "route-channel-available", detail));
         }
         renderQualityOverride(channels.length === 1 ? status : item, model, channel, buttons);
+        renderRecovery(channels.length === 1 ? status : item, model, channel, buttons, channels.length > 1);
         channelDetails.append(item);
       });
       if (channels.length > 1 || channels.some(channel => channel.status === "frozen")) routeCell.append(channelDetails);
@@ -1229,6 +1259,7 @@
   const autoCooldown = byId("auto-pelican-cooldown");
   const autoPassSlowdown = byId("auto-pelican-pass-slowdown");
   const autoPendingLimit = byId("auto-pelican-pending-limit");
+  const autoRecovery = byId("auto-pelican-recovery-enabled");
   const syncCooldownLimit = () => { autoCooldown.max = autoValidity.value; };
   autoValidity.addEventListener("input", syncCooldownLimit);
   const autoCustom = byId("auto-pelican-custom-interval");
@@ -1280,6 +1311,7 @@
       autoCooldown.value = String(settings.auto_pelican_cooldown_minutes ?? 15);
       autoPassSlowdown.checked = settings.auto_pelican_pass_slowdown ?? true;
       autoPendingLimit.checked = settings.auto_pelican_pending_limit ?? true;
+      autoRecovery.checked = settings.auto_pelican_recovery_enabled ?? true;
       const intervalValue = Number(settings.auto_pelican_interval_minutes ?? 5);
       autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
       autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
@@ -1291,6 +1323,7 @@
         validity: Number(autoValidity.value),
         cooldown: Number(autoCooldown.value),
         passSlowdown: autoPassSlowdown.checked, pendingLimit: autoPendingLimit.checked,
+        recovery: autoRecovery.checked,
         threshold: Number(autoRequestThreshold.value), retryCount: Number(autoRetryCount.value),
       };
       detectionTimeoutSave.disabled = false;
@@ -1310,6 +1343,7 @@
       validity: Number(autoValidity.value),
       cooldown: Number(autoCooldown.value),
       passSlowdown: autoPassSlowdown.checked, pendingLimit: autoPendingLimit.checked,
+      recovery: autoRecovery.checked,
       interval: autoInterval.disabled ? savedAuto.interval : Number(autoInterval.value === "custom" ? autoCustom.value : autoInterval.value),
       threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
       retryCount: Number(autoRetryCount.value),
@@ -1326,6 +1360,7 @@
       ...(auto.cooldown !== savedAuto.cooldown && { auto_pelican_cooldown_minutes: auto.cooldown }),
       ...(auto.passSlowdown !== savedAuto.passSlowdown && { auto_pelican_pass_slowdown: auto.passSlowdown }),
       ...(auto.pendingLimit !== savedAuto.pendingLimit && { auto_pelican_pending_limit: auto.pendingLimit }),
+      ...(auto.recovery !== savedAuto.recovery && { auto_pelican_recovery_enabled: auto.recovery }),
       ...(auto.retryCount !== savedAuto.retryCount && { auto_pelican_retry_count: auto.retryCount }),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,

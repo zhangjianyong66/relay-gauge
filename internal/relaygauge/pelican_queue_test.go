@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,18 +29,29 @@ func setPelicanTestRoutes(t *testing.T, entry *store, targets ...detectionTarget
 	}
 }
 
-func holdPelicanGroup(t *testing.T, entry *store) (detectionTarget, func(), *atomic.Int32) {
+func holdPelicanGroup(t *testing.T, entry *store, relay bool) (detectionTarget, func(), *atomic.Int32) {
 	t.Helper()
 	started, release := make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	var calls atomic.Int32
-	target := pelicanTestTarget(t, entry, func(response http.ResponseWriter, request *http.Request) {
+	generate := func(response http.ResponseWriter, request *http.Request) {
 		if calls.Add(1) == 1 {
 			close(started)
-			<-release
+			select {
+			case <-release:
+			case <-request.Context().Done():
+				return
+			}
 		}
 		writeGenerationStream(response, "<html><svg>pelican</svg></html>")
-	})
+	}
+	var target detectionTarget
+	if relay {
+		mockRecoveryGeneration(t, generate)
+		target = recoveryRelay(t, entry, "https://queue.fixture.example", "queue", "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-4o")
+	} else {
+		target = pelicanTestTarget(t, entry, generate)
+	}
 	t.Cleanup(resume)
 	blocker := target
 	blocker.Model = "gpt-4o"
@@ -56,9 +66,19 @@ func holdPelicanGroup(t *testing.T, entry *store) (detectionTarget, func(), *ato
 	return target, resume, &calls
 }
 
+func planQueueRecovery(t *testing.T, database *sql.DB, entry *store, target detectionTarget, due time.Time) {
+	t.Helper()
+	work := saveCodexRouteTestWork(t, database, target.GroupID, target.Model, "2026-01-01T00:00:00Z")
+	setPelicanTestClock(t, due.Add(-30*time.Minute), entry)
+	if err := entry.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	setPelicanTestClock(t, due, entry)
+}
+
 func TestPelicanQueueRecheckOnTakeoverMySQL(t *testing.T) {
 	first, second, database := testNodePair(t)
-	removed, resume, calls := holdPelicanGroup(t, second)
+	removed, resume, calls := holdPelicanGroup(t, second, true)
 	changed, merged := removed, removed
 	changed.Model, merged.Model = "gpt-5-mini", "gpt-5-nano"
 	setPelicanTestRoutes(t, first, removed, changed, merged)
@@ -71,7 +91,8 @@ func TestPelicanQueueRecheckOnTakeoverMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := first.submitPelicanDemand(merged, "recovery"); err != nil {
+	planQueueRecovery(t, database, first, merged, time.Now())
+	if err := first.processAutoPelican(time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	state, err := second.state()
@@ -86,17 +107,41 @@ func TestPelicanQueueRecheckOnTakeoverMySQL(t *testing.T) {
 	second.close()
 	resume()
 	restarted := secondRelayTestStore(t, database)
-	work := waitPelicanWorks(t, restarted, 2, "success")
+	work := waitPelicanWorks(t, restarted, 3, "success")
 	if calls.Load() != 2 || work.Model != merged.Model || !slices.Equal(work.PelicanReasons, []string{"recovery"}) {
 		t.Fatalf("expected only valid recovery, got %s %v after %d calls", work.Model, work.PelicanReasons, calls.Load())
 	}
 }
 
+func TestPelicanQueueMixedRecoverySwitchMySQL(t *testing.T) {
+	first, second, database := testNodePair(t)
+	target, resume, calls := holdPelicanGroup(t, second, true)
+	setPelicanTestRoutes(t, first, target)
+	setCountThreshold(t, first, 1)
+	if err := first.recordCodexRequest(countBusinessRecord("mixed", target)); err != nil {
+		t.Fatal(err)
+	}
+	planQueueRecovery(t, database, first, target, time.Now())
+	if err := first.processAutoPelican(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := second.state()
+	if err != nil || len(state.(benchmarkState).PelicanDemands) != 1 || len(state.(benchmarkState).PelicanDemands[0].Reasons) != 2 {
+		t.Fatalf("expected one mixed demand: %v", err)
+	}
+	autoSettingsAPI(t, second, `,"auto_pelican_recovery_enabled":false`)
+	resume()
+	work := waitPelicanWorks(t, first, 3, "success")
+	if calls.Load() != 2 || !slices.Equal(work.PelicanReasons, []string{"count"}) {
+		t.Fatalf("expected one count task after disabling recovery, got %v", work.PelicanReasons)
+	}
+}
+
 func TestPelicanQueueIdleMySQL(t *testing.T) {
-	first, second, _ := testNodePair(t)
+	first, second, database := testNodePair(t)
 	start := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
 	setPelicanTestClock(t, start, first, second)
-	idle, resume, calls := holdPelicanGroup(t, second)
+	idle, resume, calls := holdPelicanGroup(t, second, true)
 	active, recovery := idle, idle
 	active.Model, recovery.Model = "gpt-5-mini", "gpt-5-nano"
 	setPelicanTestRoutes(t, first, idle, active, recovery)
@@ -107,7 +152,8 @@ func TestPelicanQueueIdleMySQL(t *testing.T) {
 		}
 	}
 	setPelicanTestClock(t, start.Add(29*time.Minute), first, second)
-	if err := first.submitPelicanDemand(recovery, "recovery"); err != nil {
+	planQueueRecovery(t, database, first, recovery, start.Add(29*time.Minute))
+	if err := first.processAutoPelican(time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if code := pelicanBusinessRequest(second, active, true, func() int { return 400 }); code != 400 {
@@ -136,12 +182,12 @@ func TestPelicanQueueIdleMySQL(t *testing.T) {
 		t.Fatal("only new usage and recovery should survive idle cleanup")
 	}
 	resume()
-	waitPelicanWorks(t, first, 3, "success")
+	waitPelicanWorks(t, first, 4, "success")
 	setCountThreshold(t, first, 2)
 	if err := second.recordCodexRequest(countBusinessRecord("after-idle", idle)); err != nil {
 		t.Fatal(err)
 	}
-	work := waitPelicanWorks(t, first, 4, "success")
+	work := waitPelicanWorks(t, first, 5, "success")
 	if work.Model != idle.Model || !slices.Equal(work.PelicanReasons, []string{"count"}) {
 		t.Fatal("idle cleanup must preserve progress until next use")
 	}
@@ -151,7 +197,7 @@ func TestPelicanQueueInvalidGroupMySQL(t *testing.T) {
 	for _, scenario := range []string{"disabled", "unavailable", "unsupported-model"} {
 		t.Run(scenario, func(t *testing.T) {
 			entry, database := openRelayTestStore(t)
-			target, resume, calls := holdPelicanGroup(t, entry)
+			target, resume, calls := holdPelicanGroup(t, entry, false)
 			setCountThreshold(t, entry, 1)
 			if err := entry.recordCodexRequest(countBusinessRecord("waiting", target)); err != nil {
 				t.Fatal(err)
@@ -188,13 +234,13 @@ func TestPelicanQueueInvalidGroupMySQL(t *testing.T) {
 }
 
 func TestPelicanQueuePriorityMySQL(t *testing.T) {
-	first, second, _ := testNodePair(t)
+	first, second, database := testNodePair(t)
 	start := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
 	clock := func(elapsed time.Duration) { setPelicanTestClock(t, start.Add(elapsed), first, second) }
 	clock(0)
 	started := make(chan string, 16)
 	release := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+	mockRecoveryGeneration(t, func(response http.ResponseWriter, request *http.Request) {
 		var body struct{ Model string }
 		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 			t.Error(err)
@@ -206,17 +252,12 @@ func TestPelicanQueuePriorityMySQL(t *testing.T) {
 			writeGenerationStream(response, "<html><svg>pelican</svg></html>")
 		case <-request.Context().Done():
 		}
-	}))
-	defer upstream.Close()
+	})
 	defer close(release)
 	station := func(index int, model string) detectionTarget {
 		t.Helper()
-		saved, err := first.saveStation(StationInput{Name: fmt.Sprintf("queue-%d", index), BaseURL: upstream.URL, Model: model, APIKey: "fixture"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		view := saved.(stationView)
-		return detectionTarget{view.ID, view.Groups[0].ID, model}
+		name := fmt.Sprintf("queue-%d", index)
+		return recoveryRelay(t, first, "https://"+name+".fixture.example", name, model)
 	}
 	expect := func(model string) {
 		t.Helper()
@@ -254,6 +295,9 @@ func TestPelicanQueuePriorityMySQL(t *testing.T) {
 		var err error
 		if item.reason == "count" {
 			err = second.recordCodexRequest(countBusinessRecord(models[index], targets[index]))
+		} else if item.reason == "recovery" {
+			planQueueRecovery(t, database, first, targets[index], start.Add(item.at))
+			err = first.processAutoPelican(time.Time{})
 		} else {
 			err = first.submitPelicanDemand(targets[index], item.reason)
 		}
@@ -265,7 +309,7 @@ func TestPelicanQueuePriorityMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view := state.(benchmarkState); len(view.Runs) != 4 || len(view.PelicanDemands) != len(models) {
+	if view := state.(benchmarkState); len(view.Runs) != 7 || len(view.PelicanDemands) != len(models) {
 		t.Fatal("waiting demands must not preempt running work")
 	}
 	if _, err := second.startDetectionRun(station(11, "gpt-4o")); err != nil {

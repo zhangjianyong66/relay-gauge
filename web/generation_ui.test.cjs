@@ -516,6 +516,7 @@ test("combined checks save and restore each review switch independently", async 
   const page = await generationPage();
   const slowdown = page.node("auto-pelican-pass-slowdown");
   const limit = page.node("auto-pelican-pending-limit");
+  const recovery = page.node("auto-pelican-recovery-enabled");
   const open = async () => {
     page.node("detection-timeout-open").click();
     await settle();
@@ -533,6 +534,7 @@ test("combined checks save and restore each review switch independently", async 
   assert.equal(page.node("auto-pelican-review-fields").hidden, false);
   assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, true);
+  assert.equal(recovery.checked, true);
   slowdown.checked = false;
   const first = await save();
   assert.equal(first.auto_pelican_pass_slowdown, false);
@@ -542,12 +544,18 @@ test("combined checks save and restore each review switch independently", async 
   const second = await save();
   assert.equal(second.auto_pelican_pending_limit, false);
   assert.equal(second.auto_pelican_pass_slowdown, undefined);
+  recovery.checked = false;
+  const third = await save();
+  assert.equal(third.auto_pelican_recovery_enabled, false);
+  assert.equal(third.auto_pelican_pending_limit, undefined);
   page.node("detection-timeout-close").click();
   page.workspaceSettings.auto_pelican_pass_slowdown = true;
   page.workspaceSettings.auto_pelican_pending_limit = false;
+  page.workspaceSettings.auto_pelican_recovery_enabled = false;
   await open();
   assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, false);
+  assert.equal(recovery.checked, false);
 });
 
 test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
@@ -2008,6 +2016,26 @@ test("铃铛分类保留已读异常和历史，评审后跨组合继续，不�
   node("preview-fail").click();
   await settle();
   assert.match(node("preview-review-message").textContent, /没有更多待评审作品/);
+});
+
+test("耗尽通知显示最后结果并直达模型路由处理", async () => {
+  const latest = run(8, primary);
+  const { node, context } = await generationPage([latest]);
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 1, unread: 0, judged: 1 });
+    return Response.json({ items: [{ id: 1, run: latest, event: "recovery_exhausted", result: "fail", read: true, created_ms: Date.now() }] });
+  };
+  node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  node("notification-bell").click();
+  await settle();
+  const item = node("notification-list").children[0];
+  assert.match(item.textContent, /恢复额度耗尽.*仍不过关.*处理计划/);
+  item.click();
+  await settle();
+  assert.equal(node("page-crumb").textContent, "模型与接入");
 });
 
 test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {

@@ -18,7 +18,10 @@ func (s *store) processAutoPelican(now time.Time) error {
 			return err
 		}
 		if settings.Mode == autoPelicanModeCombined {
-			return expireIdlePelicanDemands(ctx, tx)
+			if err := expireIdlePelicanDemands(ctx, tx); err != nil || !settings.RecoveryEnabled {
+				return err
+			}
+			return s.schedulePelicanRecoveries(ctx, tx)
 		}
 		var targets []detectionTarget
 		if settings.Mode == autoPelicanModeRequests {

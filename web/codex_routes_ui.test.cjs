@@ -128,7 +128,7 @@ class Option extends Element {
 
 async function routePage({
   initialRoutes = {}, initialKeyID = "key-id", failRead = false, rankingOverrides = {},
-  quality,
+  quality, recovery,
   sidebarStorage = new Map(), sidebarMobile = false,
 } = {}) {
   const document = new Element("document");
@@ -287,6 +287,12 @@ async function routePage({
           keyID = "";
           return Response.json({ ok: true });
         }
+        case "/api/codex/quality/recovery/restart": {
+          assert.equal(options.method, "POST");
+          mutations.push(JSON.parse(options.body));
+          recovery = { state: "waiting", remaining: 3, due_ms: 1798191000000 };
+          return Response.json({ ok: true });
+        }
         case "/api/codex/quality": {
           assert.equal(options.method, "POST");
           quality = { ...JSON.parse(options.body), needs_confirmation: false };
@@ -297,7 +303,7 @@ async function routePage({
             return Response.json({ quality, routes: [{ model: primaryModel, group_id: primaryGroup.id,
               quality_status: quality.policy === "strict" ? "paused" : "fail", strict_paused: true,
               channels: [{ station_id: 1, station_name: "主站", group_id: primaryGroup.id, group_name: primaryGroup.name,
-                judgment: "fail", status: "available" }] }] });
+                judgment: "fail", status: "available", recovery }] }] });
           }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
@@ -864,6 +870,32 @@ test("升级预览严格模式影响，确认后暂停并可立即复测或修�
   await settle();
   assert.equal(page.node("history-ranking-model").value, primaryModel);
   assert.deepEqual(page.mutations, []);
+});
+
+test("恢复计划区分待评审、技术退避和耗尽，只有确认后才能重启", async () => {
+  const open = async recovery => {
+    const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+      quality: { policy: "strict", needs_confirmation: false }, recovery });
+    await page.open();
+    return page;
+  };
+  const pending = await open({ state: "review", remaining: 0 });
+  assert.match(pending.row(primaryModel).status.textContent, /等待人工评审/);
+  assert.doesNotMatch(pending.row(primaryModel).status.textContent, /耗尽|重启/);
+  const failed = await open({ state: "backoff", remaining: 2, due_ms: 1798191000000 });
+  assert.match(failed.row(primaryModel).status.textContent, /技术退避.*2026.*剩余 2/);
+  const page = await open({ state: "exhausted", remaining: 0 });
+  const status = () => page.row(primaryModel).status;
+  assert.match(status().textContent, /恢复额度耗尽/);
+  const restart = status().querySelectorAll("button").find(button => button.textContent === "重启恢复计划");
+  page.answerConfirmation(false);
+  restart.click();
+  assert.deepEqual(page.mutations, []);
+  page.answerConfirmation(true);
+  restart.click();
+  await settle();
+  assert.deepEqual(page.mutations, [{ station_id: 1, group_id: primaryGroup.id, model: primaryModel, confirm: true }]);
+  assert.match(status().textContent, /等待复测.*剩余 3/);
 });
 
 test("暂停提示拒绝无效时长，取消临时放行不提交", async () => {

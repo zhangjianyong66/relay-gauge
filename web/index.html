@@ -566,7 +566,9 @@
           <div class="settings-timeout-fields">
             <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
             <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
+            <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
           </div>
+          <small class="field-note">人工判不过关后，即使没有流量也可自动复测。每份恢复计划最多 3 个任务，每个任务按设置重试，生成成功后等待评审。关闭再开启不会补回额度。</small>
           <small class="field-note">开启降频后，连续过关 3–5 次时请求阈值加倍，6 次起为 4 倍，不过关后恢复基础值。开启待评审限制后，最新作品未评审时仍累计请求，只暂停数量触发，过期仍可复测。</small>
         </div>
         <small class="field-note">自动任务失败或超时后可重试 0–10 次，不含首次。新安装默认且推荐 3 次，升级保留原值，0 表示不重试。关闭后取消排队任务，当前尝试可完成，但不再重试。</small>

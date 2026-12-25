@@ -50,6 +50,7 @@ let stations = [];
 let detectionConclusions = new Map();
 let detectionView;
 let openWorkspaceDetection;
+let openWorkspaceRoute;
 let openWorkspaceGroupSelection;
 let openWorkspaceGroupRequests;
 let hasLoaded = false;
