@@ -248,7 +248,9 @@ def check_ci(repository, branch, merge, merged_at, result):
     if run is not None:
         path = run_path(run, repository, branch, merge)
         print(f"CI：https://github.com/{repository}/{path}")
-    require_success("合并提交 CI", run, result)
+    success = outcome(run) == "success"
+    if not success:
+        require_success("合并提交 CI", run, result)
     if run is not None:
         check_jobs(run, path, result)
     if not isinstance(merged_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", merged_at):
@@ -267,6 +269,11 @@ def check_ci(repository, branch, merge, merged_at, result):
             raise VerificationError("候选运行重复")
         seen.add(candidate["id"])
         if commit == merge:
+            if run is not None and any(candidate.get(field) != run.get(field)
+                                       for field in ("id", "run_attempt", "status", "conclusion")):
+                success = False
+                result.blockers.append("合并提交 CI 在检查期间发生变化，请重新检查："
+                                       f"{OUTCOMES[outcome(candidate)]} https://github.com/{repository}/{path}")
             continue
         if commit not in relations:
             relations[commit] = contains_merge(merge, commit)
@@ -274,6 +281,8 @@ def check_ci(repository, branch, merge, merged_at, result):
         print(f"替代候选：{commit} {relation}，不能替代原提交 CI")
         label = "分支最新提交" if commit == tip else "后续提交"
         print(f"{label} CI：{OUTCOMES[outcome(candidate)]} https://github.com/{repository}/{path}")
+    if success:
+        require_success("合并提交 CI", run, result)
     if tip != merge and not any(candidate["head_sha"] == tip for candidate in candidates):
         print(f"分支最新提交 CI：未运行 {tip}")
 
@@ -288,23 +297,43 @@ def pr_commits(pr):
 
 
 UNRESOLVED = re.compile(
-    r"(?:未|没有|不)(?:全部|能|完全|能全部)?(?:通过|完成|成功|验证|验收|测试|运行|执行|结束|成立|属实)"
+    r"(?:未|没(?:有)?|不)(?:全部|能|完全|能全部|实际)?(?:通过|完成|成功|验证|验收|测试|运行|执行|跑|结束|成立|属实)"
+    r"|(?:仅|只)(?:有|通过|完成|执行)?了?(?:一|少|大)?部分|部分(?:用例|测试|检查|验证|回归)?(?:通过|成功)"
     r"|待(?:确认|验收|验证|测试|复核|人工|上线|办|执行|补充|处理)|仍需|尚需|未解决|阻塞|撤销|撤回|作废|否定"
     r"|不认可|(?:结论|结果|验收|记录|证据)(?:已)?(?:无效|有误|错误|失效)"
-    r"|(?:已|被)(?:取消|跳过)|(?:取消|跳过)(?!、|和|用例|场景|状态)"
+    r"|(?:已|被)(?:取消|跳过)|(?:取消|跳过)(?:用例\s*[：:]|(?!、|和|用例|场景|状态))"
     r"|等待|预计|[?？]|失败(?!即停|用例|场景|回滚)|\b(?:failed|pending|blocked|skipped)\b", re.IGNORECASE)
+
+
+CHANGE = re.compile(r"(?:改动|变更|修改|实现|修复|新增|摘要|交付内容|改动摘要|变更摘要)\s*[：:]")
+CONDITIONAL = re.compile(r"如果|假如|若|当(?!前|天|日|时)|只要|除非")
+TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
+VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|affected|full|race|accept|\bCI)"
+                      r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?=$|[\s，。；、：！,.;:!（(])", re.IGNORECASE)
+
+
+def has_unresolved(text):
+    if UNRESOLVED.search(text):
+        return True
+    return any(passed != total for line in text.splitlines() if VERIFIED.search(line)
+               for passed, total in TEST_COUNTS.findall(line))
 
 
 def check_explanation(issue, text, result):
     number = issue.number
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    summary = any(len(line) >= 6 and not re.match(
-        r"(?:合并提交|相关提交|主要提交|验证|测试|回归|验收|人工|CI|PR|\d{4}-|https?://)", line) for line in lines)
+    summary = verified = False
+    for line in lines:
+        evidence = VERIFIED.search(line)
+        if evidence and not CHANGE.match(line):
+            if not CONDITIONAL.search(line, 0, evidence.start()):
+                verified = True
+        elif len(line) >= 6 and not re.match(
+                r"(?:合并提交|相关提交|主要提交|验证|测试|回归|验收|人工|CI|PR|\d{4}-|https?://)", line):
+            summary = True
     if not summary:
         result.pending.append(f"#{number} 缺少改动摘要")
-    verified = re.search(r"(?:测试|回归|检查|实测|复验|验收|affected|full|race|accept|\bCI)"
-                         r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?![?？])", text, re.IGNORECASE)
-    if not verified or UNRESOLVED.search(text):
+    if not verified or has_unresolved(text):
         result.pending.append(f"#{number} 验证说明缺失、未通过或存在待办")
     requirements = VisibleBody(issue.body_html, issue.repository).text
     if re.search(r"(?:人工|手动)验收", text + "\n" + requirements):
@@ -329,7 +358,7 @@ def check_record(issue, commits, result):
         if body.commits or re.search(r"(?:交付|改动|变更|提交|验证|测试|验收)[：:]", body.text):
             record = comment["id"], body
             correction = None
-        elif UNRESOLVED.search(body.text):
+        elif has_unresolved(body.text):
             correction = comment["id"]
     if type(issue.comment_count) is not int or issue.comment_count != len(seen):
         raise VerificationError(f"#{number} 评论数量不符")

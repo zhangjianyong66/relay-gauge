@@ -89,6 +89,28 @@ class DeliveryTests(GitHubFixture):
         for name in NAMES:
             self.assertIn(f"{name}：成功", report)
 
+    def test_merge_ci_changes_during_verification_require_a_fresh_check(self):
+        for phase in ("before", "after"):
+            for change, outcome in (({"run_attempt": 3, "conclusion": "failure"}, "失败"),
+                                    ({"run_attempt": 3}, "成功"), ({"id": 82}, "成功"),
+                                    ({"status": "in_progress", "conclusion": None}, "运行中"),
+                                    ({"conclusion": "cancelled"}, "取消")):
+                with self.subTest(phase=phase, change=change):
+                    observed = {**self.run_info, **change}
+                    self.data[SINCE_MERGE] = [{"total_count": 1, "workflow_runs": [observed]}]
+                    report = self.check(1, phase)
+                    self.assertIn("阻塞：合并提交 CI 在检查期间发生变化", report)
+                    self.assertIn(f"{outcome} https://github.com/{REPO}/actions/runs/"
+                                  f"{observed['id']}/attempts/{observed['run_attempt']}", report)
+                    self.assertNotIn("合并提交 CI：成功", report)
+
+    def test_known_run_failure_survives_job_lookup_error(self):
+        self.run_info["conclusion"] = "failure"
+        self.data[JOBS] = "denied"
+        report = self.check(2)
+        self.assertIn("阻塞：合并提交 CI：失败", report)
+        self.assertIn("无法核实", report)
+
     def test_green_results_from_other_sources_or_attempts_never_count(self):
         for source, field, value in (
                 (self.run_info, "head_sha", HEAD), (self.run_info, "event", "pull_request"),
@@ -241,14 +263,49 @@ class DeliveryTests(GitHubFixture):
             record["body_html"] = hidden
             self.assertIn("#322 缺少可信交付记录", self.check(1))
 
+    def test_change_summary_is_not_a_verification_result(self):
+        record = self.comments[322]
+        original = record["body_html"].replace("<p>验证：隔离回归测试通过。</p>", "")
+        for phase in ("before", "after"):
+            for summary in ("新增测试通过率统计", "调整 CI 通过后的通知", "记录回归测试通过"):
+                with self.subTest(phase=phase, summary=summary):
+                    record["body_html"] = original.replace("实现工单清单核对", summary)
+                    self.assertIn("待人工确认：#322 验证说明", self.check(1, phase))
+
+    def test_summary_and_verification_need_distinct_evidence(self):
+        record = self.comments[322]
+        original = record["body_html"].replace("验证：隔离回归测试通过。", "隔离回归测试通过。")
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                record["body_html"] = original.replace("实现工单清单核对", "新增测试通过率统计")
+                self.assertIn("交付评论：", self.check(0, phase))
+                record["body_html"] = original.replace("改动：实现工单清单核对。", "")
+                self.assertIn("#322 缺少改动摘要", self.check(1, phase))
+                record["body_html"] = original.replace("隔离回归测试通过。", "验证：统计测试通过率。")
+                self.assertIn("#322 验证说明", self.check(1, phase))
+
     def test_partial_or_predicted_success_is_not_verification(self):
         record = self.comments[322]
         original = record["body_html"]
-        for note in ("预计隔离测试通过，实际未执行", "单元测试通过，集成测试尚未执行", "测试通过，浏览器验收已跳过",
-                     "预计隔离测试通过", "测试通过，但验收结论已撤销"):
+        for phase in ("before", "after"):
+            for note in ("预计隔离测试通过，实际未执行", "单元测试通过，集成测试尚未执行", "测试通过，浏览器验收已跳过",
+                         "预计隔离测试通过", "测试通过，但验收结论已撤销", "仅当 CI 通过，才发送通知。",
+                         "验证：单元测试通过，集成测试没跑。", "验证：仅部分测试通过。", "回归通过，跳过用例：浏览器验收。",
+                         "隔离测试通过。</p><p>集成测试还没执行。", "单元测试通过，浏览器验收未跑。",
+                         "隔离测试通过（仅 3/5 项）。", "单元测试通过，集成测试未实际执行。",
+                         "单元测试通过，集成测试只通过了一部分。", "改动：集成测试仅部分通过。</p><p>验证：单元测试通过。"):
+                with self.subTest(phase=phase, note=note):
+                    record["body_html"] = original.replace("验证：隔离回归测试通过。", note)
+                    self.assertIn("待人工确认：#322 验证说明", self.check(1, phase))
+
+    def test_complete_results_are_not_partial(self):
+        record = self.comments[322]
+        original = record["body_html"]
+        for note in ("前后端两部分测试全部通过。", "隔离回归测试通过！", "测试通过（5/5 项）。",
+                     "当前分支测试通过。", "回归测试通过，覆盖仅当 CI 通过才通知的场景。"):
             with self.subTest(note=note):
-                record["body_html"] = original.replace("验证：隔离回归测试通过。", note)
-                self.assertIn("待人工确认：#322 验证说明", self.check(1))
+                record["body_html"] = original.replace("隔离回归测试通过。", note)
+                self.assertIn("关单前检查通过", self.check(0))
 
     def test_summary_describing_cancelled_runs_is_not_a_cancelled_verification(self):
         record = self.comments[322]
