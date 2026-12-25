@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import db_traffic
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
-from test_manifest import OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW
+from test_manifest import OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW, heavy_run
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -397,6 +397,14 @@ def verify(report, select):
     elif report["mode"] == "delivery":
         selection = dict(python_tests=sorted(PYTHON_SUITES))
     require(json.dumps(report["selection"], sort_keys=True) == json.dumps(selection, sort_keys=True), "选测与提交差异不符")
+    coordination = report["coordination"]
+    require(coordination["parallel_verification"] is False, "并行验证不能代替正式验收")
+    if heavy_run(report["mode"], selection):
+        require(coordination["status"] == "acquired" and duration(coordination["wait_seconds"])
+                and coordination["wait_seconds"] <= report["seconds"]
+                and type(coordination["previous_cleanup_unverified"]) is bool, "重型回归协调证据不符")
+    else:
+        require(coordination["status"] == "not_required", "轻量任务协调状态不符")
     verify_stages(report, selection, source)
     verify_preflight(report, selection, source)
     verify_execution(report, selection, source)
@@ -466,5 +474,7 @@ def review(argv, select):
     except INVALID:
         print("报告格式、必要字段或本地 Git 对象无法核实", file=sys.stderr)
         return 2
+    if report["coordination"].get("previous_cleanup_unverified"):
+        print("警告：此前任务清理未确认，请另行复核。", file=sys.stderr)
     print(f"正式证据核验通过：{report['mode']} {target}")
     return 0

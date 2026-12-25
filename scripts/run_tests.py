@@ -23,6 +23,7 @@ import time
 
 import db_traffic
 import mysql_repeat
+import runner_coordination
 import runner_evidence as evidence
 import runner_preflight
 from check_mysql_faults import verify_receipt, verify_self_tests
@@ -823,11 +824,17 @@ def parse_args(argv=None):
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
     parser.add_argument("--formal", action="store_true", help="正式验收，要求干净版本和新报告")
+    parser.add_argument("--wait-seconds", type=int, help="重型回归冲突时限时等待，默认立即失败")
+    parser.add_argument("--parallel-verification", action="store_true", help="仅用于并发隔离与清理验证，必须记录报告")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     action.add_argument("--preflight", action="store_true", help="只预检本轮依赖，不运行测试或启动数据库")
     args = parser.parse_args(argv)
+    if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 86400:
+        parser.error("--wait-seconds 应为 1 至 86400 秒")
+    if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
+        parser.error("并行验证需要 --report，不能用于正式验收、预检或预览")
     if args.mode == "db-traffic" and args.shuffle:
         parser.error("db-traffic 使用固定配对顺序，不支持 --shuffle")
     if args.mode != "db-traffic" and (args.baseline is not None or args.smoke):
@@ -863,14 +870,17 @@ def select_tests(args, report):
         if args.formal and report["base"] == report["commit"]:
             raise RuntimeError("正式 affected 不允许与自身比较")
         selection = selected_files(git_changed_files(report["base"] or args.base))
-        print("affected 改动文件:")
-        for path in selection["paths"]:
-            print(f"  - {path}")
-        print("affected 测试选择:")
-        for reason in selection["reasons"] or ["没有匹配到代码改动"]:
-            print(f"  - {reason}")
-        print(json.dumps({k: v for k, v in selection.items() if k != "paths"}, ensure_ascii=False, sort_keys=True))
     return selection
+
+
+def announce_selection(selection):
+    print("affected 改动文件:")
+    for path in selection["paths"]:
+        print(f"  - {path}")
+    print("affected 测试选择:")
+    for reason in selection["reasons"] or ["没有匹配到代码改动"]:
+        print(f"  - {reason}")
+    print(json.dumps({key: value for key, value in selection.items() if key != "paths"}, ensure_ascii=False, sort_keys=True))
 
 
 def main():
@@ -891,7 +901,7 @@ def main():
         report["diagnostic"] = mysql_repeat.plan(args)
         env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
     if args.dry_run:
-        select_tests(args, report)
+        announce_selection(select_tests(args, report))
         return
     try:
         evidence.checkpoint(report, "before_selection")
@@ -899,19 +909,21 @@ def main():
         selected = runner_preflight.scope(args.mode, selection)["accept"]
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
         report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight)
-        evidence.checkpoint(report, "after_acquire")
-        with measured_stage(report, "orchestrator"):
-            with measured_stage(report, "preflight"):
-                runner_preflight.check(args, selection, env, report)
-                report["baseline"] = report["preflight"].get("baseline", {}).get("commit")
-            if args.preflight:
-                report["status"] = "preflight_only"
-                print("仅完成环境预检，不代表测试通过。")
-                return
-            try:
-                execute(args, selection, env, report)
-            finally:
-                evidence.checkpoint(report, "after_cleanup", stop=False)
+        with runner_coordination.coordinate(args, report, select_tests):
+            if args.mode == "affected":
+                announce_selection(selection)
+            with measured_stage(report, "orchestrator"):
+                with measured_stage(report, "preflight"):
+                    runner_preflight.check(args, selection, env, report)
+                    report["baseline"] = report["preflight"].get("baseline", {}).get("commit")
+                if args.preflight:
+                    report["status"] = "preflight_only"
+                    print("仅完成环境预检，不代表测试通过。")
+                    return
+                try:
+                    execute(args, selection, env, report)
+                finally:
+                    evidence.checkpoint(report, "after_cleanup", stop=False)
         report["status"] = "pass"
     except mysql_repeat.Deadline:
         report["diagnostic"]["stop_reason"] = "batch_timeout"

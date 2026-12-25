@@ -149,6 +149,8 @@ sys.exit(int(scenario == 'fail'))
         self.assertNotIn('private-marker', result.stdout + json.dumps(report))
         self.assertEqual(report['worktree'], 'clean')
         self.assertEqual(report['cleanup'], 'pass')
+        self.assertEqual(report['coordination'], {'status': 'not_required', 'parallel_verification': False})
+        self.assertFalse(report['formal'])
         self.assertFalse(report['evidence']['valid'])
         self.assertFalse(Path((self.tools / 'instance').read_text()).exists())
         self.assertEqual(len(set((self.tools / 'runs').read_text().splitlines())), 2)
@@ -163,6 +165,8 @@ sys.exit(int(scenario == 'fail'))
             self.assertGreaterEqual(entry['seconds'], 0)
             self.assertLessEqual(entry['started_at'], entry['finished_at'])
         self.verify(report, 'HEAD', code=1)
+        promoted = dict(report, formal=True, evidence={'valid': True, 'reasons': []})
+        self.assertIn('不是正式验收', self.verify(promoted, 'HEAD', code=1))
 
     def test_mysql_repeat_statistics_stops_on_missing_or_unsafe_evidence(self):
         self.repeat_tools()
@@ -337,6 +341,7 @@ sys.exit(int(scenario == 'fail'))
             self.assertEqual(self.command('mysql-repeat', name, '--preflight').returncode, 2)
         for flags in (('--count', '0'), ('--count', '1001'), ('--timeout', '0'), ('--timeout', '3601'),
                       ('--batch-timeout', '21601'), ('--batch-timeout', '-1'), ('--formal',),
+                      ('--wait-seconds', '1'), ('--parallel-verification',),
                       ('--parallel', '2'), ('-test.run=TestOther',), ('TestOther',)):
             self.assertEqual(self.command(*command, *flags).returncode, 2)
         self.assertFalse((self.repo / '.git/started').exists())

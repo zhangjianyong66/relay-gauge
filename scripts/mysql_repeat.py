@@ -30,7 +30,8 @@ def parse(argv):
     parser.add_argument('--statistics', action='store_true', help='普通测试失败且隔离完好时继续')
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--report', type=Path, help='保存诊断 JSON 到新文件')
-    parser.set_defaults(mode='mysql-repeat', parallel=1, shuffle=False, formal=False, dry_run=False)
+    parser.set_defaults(mode='mysql-repeat', parallel=1, shuffle=False, formal=False, dry_run=False,
+                        parallel_verification=False, wait_seconds=None)
     args = parser.parse_args(argv)
     if (not re.fullmatch(r'Test[A-Z0-9_][A-Za-z0-9_]*', args.test) or args.test in OPTIONAL_TESTS
             or args.test == evidence.WORKSPACE):

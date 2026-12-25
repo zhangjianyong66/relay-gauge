@@ -80,8 +80,16 @@ OPTIONAL_TESTS = {
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
 
+HEAVY_MODES = frozenset({"full", "disk", "race", "accept", "db-traffic"})
+
+
+def heavy_run(mode, selection):
+    return mode in HEAVY_MODES or mode == "affected" and (selection["full"] or selection["accept"])
+
+
 FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
+    "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
     "scripts/runner_evidence.py",
     "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
