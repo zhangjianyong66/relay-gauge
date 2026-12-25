@@ -123,7 +123,7 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',
 		error=CASE status
 			WHEN 'queued' THEN '受理实例已停止，采样请求尚未发出。'
-			ELSE '受理实例已停止，请求是否已发出未知；不会重放。'
+			ELSE '受理实例已停止，请求是否发出未知。'
 		END,
 		finished_at=CURRENT_TIMESTAMP(3)
 		WHERE accepted_instance=? AND status IN ('queued','running')`, instance); err != nil {

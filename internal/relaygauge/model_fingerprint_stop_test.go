@@ -1,0 +1,118 @@
+package relaygauge
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+func startFingerprintFixture(t *testing.T, runner fingerprintRunner) (*store, *store, int64, int64) {
+	t.Helper()
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "stop", BaseURL: "https://stop.example.test", Groups: []GroupInput{
+		{Name: "sample", Model: "gpt-5-mini", APIKey: "fixture-key", Multiplier: 2},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "direct")
+	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"price-v1","active":{"input":"1","output":"5"}}')`); err != nil {
+		t.Fatal(err)
+	}
+	owner.fingerprintPackage = testFingerprintPackage()
+	owner.fingerprintRunner = runner
+	id, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710262")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return owner, peer, work, id
+}
+
+func fingerprintHistoryAt(t *testing.T, peer *store, work int64, status string) (fingerprintRunView, fingerprintResult) {
+	t.Helper()
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		runs, err := peer.fingerprintRunsForWork(work)
+		if err != nil || len(runs) != 1 {
+			t.Fatalf("history length %d: %v", len(runs), err)
+		}
+		run := runs[0]
+		if run.Status == status {
+			var result fingerprintResult
+			if err := json.Unmarshal(run.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			return run, result
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status %s, want %s", run.Status, status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestGenerationFingerprintCancelBeforeScoreCommitMySQL(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	owner, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return testFingerprintResult(), nil
+	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start")
+	}
+	if err := peer.cancelFingerprintRun(work, id); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	_, result := fingerprintHistoryAt(t, owner, work, "cancelled")
+	if len(result.Ranking) != 0 || result.RequestedRank != 0 || result.RequestedMatch != "" || result.Calibration != "" {
+		t.Fatal("late score exposed a ranking or requested-model explanation")
+	}
+	if len(result.Questions) != 3 || result.EstimateUSD == nil || *result.EstimateUSD != "0.0015" {
+		t.Fatal("cancellation lost incurred costs")
+	}
+}
+
+func TestGenerationFingerprintLateUsageMySQL(t *testing.T) {
+	progress := make(chan func(fingerprintResult), 1)
+	_, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		questions := testFingerprintResult().Questions[:2]
+		questions[1] = fingerprintQuestion{Number: 2, Sent: true, Status: "cancelled"}
+		task.progress(fingerprintResult{Questions: questions})
+		progress <- task.progress
+		<-ctx.Done()
+		return fingerprintResult{}, ctx.Err()
+	})
+	var report func(fingerprintResult)
+	select {
+	case report = <-progress:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no progress")
+	}
+	if err := peer.cancelFingerprintRun(work, id); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := fingerprintHistoryAt(t, peer, work, "cancelled")
+	late := testFingerprintResult()
+	late.Questions = late.Questions[1:2]
+	late.Questions[0].Number = 2
+	report(late)
+	report(late)
+	after, result := fingerprintHistoryAt(t, peer, work, "cancelled")
+	if !after.FinishedAt.Equal(*before.FinishedAt) || len(result.Ranking) != 0 || len(result.Questions) != 2 || result.EstimateUSD == nil || *result.EstimateUSD != "0.001" {
+		t.Fatal("late usage lost, counted twice or changed cancellation")
+	}
+	second := result.Questions[1]
+	if second.Status != "cancelled" || second.Completed || second.Parsed != 0 || second.OutputTokens == nil || *second.OutputTokens != 30 {
+		t.Fatal("late report must only supplement the second question's usage")
+	}
+}
