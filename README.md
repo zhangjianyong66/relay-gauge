@@ -75,7 +75,7 @@ flowchart LR
 | 任务 | 指南 |
 | --- | --- |
 | 维护站点 | [同步分组](docs/relay-stations.md#同步已导入的站点) · [排查导入失败](docs/relay-stations.md#导入失败与日志) · [代理与线路](docs/relay-stations.md#工作台设置与上游代理) |
-| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) |
+| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
 | 分析请求 | [实时负载](docs/codex-cli.md#查看实时负载和分钟趋势) · [缓存指标](docs/codex-cli.md#查看缓存指标) · [渠道统计](docs/codex-cli.md#查看渠道统计) |
 | 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与账单](docs/request-billing.md) · [术语表](GLOSSARY.md) |
 

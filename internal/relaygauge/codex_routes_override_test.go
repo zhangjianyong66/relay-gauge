@@ -17,8 +17,35 @@ import (
 )
 
 func checkQualityOverrideBrowser(t *testing.T) {
+	var attempts atomic.Int32
+	received := make(chan string, 8)
+	mockRecoveryGeneration(t, func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.String() == robotURL && request.Method == http.MethodPost {
+			text := robotText(t, request, true)
+			received <- text
+			if strings.Contains(text, "通知测试") {
+				fmt.Fprint(response, `{"code":19021,"msg":"fixture-signature"}`)
+			} else {
+				fmt.Fprint(response, `{"code":0}`)
+			}
+			return
+		}
+		if request.URL.Host != "primary.fixture.example" {
+			t.Error("unexpected recovery upstream")
+		}
+		attempts.Add(1)
+		response.WriteHeader(http.StatusBadGateway)
+	})
 	admin, relay, db := testNodePair(t)
+	plan := recoveryScenario{first: admin, second: relay, start: time.Now().UTC().Truncate(time.Second)}
+	setPelicanTestClock(t, plan.start, admin, relay)
 	pausedQualityTarget(t, admin, db)
+	setCountThreshold(t, admin, 200)
+	for index, minute := range []int{30, 35, 50} {
+		plan.tick(t, minute)
+		waitPelicanWorks(t, relay, 3+index, "error")
+	}
+	plan.expect(t, "exhausted", 0, 0)
 	password := rand.Text()
 	handler := newTestHandler(t, relay, password, false)
 	var calls atomic.Int32
@@ -33,10 +60,23 @@ func checkQualityOverrideBrowser(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), os.Getenv("RELAYGAUGE_TEST_PYTHON"), "scripts/accept-quality-override.py", server.URL)
 	cmd.Dir = "../.."
 	cmd.Env = workbenchEnvironment()
-	cmd.Stdin = strings.NewReader(password)
+	cmd.Stdin = strings.NewReader(password + "\n" + robotConfig)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil || calls.Load() != 1 {
 		t.Fatalf("quality override browser: %v, upstream calls: %d", err, calls.Load())
+	}
+	plan.expect(t, "waiting", 3, 80)
+	if attempts.Load() != 3 {
+		t.Fatalf("unexpected recovery attempts: %d", attempts.Load())
+	}
+	if !strings.Contains(nextRobotText(t, received), "通知测试") {
+		t.Fatal("expected a test message before enabling the subscription")
+	}
+	alert := nextRobotText(t, received)
+	feed := reminderFeed(t, admin, 0)
+	last := feed[len(feed)-1]
+	if last.Event != "quality_paused" || !strings.Contains(alert, "因质量暂停转发") || !strings.HasSuffix(alert, server.URL+last.Link) || len(received) != 0 {
+		t.Fatal("expected one signed robot message linking the same quality pause")
 	}
 }
 

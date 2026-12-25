@@ -72,7 +72,7 @@
     bell.focus({ preventScroll: true });
     if (!item.read) void markRead(item.id);
     const run = item.run;
-    if (item.event === "recovery_exhausted") {
+    if (item.event === "quality_paused" || item.event === "recovery_exhausted") {
       openWorkspaceRoute(run.model);
       return;
     }
