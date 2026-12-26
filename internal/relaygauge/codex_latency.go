@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -31,8 +32,12 @@ func (s *store) codexLatency(ctx context.Context, node, kind string, minutes int
 		(minutes != 5 && minutes != 15 && minutes != 30 && minutes != 60) {
 		return codexLatencyResult{}, errors.New("无效的指标统计范围。")
 	}
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexLatencyResult, error) {
+		return queryCodexLatency(ctx, conn, node, kind, minutes, now)
+	})
+}
+
+func queryCodexLatency(ctx context.Context, conn *sql.Conn, node, kind string, minutes int, now time.Time) (codexLatencyResult, error) {
 	now = now.UTC().Truncate(time.Microsecond)
 	result := codexLatencyResult{AsOf: now, Kind: kind, Minutes: minutes, Requests: []codexLatencySample{}}
 	cutoff := now.Add(-time.Duration(minutes) * time.Minute)
@@ -59,7 +64,7 @@ func (s *store) codexLatency(ctx context.Context, node, kind string, minutes int
 		args = append(args, node)
 	}
 	query += " ORDER BY " + value + " DESC, r.id ASC LIMIT 200"
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return codexLatencyResult{}, err
 	}

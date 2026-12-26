@@ -105,7 +105,8 @@ func (s *store) channelDirectory(ctx context.Context, tx *sql.Tx, f codexChannel
 	}
 	result.From = f.from.Format(time.RFC3339Nano)
 	result.To = f.to.Format(time.RFC3339Nano)
-	result.HistoryPage = f.page
+	page := *f.page // keep the caller’s snapshot unchanged across retries
+	result.HistoryPage = &page
 	result.Total = int64(len(stamps))
 	token := historySnapshot(f.to, "channels", f.stationID, f.groupID, f.currentNode, f.from, f.model, f.protocol, stamps)
 	if f.page.Snapshot != "" && f.page.Snapshot != token {
@@ -196,6 +197,8 @@ type channelSummaryPage struct {
 func (s *store) channelSummaries(parent context.Context, f codexChannelFilter) (channelSummaryPage, error) {
 	result := channelSummaryPage{}
 	err := s.withCodexChannelRead(dbtraffic.Channels.Context(parent), func(ctx context.Context, tx *sql.Tx) error {
+		f := f
+		result = channelSummaryPage{}
 		cursor := f.before
 		f.before = codexChannelCursor{}
 		where, args := f.conditions(s.nodeID)

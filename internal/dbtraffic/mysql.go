@@ -20,6 +20,8 @@ type socketKey struct{}
 
 type socket struct {
 	net.Conn
+	lifetime                    context.Context
+	stop                        func() bool
 	meter                       *Meter
 	pool                        string
 	label                       Label
@@ -27,7 +29,9 @@ type socket struct {
 	written, pending, isolation bool
 }
 
-func (meter *Meter) Connector(config *mysql.Config, ranking bool) (driver.Connector, error) {
+// lifetime belongs to the whole node, not the request opening a connection.
+// Rejection must also interrupt in-flight and already borrowed sessions.
+func (meter *Meter) Connector(lifetime context.Context, config *mysql.Config, ranking bool) (driver.Connector, error) {
 	pool := "main"
 	if ranking {
 		pool = "ranking"
@@ -39,6 +43,8 @@ func (meter *Meter) Connector(config *mysql.Config, ranking bool) (driver.Connec
 			return nil, err
 		}
 		wire.Conn = conn
+		wire.lifetime = lifetime
+		wire.stop = context.AfterFunc(lifetime, func() { _ = conn.Close() })
 		return wire, nil
 	}
 	base, err := mysql.NewConnector(config)
@@ -56,12 +62,17 @@ func (source *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn := &connection{base.(mysqlConn), wire}
+	conn := &connection{base.(MySQLConn), wire}
 	if _, err := conn.ExecContext(ctx, "SET NAMES utf8mb4", nil); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
+}
+
+func (wire *socket) Close() error {
+	wire.stop()
+	return wire.Conn.Close()
 }
 
 func (wire *socket) SyscallConn() (syscall.RawConn, error) {
@@ -76,6 +87,9 @@ func (wire *socket) start(label Label) {
 }
 
 func (wire *socket) Write(data []byte) (int, error) {
+	if err := wire.lifetime.Err(); err != nil {
+		return 0, err
+	}
 	size, err := wire.Conn.Write(data)
 	if size > 0 {
 		delta := Counts{Sent: int64(size)}
@@ -131,7 +145,7 @@ func (wire *socket) finish(result driver.Result, err error) {
 	}
 }
 
-type mysqlConn interface {
+type MySQLConn interface {
 	driver.Conn
 	driver.ConnBeginTx
 	driver.ConnPrepareContext
@@ -144,7 +158,7 @@ type mysqlConn interface {
 }
 
 type connection struct {
-	mysqlConn
+	MySQLConn
 	wire *socket
 }
 
@@ -168,26 +182,26 @@ func batchRows(query string) int64 {
 func (conn *connection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	conn.wire.start(classify(ctx, query))
 	conn.wire.batchRows = batchRows(query)
-	result, err := conn.mysqlConn.ExecContext(ctx, query, args)
+	result, err := conn.MySQLConn.ExecContext(ctx, query, args)
 	conn.wire.finish(result, err)
 	return result, err
 }
 
 func (conn *connection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	conn.wire.start(classify(ctx, query))
-	rows, err := conn.mysqlConn.QueryContext(ctx, query, args)
+	rows, err := conn.MySQLConn.QueryContext(ctx, query, args)
 	conn.wire.finish(nil, err)
 	return rows, err
 }
 
 func (conn *connection) Ping(ctx context.Context) error {
 	conn.wire.start(Label{Business: "connection", Kind: "ping"})
-	return conn.mysqlConn.Ping(ctx)
+	return conn.MySQLConn.Ping(ctx)
 }
 
 func (conn *connection) Close() error {
 	conn.wire.start(Label{Business: "connection", Kind: "close"})
-	return conn.mysqlConn.Close()
+	return conn.MySQLConn.Close()
 }
 
 func (conn *connection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -196,7 +210,7 @@ func (conn *connection) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 		conn.wire.label.Business = "session"
 		conn.wire.isolation = true
 	}
-	tx, err := conn.mysqlConn.BeginTx(ctx, opts)
+	tx, err := conn.MySQLConn.BeginTx(ctx, opts)
 	conn.wire.finish(nil, err)
 	if err != nil {
 		return nil, err
@@ -237,7 +251,7 @@ type statement struct {
 func (conn *connection) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
 	label := classify(ctx, query)
 	conn.wire.start(Label{Business: label.Business, Kind: "prepare"})
-	stmt, err := conn.mysqlConn.PrepareContext(ctx, query)
+	stmt, err := conn.MySQLConn.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

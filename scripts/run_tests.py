@@ -898,6 +898,7 @@ def parse_args(argv=None):
     traffic_mode.add_argument("--views", action="store_true", help="仅回放四个独立页面场景，不参与加权或正式总体验收")
     traffic_mode.add_argument("--mixed-only", action="store_true", help="仅执行同构建的四个混合短窗，用于本机诊断")
     traffic_mode.add_argument("--reads", action="store_true", help="仅执行 db-traffic 单次读取及规模并发矩阵")
+    traffic_mode.add_argument("--pools", action="store_true", help="仅对照同一构建的数据库连接策略")
     checkpoint = parser.add_mutually_exclusive_group()
     checkpoint.add_argument("--checkpoint", type=Path, help="逐窗写入新的流量断点目录")
     checkpoint.add_argument("--resume", type=Path, help="从已有流量断点目录继续同一排程")
@@ -916,9 +917,9 @@ def parse_args(argv=None):
         parser.error("--wait-seconds 应为 1 至 86400 秒")
     if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
         parser.error("并行验证需要 --report，不能用于正式验收、预检或预览")
-    if args.reads and (args.mode != "db-traffic" or args.formal or args.baseline is not None
+    if (args.reads or args.pools) and (args.mode != "db-traffic" or args.formal or args.baseline is not None
                        or args.checkpoint or args.resume or not (args.report or args.preflight)):
-        parser.error("--reads 仅用于独立 db-traffic --report 或预检，不与双版本、正式验收、混合短窗或断点合用")
+        parser.error("--reads、--pools 仅用于独立 db-traffic --report 或预检，不与双版本、正式验收、混合短窗或断点合用")
     if args.mode == "db-traffic" and args.shuffle:
         parser.error("db-traffic 使用固定配对顺序，不支持 --shuffle")
     if args.views and (args.mode != 'db-traffic' or args.formal):
@@ -1126,7 +1127,7 @@ def execute(args, selection, env, report):
             report.setdefault('go_runs', []).append(entry)
             command = ['go', 'tool', 'test2json', '-t', '-p', TRAFFIC_GO_PACKAGE,
                        binary, '-test.v=test2json', '-test.run', f'^{test}$',
-                       '-test.timeout=2h' if args.reads and not args.smoke else '-test.timeout=12m',
+                       '-test.timeout=2h' if (args.reads or args.pools) and not args.smoke else '-test.timeout=12m',
                        f'-test.parallel={args.parallel}']
             with measured_stage(entry, 'go_tests'):
                 return execute_go(command, args, dict(environment, RELAYGAUGE_TEST_TIMINGS='1'), None, entry,
@@ -1138,11 +1139,13 @@ def execute(args, selection, env, report):
                 with measured_stage(report, 'db_traffic'), child_scope(report):
                     yield
 
-        if args.reads:
-            import db_traffic_reads
-            db_traffic_reads.run(args, env, report, invoke, frozen, traffic_database())
-            return
-        db_traffic.run(args, env, report, invoke, frozen, traffic_database())
+        if args.pools:
+            import db_traffic_pools as experiment
+        elif args.reads:
+            import db_traffic_reads as experiment
+        else:
+            experiment = db_traffic
+        experiment.run(args, env, report, invoke, frozen, traffic_database())
         return
     plan = runner_preflight.scope(args.mode, selection)
     if plan["node"]:

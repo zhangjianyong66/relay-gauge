@@ -31,6 +31,9 @@ func (t databaseTarget) validate() error {
 func (t databaseTarget) checkConnection(ctx context.Context, conn *sql.Conn) error {
 	var server, database, account string
 	if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid, DATABASE(), CURRENT_USER()").Scan(&server, &database, &account); err != nil {
+		if disconnected(err) {
+			return err
+		}
 		return errors.New("无法读取 MySQL 服务器、数据库名和授权账户。")
 	}
 	return t.matchConnection(server, database, account)

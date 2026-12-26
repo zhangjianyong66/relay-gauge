@@ -38,11 +38,15 @@ func (s *store) codexOverview(ctx context.Context, node string, now time.Time) (
 
 func (s *store) codexOverviewWithRecent(ctx context.Context, node string, now time.Time, limit int, failuresOnly bool) (codexOverview, error) {
 	ctx = dbtraffic.Overview.Context(ctx)
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexOverview, error) {
+		return queryCodexOverviewWithRecent(ctx, conn, node, now, limit, failuresOnly)
+	})
+}
+
+func queryCodexOverviewWithRecent(ctx context.Context, conn *sql.Conn, node string, now time.Time, limit int, failuresOnly bool) (codexOverview, error) {
 	// Dashboard reads use a pooled connection so a full history count does not
 	// block the worker's connection or risk its named locks on timeout.
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexOverview{}, err
 	}
@@ -135,9 +139,13 @@ type codexMinuteRequestPage struct {
 }
 
 func (s *store) codexMinuteRequestsPage(ctx context.Context, node string, minute, asOf time.Time, sortByTokens bool, page, pageSize, offset int) (codexMinuteRequestPage, error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexMinuteRequestPage, error) {
+		return queryCodexMinuteRequestsPage(ctx, conn, node, minute, asOf, sortByTokens, page, pageSize, offset)
+	})
+}
+
+func queryCodexMinuteRequestsPage(ctx context.Context, conn *sql.Conn, node string, minute, asOf time.Time, sortByTokens bool, page, pageSize, offset int) (codexMinuteRequestPage, error) {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexMinuteRequestPage{}, err
 	}
@@ -170,8 +178,12 @@ func (s *store) codexMinuteRequestsPage(ctx context.Context, node string, minute
 }
 
 func (s *store) codexMinuteRequests(ctx context.Context, node string, minute, asOf time.Time, sortByTokens bool) ([]codexRelayRequestView, error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) ([]codexRelayRequestView, error) {
+		return queryCodexMinuteRequests(ctx, conn, node, minute, asOf, sortByTokens)
+	})
+}
+
+func queryCodexMinuteRequests(ctx context.Context, conn *sql.Conn, node string, minute, asOf time.Time, sortByTokens bool) ([]codexRelayRequestView, error) {
 	query := " WHERE r.status = 'success' AND r.finished_at >= ? AND r.finished_at < ?"
 	args := []any{minute, minute.Add(time.Minute)}
 	if !asOf.IsZero() {
@@ -186,7 +198,7 @@ func (s *store) codexMinuteRequests(ctx context.Context, node string, minute, as
 	if sortByTokens {
 		query += "d.total_tokens DESC, "
 	}
-	return queryCodexRequests(ctx, s.db, query+"r.finished_at DESC, r.id DESC", args...)
+	return queryCodexRequests(ctx, conn, query+"r.finished_at DESC, r.id DESC", args...)
 }
 
 type codexLiveTrend struct {
@@ -195,10 +207,14 @@ type codexLiveTrend struct {
 }
 
 func (s *store) codexLiveTrend(ctx context.Context, now time.Time) (codexLiveTrend, error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexLiveTrend, error) {
+		return queryCodexLiveTrend(ctx, conn, now, s.nodeID)
+	})
+}
+
+func queryCodexLiveTrend(ctx context.Context, conn *sql.Conn, now time.Time, node string) (codexLiveTrend, error) {
 	result := codexOverview{AsOf: now}
-	err := readCodexTrend(ctx, s.db, &result, s.nodeID)
+	err := readCodexTrend(ctx, conn, &result, node)
 	return codexLiveTrend{AsOf: now, Trend: result.Trend}, err
 }
 
@@ -220,8 +236,13 @@ type codexLiveSummary struct {
 // One bounded scan and one statement snapshot for all completed-request cards.
 // Speed includes non-successful completions with usable output and duration.
 func (s *store) codexLiveSummary(ctx context.Context, minutes int, now time.Time) (codexLiveSummary, error) {
-	ctx, cancel := context.WithTimeout(dbtraffic.Overview.Context(ctx), storeTimeout)
-	defer cancel()
+	ctx = dbtraffic.Overview.Context(ctx)
+	return pooledRead(ctx, s, smallRead, func(ctx context.Context, conn *sql.Conn) (codexLiveSummary, error) {
+		return queryCodexLiveSummary(ctx, conn, minutes, now, s.nodeID)
+	})
+}
+
+func queryCodexLiveSummary(ctx context.Context, conn *sql.Conn, minutes int, now time.Time, node string) (codexLiveSummary, error) {
 	const query = `WITH recent AS (
 		SELECT r.finished_at, r.status='success' AS ok, ` + codexRequestDuration + ` AS elapsed,
 			d.total_tokens,d.output_tokens,d.input_tokens,d.cached_tokens,
@@ -243,7 +264,7 @@ func (s *store) codexLiveSummary(ctx context.Context, minutes int, now time.Time
 	cacheStart := now.Add(-15 * time.Minute)
 	start := now.Add(-time.Duration(minutes) * time.Minute)
 	var hits, input json.Number
-	err := s.db.QueryRowContext(ctx, query, now.Add(-time.Duration(max(minutes, 15))*time.Minute), now, s.nodeID,
+	err := conn.QueryRowContext(ctx, query, now.Add(-time.Duration(max(minutes, 15))*time.Minute), now, node,
 		now.Add(-time.Minute), cacheStart, start, start).Scan(&result.RPM, &result.TPM, &hits, &input,
 		&result.Output.Samples, &result.Output.Average, &result.Duration.Samples, &result.Duration.Average)
 	result.CacheRate = cacheRate(hits, input)

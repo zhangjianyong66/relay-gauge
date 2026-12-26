@@ -16,6 +16,7 @@ import (
 // management client participates in an isolated business read.
 type readBenchmark struct {
 	config        mysqlSettings
+	policy        connectionPolicy
 	main, ranking *sql.DB
 	observer      trafficObserver
 	size, works   int
@@ -24,6 +25,11 @@ type readBenchmark struct {
 }
 
 func newReadBenchmark(t *testing.T, size int) *readBenchmark {
+	t.Helper()
+	return newReadBenchmarkWithPolicy(t, size, defaultTrafficPolicy(t))
+}
+
+func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy) *readBenchmark {
 	t.Helper()
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
@@ -40,7 +46,7 @@ func newReadBenchmark(t *testing.T, size int) *readBenchmark {
 	if err := setup.initialize(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	b := &readBenchmark{size: size, works: 40, config: preflightTestTarget(t, db)}
+	b := &readBenchmark{policy: policy, size: size, works: 40, config: preflightTestTarget(t, db)}
 	if size == 100000 {
 		b.works = 400
 	}
@@ -105,12 +111,12 @@ func newReadBenchmark(t *testing.T, size int) *readBenchmark {
 	rankingMigration(t, db, "install")
 	exec(`UPDATE group_ranking_meta SET serving=1`)
 	b.config.meter = new(dbtraffic.Meter)
-	b.main, err = b.config.openPool(false, true)
+	b.main, err = b.config.openRuntimePool(policy, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.main.Close() })
-	b.ranking, err = setup.openRankingPool(t.Context(), b.config)
+	b.ranking, err = setup.rankingPool(t.Context(), b.config, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +152,8 @@ func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, f
 		t.Fatal(err)
 	}
 	s.rankingDB, s.rankingSummary = b.ranking, true
+	s.selectiveReads = b.policy.BulkCompress == "selective"
+	s.allowPoolFallback = !b.policy.MainCompress && b.policy.BulkCompress != "off"
 	h := newHandler(s, false)
 	s.ctx, s.cancel = context.WithCancel(t.Context())
 	return h, func() {

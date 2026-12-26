@@ -257,6 +257,12 @@ func (f codexCacheFilter) conditions(node string, omit string) (string, []any) {
 }
 
 func (s *store) codexCacheStats(ctx context.Context, filter codexCacheFilter) (codexCacheResult, error) {
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexCacheResult, error) {
+		return queryCodexCacheStats(ctx, conn, filter)
+	})
+}
+
+func queryCodexCacheStats(ctx context.Context, conn *sql.Conn, filter codexCacheFilter) (codexCacheResult, error) {
 	result := codexCacheResult{
 		codexCachePage: codexCachePage{
 			AsOf: filter.asOf, From: filter.asOf.Add(-time.Duration(filter.minutes) * time.Minute),
@@ -265,9 +271,7 @@ func (s *store) codexCacheStats(ctx context.Context, filter codexCacheFilter) (c
 		Trend: []codexCacheMinute{}, Models: []string{},
 		Stations: []codexCacheStationOption{}, Groups: []codexCacheGroupOption{},
 	}
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return result, err
 	}
@@ -450,10 +454,14 @@ func cacheDimensionOptions(ctx context.Context, tx *sql.Tx, filter codexCacheFil
 }
 
 func (s *store) codexCacheRequests(ctx context.Context, filter codexCacheFilter) (codexCacheRequestPage, error) {
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexCacheRequestPage, error) {
+		return queryCodexCacheRequests(ctx, conn, filter)
+	})
+}
+
+func queryCodexCacheRequests(ctx context.Context, conn *sql.Conn, filter codexCacheFilter) (codexCacheRequestPage, error) {
 	result := codexCacheRequestPage{Requests: []codexRelayRequestView{}, Page: filter.page, PageSize: filter.pageSize}
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return result, err
 	}

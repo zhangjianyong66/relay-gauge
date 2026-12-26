@@ -15,7 +15,7 @@ python3 -I scripts/check_db_traffic.py --reads --smoke "$OUT/reads-smoke.json" -
 python3 -I scripts/check_db_traffic.py --reads "$OUT/reads.json" --markdown "$OUT/reads.md"
 ```
 
-使用 `reads-2` 协议，不指定 `--views`、基线、断点、混合短窗或 `--formal`。核验冒烟报告须带 `--reads --smoke`，完整矩阵只带 `--reads`。采集成功不等于过线。核验器对照阶段、自测、校准、Go 执行与清理、每档波次摘要和逐波证据，复算结果；业务不符、计量缺口或证据缺失返回非零，不生成通过摘要。完整矩阵超限时先输出摘要再返回非零。摘要只能发现误改，不证明来源；只核验可信本地文件。
+使用 `reads-2` 协议，不指定 `--pools`、`--views`、基线、断点、混合短窗或 `--formal`。核验冒烟报告须带 `--reads --smoke`，完整矩阵只带 `--reads`。采集成功不等于过线。核验器对照阶段、自测、校准、Go 执行与清理、每档波次摘要和逐波证据，复算结果；业务不符、计量缺口或证据缺失返回非零，不生成通过摘要。完整矩阵超限时先输出摘要再返回非零。摘要只能发现误改，不证明来源；只核验可信本地文件。
 
 ## 夹具与测量边界
 

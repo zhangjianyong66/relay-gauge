@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"relaygauge/internal/logging"
@@ -146,21 +147,29 @@ type store struct {
 
 	// Work transactions use the same physical MySQL connection as the named lock.
 	// Losing the lease cuts off writes and releases locks on in-flight requests.
-	connMu         sync.Mutex
-	conn           *sql.Conn
-	db             *sql.DB
-	rankingDB      *sql.DB
-	rankingSummary bool
-	target         databaseTarget
-	nodeID         string
-	serviceNodes   []serviceNode
-	instanceID     string
-	node           string
-	leaseLost      chan struct{}
-	leaseCheck     func(context.Context, *sql.Conn, string) (sql.NullBool, error)
-	discardLease   func(*sql.Conn)
-	ctx            context.Context
-	cancel         context.CancelFunc
+	connMu                sync.Mutex
+	conn                  *sql.Conn
+	db                    *sql.DB
+	rankingDB             *sql.DB
+	rankingSummary        bool
+	summaryReadDisabled   bool
+	summaryWorkerDisabled bool
+	selectiveReads        bool
+	poolFallback          bool
+	allowPoolFallback     bool
+	fallbackUntil         atomic.Int64
+	guard                 *databaseGuard
+	target                databaseTarget
+	nodeID                string
+	serviceNodes          []serviceNode
+	instanceID            string
+	node                  string
+	leaseLost             chan struct{}
+	leaseWake             chan struct{}
+	leaseCheck            func(context.Context, *sql.Conn, string) (sql.NullBool, error)
+	discardLease          func(*sql.Conn)
+	ctx                   context.Context
+	cancel                context.CancelFunc
 
 	queueMu                  sync.Mutex
 	schedulerWake            chan struct{}
@@ -191,7 +200,7 @@ type store struct {
 	nextEstimateSweep        time.Time
 }
 
-func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, error) {
+func storeCipher(masterKey []byte) (cipher.AEAD, error) {
 	if len(masterKey) != 32 {
 		return nil, errors.New("加密主密钥必须是 32 字节。")
 	}
@@ -199,18 +208,33 @@ func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, er
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	return cipher.NewGCM(block)
+}
+
+func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, error) {
+	aead, err := storeCipher(masterKey)
 	if err != nil {
 		return nil, err
 	}
-
 	conn, err := db.Conn(ctx)
 	if err != nil {
+		var failure identityFailure
+		if errors.As(err, &failure) {
+			return nil, failure
+		}
 		return nil, errors.New("无法连接 MySQL，请核对 socket、数据库名和授权账户。")
 	}
-	return &store{
-		conn: conn, db: db, cipher: aead, leaseLost: make(chan struct{}),
-	}, nil
+	s := &store{conn: conn, db: db, cipher: aead, leaseLost: make(chan struct{})}
+	if err := conn.Raw(func(raw any) error {
+		if c, ok := raw.(*guardedConn); ok {
+			s.guard = c.guard
+		}
+		return nil
+	}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // The initialization lock has the same name as the legacy single-instance lock.
@@ -267,6 +291,7 @@ func (s *store) start(ctx context.Context, database string) error {
 		return err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.leaseWake = make(chan struct{}, 1)
 	s.proxyWake = make(chan struct{}, 1)
 	s.priceWake = make(chan struct{}, 1)
 	s.rankingWake = make(chan struct{}, 1)
@@ -1326,9 +1351,11 @@ func inTransaction(ctx context.Context, conn *sql.Conn, action func(context.Cont
 }
 
 func (s *store) withConnection(action func(context.Context, *sql.Conn) error) error {
+	start := time.Now()
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	if s.conn == nil {
+	s.observeWait("work", start)
+	if s.conn == nil || s.guard != nil && s.guard.ctx.Err() != nil {
 		return errStoreUnavailable
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
@@ -1349,17 +1376,29 @@ func (s *store) lost() <-chan struct{} { return s.leaseLost }
 
 func (s *store) watchLease() {
 	defer s.group.Done()
+	var rejected <-chan struct{}
+	if s.guard != nil {
+		rejected = s.guard.ctx.Done()
+	}
 	ticker := time.NewTicker(leaseInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-rejected:
 			s.connMu.Lock()
-			s.checkLeaseLocked()
+			if s.conn != nil {
+				s.loseLeaseLocked("identity_mismatch", nil, 0)
+			}
 			s.connMu.Unlock()
+			return
+		case <-ticker.C:
+		case <-s.leaseWake:
 		}
+		s.connMu.Lock()
+		s.checkLeaseLocked()
+		s.connMu.Unlock()
 	}
 }
 
@@ -1418,6 +1457,10 @@ func (s *store) loseLeaseLocked(reason string, err error, attempts int) {
 		attrs = append(attrs, logging.ErrorAttrs(err)...)
 	}
 	slog.Error("instance.lease_lost", attrs...)
+	if s.guard != nil {
+		// Fail closed even for a station session or read borrowed before loss.
+		s.guard.stop(errStoreUnavailable)
+	}
 	if s.discardLease != nil {
 		s.discardLease(s.conn)
 	} else {
@@ -1442,6 +1485,10 @@ func (s *store) close() {
 
 		s.connMu.Lock()
 		defer s.connMu.Unlock()
+		if s.conn != nil && s.guard != nil && s.guard.ctx.Err() != nil {
+			discardConnection(s.conn)
+			s.conn = nil
+		}
 		if s.conn != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
 			err := inTransaction(ctx, s.conn, func(ctx context.Context, tx *sql.Tx) error {

@@ -140,22 +140,19 @@ func (s *store) listGroupRankingsFiltered(parent context.Context, since time.Tim
 }
 
 func (s *store) rankings(parent context.Context, filter rankingFilter) (groupRankings, error) {
-	parent, cancel := context.WithTimeout(parent, storeTimeout)
-	defer cancel()
-	db := s.db
-	if s.rankingDB != nil {
-		db = s.rankingDB
-	}
-	if s.rankingSummary {
-		result, err := queryRankings(parent, db, filter, true)
-		if err == nil || errors.Is(err, errHistoryChanged) || parent.Err() != nil {
-			return result, err
+	return pooledRead(parent, s, rankingRead, func(parent context.Context, db *sql.Conn) (groupRankings, error) {
+		if s.rankingSummary && !s.summaryReadDisabled {
+			result, err := queryRankings(parent, db, filter, true)
+			if err == nil || errors.Is(err, errHistoryChanged) || disconnected(err) || parent.Err() != nil {
+				return result, err
+			}
+			parent = dbtraffic.SummaryFallback.Context(parent)
+			if !errors.Is(err, errRankingPending) {
+				slog.Warn("ranking.summary_fallback", "error_type", fmt.Sprintf("%T", err))
+			}
 		}
-		if !errors.Is(err, errRankingPending) {
-			slog.Warn("ranking.summary_fallback", "error_type", fmt.Sprintf("%T", err))
-		}
-	}
-	return queryRankings(parent, db, filter, false)
+		return queryRankings(parent, db, filter, false)
+	})
 }
 
 func queryGroupRankings(parent context.Context, db *sql.DB, since time.Time, model string, passedOnly, fast bool) (groupRankings, error) {
@@ -166,7 +163,9 @@ func queryGroupRankingsFiltered(parent context.Context, db *sql.DB, since time.T
 	return queryRankings(parent, db, rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed}}, fast)
 }
 
-func queryRankings(parent context.Context, db *sql.DB, filter rankingFilter, fast bool) (groupRankings, error) {
+func queryRankings(parent context.Context, db interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}, filter rankingFilter, fast bool) (groupRankings, error) {
 	ctx, cancel := context.WithTimeout(dbtraffic.Ranking.Context(parent), storeTimeout)
 	defer cancel()
 	// The read can scan years of history. Use a pooled connection so it cannot block request recording.

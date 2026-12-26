@@ -38,6 +38,16 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	observer := newTrafficObserver(t)
 	work := newTrafficWorkload(t, meters)
 	defer work.close()
+	window := work.measureWindow(observer, meters, scenario, warmup, duration, nil)
+	data, err := json.Marshal(window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("DB_TRAFFIC %s", data)
+}
+
+func (work *trafficWorkload) measureWindow(observer trafficObserver, meters [2]*dbtraffic.Meter, scenario string, warmup, duration time.Duration, observe func() func()) databaseTrafficWindow {
+	t := work.t
 	var checkID uint64
 	if err := work.check.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&checkID); err != nil {
 		t.Fatal(err)
@@ -55,6 +65,10 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 			}
 		}
 	}
+	if observe != nil {
+		stop := observe()
+		defer stop()
+	}
 	window.Start = time.Now()
 	window.Work = work.run(scenario, duration)
 	observer.waitForCheckIdle(t, checkID)
@@ -64,11 +78,7 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	}
 	window.Checks = work.checkMeter.Drain().Total
 	window.After = observer.snapshot(t)
-	data, err := json.Marshal(window)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("DB_TRAFFIC %s", data)
+	return window
 }
 
 func TestDBTrafficDisconnectMySQL(t *testing.T) {

@@ -341,7 +341,7 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
 
 ## 分组排名可选迁移
 
-服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `RELAYGAUGE_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。
+服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `RELAYGAUGE_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。单独回退插值、池参数、压缩、汇总读取或后台的开关和失效处理见[服务连接策略](db-connections.md)。[隔离对照](db-traffic-pools.md)未证明净收益前保留原默认值。
 
 1. 共享库迁移前核对授权、实例 UUID、库名、数据库身份、空间、已有对象和可恢复备份。先在独立临时 MySQL 演练安装及回滚，分别运行 `RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing` 和 `RELAYGAUGE_TEST_INTERPOLATE=1 RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing`，每种写入 P95 增幅均须 ≤10%。详见[性能报告](group-ranking-performance.md)。
 2. **安装和移除列都要安排所有写入节点空闲的窗口**，排空请求、后台写入和长事务。即时 DDL 仍会获取元数据锁、隐式提交，跨表事务可遇 MySQL 1412。新版请求记录在语句失败回滚后最多重试三次，旧节点无此保护。设置会话 lock_wait_timeout 和 innodb_lock_wait_timeout 为 3 秒。由持久迁移管理员在已初始化的目标库执行 [ranking-install.sql](../deploy/ranking-install.sql)，保持应用账号权限。先确认支持不可见列和 INSTANT 增删列、修改默认值，实测为 MySQL 8.4。失败时停止，逐项核对已建对象后处理，勿直接重跑。

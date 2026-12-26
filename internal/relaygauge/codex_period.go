@@ -105,20 +105,24 @@ func (s *store) codexPeriod(ctx context.Context, node, period, granularity, from
 	if err != nil {
 		return codexPeriodResult{}, err
 	}
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexPeriodResult, error) {
+		return queryCodexPeriod(ctx, conn, result, node, period, granularity)
+	})
+}
+
+func queryCodexPeriod(ctx context.Context, conn *sql.Conn, result codexPeriodResult, node, period, granularity string) (codexPeriodResult, error) {
 	result.Estimates = []codexPeriodEstimate{}
 	result.Reasons = []codexPeriodReason{}
 	result.Trend = []codexPeriodTrendBucket{}
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
 	for _, reason := range periodReasons {
 		result.Reasons = append(result.Reasons, codexPeriodReason{Code: reason.code})
 	}
 	if period != "all" {
-		err = readCodexPeriod(ctx, s.db, &result, node, granularity)
+		err := readCodexPeriod(ctx, conn, &result, node, granularity)
 		return result, err
 	}
 	// Only the unbounded range needs a separate bounds read in the same snapshot.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexPeriodResult{}, err
 	}
@@ -489,6 +493,12 @@ func periodBucketNext(value time.Time, unit string, step int) time.Time {
 }
 
 func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from, to, reason, snapshot string, page, pageSize, offset int, now time.Time) (codexRequestListResult, error) {
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexRequestListResult, error) {
+		return queryCodexPeriodRequestsPage(ctx, conn, node, period, from, to, reason, snapshot, page, pageSize, offset, now)
+	})
+}
+
+func queryCodexPeriodRequestsPage(ctx context.Context, conn *sql.Conn, node, period, from, to, reason, snapshot string, page, pageSize, offset int, now time.Time) (codexRequestListResult, error) {
 	var bounds codexPeriodResult
 	var err error
 	if period == "bucket" {
@@ -526,9 +536,7 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 			return codexRequestListResult{}, errors.New("费用缺项原因无效。")
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexRequestListResult{}, err
 	}

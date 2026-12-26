@@ -41,8 +41,9 @@ func (h *benchmarkHandler) getPrices(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "价目表不可用")
 		return
 	}
-	result := map[string]any{"source": priceSource}
+	var result map[string]any
 	err := h.workspace.withCodexChannelRead(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		result = map[string]any{"source": priceSource}
 		if strings.HasSuffix(r.URL.Path, "/history") {
 			model := r.URL.Query().Get("model")
 			rows, err := tx.QueryContext(ctx, `SELECT h.data,(SELECT COUNT(*) FROM official_price_backfills b WHERE b.model=h.model AND b.version=JSON_UNQUOTE(JSON_EXTRACT(h.data,'$.version'))) FROM official_model_price_history h WHERE h.model=? ORDER BY h.id DESC`, model)

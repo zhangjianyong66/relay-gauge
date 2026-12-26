@@ -41,7 +41,7 @@ func (s *store) recoverCodexRequests() {
 }
 
 func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.Time) (map[string]time.Time, int64, error) {
-	conn, err := s.db.Conn(ctx)
+	conn, _, err := s.borrow(ctx, s.db, false)
 	if err != nil {
 		return nil, 0, err
 	}

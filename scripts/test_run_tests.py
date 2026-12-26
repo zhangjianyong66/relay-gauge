@@ -23,6 +23,7 @@ import check_db_traffic
 from test_runner_coordination import CoordinationTests
 from test_db_traffic_views import TrafficViewTests
 from test_db_traffic_reads import ReadTrafficTests
+from test_db_traffic_pools import PoolTrafficTests
 import run_tests
 import test_manifest
 import db_traffic
@@ -612,6 +613,24 @@ class TrafficTests(unittest.TestCase):
         with patch.object(run_tests.evidence, 'git', return_value=definitions):
             actual = run_tests.evidence.expected_go('full', None, SimpleNamespace(commit='HEAD'))
         self.assertEqual(actual, {test_manifest.TRAFFIC_GO_PACKAGE + '/' + name for _, name in files[1:]})
+
+    def test_pool_experiments_are_not_ordinary_or_formal_runs(self):
+        self.assertTrue(run_tests.parse_args(['db-traffic', '--pools', '--preflight']).pools)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'pools.json'
+            for extra in (['full'], ['db-traffic', '--formal'], ['db-traffic', '--views'],
+                          ['db-traffic', '--reads'], ['db-traffic', '--baseline', 'HEAD'],
+                          ['db-traffic', '--smoke', '--mixed-only']):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    run_tests.parse_args([*extra, '--pools', '--report', str(path)])
+            with self.assertRaises(run_tests.evidence.Rejected):
+                run_tests.evidence.verify_traffic(dict(traffic=dict(parameters=dict(protocol='pools-1'))))
+            path.write_text(json.dumps(TrafficViewTests().report(True)))
+            for flags, code in [([], 1), (['--reads'], 2), (['--views'], 2), (['--diagnose'], 2)]:
+                result = subprocess.run([sys.executable, '-I', '-B', check_db_traffic.__file__,
+                                         '--pools', str(path), *flags], capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_traffic_modes_are_exclusive_at_collection_and_verification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1327,6 +1346,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         scripts = self.repo / "scripts"
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
+                     "db_traffic_pools.py", "test_db_traffic_pools.py",
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
@@ -2505,9 +2525,9 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(not selected['go_regex'] or any('DBTraffic' in regex for regex in selected['go_regex']))
 
     def test_traffic_runner_requires_full_suite_and_opt_in_windows(self):
-        for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', db_traffic.VIEW_SOURCE):
+        for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', 'scripts/db_traffic_pools.py', db_traffic.VIEW_SOURCE):
             self.assertTrue(self.select(path)['full'])
-        for name in (test_manifest.TRAFFIC_WINDOW, test_manifest.TRAFFIC_READS):
+        for name in (test_manifest.TRAFFIC_WINDOW, test_manifest.TRAFFIC_READS, test_manifest.TRAFFIC_POOLS):
             self.assertEqual(test_manifest.OPTIONAL_TESTS[name], 'benchmark')
         self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))
 

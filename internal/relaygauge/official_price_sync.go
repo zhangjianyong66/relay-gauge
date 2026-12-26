@@ -70,10 +70,11 @@ func (s *store) priceTick() (time.Time, error) {
 }
 
 func (s *store) runPriceBatch(due, fill bool) (bool, error) {
-	conn, err := s.db.Conn(s.ctx)
+	conn, release, err := s.borrow(s.ctx, s.db, true)
 	if err != nil {
 		return false, err
 	}
+	defer release()
 	defer conn.Close()
 	if err = s.target.checkConnection(s.ctx, conn); err != nil {
 		return false, err

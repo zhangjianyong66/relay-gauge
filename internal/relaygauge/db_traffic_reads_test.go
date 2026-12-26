@@ -24,6 +24,15 @@ func TestTrafficReadBusinessMySQL(t *testing.T) {
 			t.Errorf("%s/%s: verified %d of %d", wave.Scene, wave.Phase, wave.Matched, wave.Users)
 		}
 	})
+	// Exercise a fresh physical connection after the metered waves. The
+	// default replay must enforce the same identity policy as the service.
+	if _, err := bench.main.ExecContext(t.Context(), "UPDATE relaygauge_database_identity SET database_id=REPEAT('0',32)"); err != nil {
+		t.Fatal(err)
+	}
+	bench.ranking.SetMaxIdleConns(0)
+	if bench.ranking.PingContext(t.Context()) == nil || bench.main.PingContext(t.Context()) == nil {
+		t.Fatal("business read replay continued after database identity change")
+	}
 }
 
 type readWave struct {

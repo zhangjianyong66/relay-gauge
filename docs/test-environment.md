@@ -19,7 +19,8 @@
 | 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
 | [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic --smoke` | 工作区短窗只检查流程；另见[失败诊断与低资源复现](db-traffic.md#失败诊断与低资源复现)。去掉 `--smoke` 从冻结提交回放，支持[断点恢复与报告核验](db-traffic.md#中断恢复与核验)；正式总体验收须加 `--formal` 并从头执行 |
 | [页面专项](db-traffic.md#页面专项) | `./scripts/test.sh db-traffic --views --smoke --report "$OUT/views-smoke.json"` | 单独配对四个页面场景，按 `--views` 核验，不计入整体加权。`OUT` 指向仓库外私有目录 |
-| [单次读取矩阵](db-traffic-reads.md) | `./scripts/test.sh db-traffic --reads --smoke --report "$OUT/reads-smoke.json"` | 当前构建，按 `--reads` 核验，不接受基线或断点。两项均需使用新报告名，不替代正式验收 |
+| [单次读取矩阵](db-traffic-reads.md) | `./scripts/test.sh db-traffic --reads --smoke --report "$OUT/reads-smoke.json"` | 当前构建，按 `--reads` 核验，不接受基线或断点。使用新报告名，不替代正式验收 |
+| [连接策略对照](db-traffic-pools.md) | `./scripts/test.sh db-traffic --pools --smoke --report "$OUT/pools-smoke.json"` | 当前构建，按 `--pools` 核验；证据完整不等于放行新策略 |
 | [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断) | `./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 5` | 单包精确名称，默认首次失败即停，`--statistics` 仅在普通失败且隔离完好时继续；不接受 `--formal` |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |

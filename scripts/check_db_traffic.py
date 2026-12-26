@@ -306,24 +306,28 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('report', type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--pools', action='store_true', help='只核验连接策略专项')
     mode.add_argument('--reads', action='store_true', help='只核验单次读取专项')
     parser.add_argument('--smoke', action='store_true', help='要求本次从头执行短窗')
     mode.add_argument('--views', action='store_true', help='仅核验独立页面专项，不接受加权回放')
     parser.add_argument('--markdown', type=Path, help='将核验通过的摘要写入新文件')
     parser.add_argument('--diagnose', action='store_true', help='只读诊断尝试和计量差，不作核验，返回非零')
     args = parser.parse_args()
-    if args.diagnose and (args.reads or args.smoke or args.markdown):
-        parser.error('--diagnose 不能与 --reads、--smoke 或 --markdown 一起使用')
+    if args.diagnose and (args.pools or args.reads or args.smoke or args.markdown):
+        parser.error('--diagnose 不能与 --pools、--reads、--smoke 或 --markdown 一起使用')
     try:
         report = json.loads(args.report.read_bytes())
         if args.diagnose:
             diagnose(report)
             sys.exit(1)
         render = markdown
-        if args.reads:
-            import db_traffic_reads
-            db_traffic_reads.verify_report(report, args.smoke)
-            render = db_traffic_reads.markdown
+        if args.pools or args.reads:
+            if args.pools:
+                import db_traffic_pools as experiment
+            else:
+                import db_traffic_reads as experiment
+            experiment.verify_report(report, args.smoke)
+            render = experiment.markdown
         else:
             verify_report(report, args.smoke, views=args.views)
         if args.markdown:
@@ -332,6 +336,9 @@ def main():
                 output.write(text)
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
         sys.exit('流量报告核验或写入失败，请核对版本、窗口、业务、执行证据及文件路径')
+    if args.pools:
+        print('连接策略证据完整，判定：', report['traffic']['verdict'])
+        return
     if args.reads:
         print('读取证据完整，判定：', report['traffic']['verdict'])
         if not args.smoke and any(row['failures'] for row in report['traffic']['results']):

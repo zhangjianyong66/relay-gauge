@@ -149,8 +149,8 @@ func (s *store) readHistory(parent context.Context, q url.Values, page, size, of
 		if err != nil {
 			return err
 		}
-		where += " AND r.started_at<?"
-		args = append(args, to)
+		where := where + " AND r.started_at<?"
+		args := append(args, to)
 		result := struct {
 			HistoryPage
 			Requests []requestSummary `json:"requests"`

@@ -15,7 +15,7 @@ import check_db_traffic
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
 from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
-                           TRAFFIC_READS, TRAFFIC_WINDOW, go_packages, heavy_run)
+                           TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_WINDOW, go_packages, heavy_run)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -287,7 +287,7 @@ def expected_skip(name, mode, inputs):
                   "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_RETIREMENT",
                   "TestGroupRankingsScaleMySQL": "RELAYGAUGE_RANKING_ROWS",
                   "TestGroupRankingsWriteGateMySQL": "RELAYGAUGE_RANKING_WRITES"}
-    if test in (TRAFFIC_WINDOW, TRAFFIC_READS):
+    if test in (TRAFFIC_WINDOW, TRAFFIC_READS, TRAFFIC_POOLS):
         enabled = mode == "db-traffic"
     elif test == "TestGroupRankingsIncrementalMySQL":
         enabled = mode != "quick"

@@ -141,20 +141,22 @@ func (s *store) withCodexChannelRead(parent context.Context, action func(context
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
 
-	// A canceled read can discard its MySQL session without dropping the work connection's lease.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
+	_, err := pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (struct{}, error) {
+		return struct{}{}, s.channelSnapshot(ctx, conn, action)
+	})
+	return err
+}
+
+func (s *store) channelSnapshot(ctx context.Context, conn *sql.Conn, action func(context.Context, *sql.Tx) error) error {
 	if err := s.target.checkConnection(ctx, conn); err != nil {
 		return err
 	}
-	var active bool
-	if err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?) IS NOT NULL", instanceLockPrefix+s.instanceID).Scan(&active); err != nil {
+	var owner sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?)", instanceLockPrefix+s.instanceID).Scan(&owner); err != nil {
 		return err
 	}
-	if !active {
+	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
+		signalBackground(s.leaseWake)
 		return errStoreUnavailable
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -186,8 +188,9 @@ func (s *store) listCodexChannelRequests(parent context.Context, filter codexCha
 
 func (s *store) listCodexChannelStats(parent context.Context, filter codexChannelFilter) (codexChannelStatsResult, error) {
 	parent = dbtraffic.Channels.Context(parent)
-	result := codexChannelStatsResult{Channels: []codexChannelView{}, Models: []string{}}
+	var result codexChannelStatsResult
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
+		result = codexChannelStatsResult{Channels: []codexChannelView{}, Models: []string{}}
 		if filter.page != nil {
 			if err := s.channelDirectory(ctx, tx, filter, &result); err != nil {
 				return err

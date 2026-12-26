@@ -131,14 +131,32 @@ type businessKey struct{}
 type business string
 
 const (
-	Ranking  business = "ranking"
-	Overview business = "overview"
-	Channels business = "channels"
-	History  business = "history"
-	Progress business = "progress"
+	Ranking             business = "ranking"
+	PoolFallback        business = "pool_fallback"
+	SummaryFallback     business = "summary_fallback"
+	PoolSummaryFallback business = "pool_summary_fallback"
+	ReadRetry           business = "read_retry"
+	Overview            business = "overview"
+	Channels            business = "channels"
+	History             business = "history"
+	Progress            business = "progress"
 )
 
 func (name business) Context(ctx context.Context) context.Context {
+	switch ctx.Value(businessKey{}) {
+	case PoolFallback:
+		if name == SummaryFallback {
+			name = PoolSummaryFallback
+		} else {
+			return ctx
+		}
+	case SummaryFallback, PoolSummaryFallback:
+		return ctx
+	case ReadRetry:
+		if name != SummaryFallback {
+			return ctx
+		}
+	}
 	return context.WithValue(ctx, businessKey{}, name)
 }
 

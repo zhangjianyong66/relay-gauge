@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
@@ -180,32 +181,39 @@ type workbenchFlight struct {
 }
 
 func (s *store) readWorkbenchSnapshot(ctx context.Context, path string, revision uint64, read workbenchQuery) (any, error) {
-	// Canceling a browser request must never discard the connection owning the
-	// instance lock. Verify the exact owner and identity on the borrowed session.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, err
+	scope := bulkRead
+	if path == "/api/workbench/changes" {
+		scope = smallRead
 	}
-	defer conn.Close()
+	return pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
+		return s.workbenchSession(ctx, conn, path, revision, read)
+	})
+}
+
+func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, path string, revision uint64, read workbenchQuery) (any, error) {
 	var server, database, account, id string
 	var sealed []byte
 	var owner sql.NullInt64
-	err = conn.QueryRowContext(ctx, `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check,IS_USED_LOCK(?)
+	err := conn.QueryRowContext(ctx, `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check,IS_USED_LOCK(?)
  FROM relaygauge_database_identity WHERE id=1`, instanceLockPrefix+s.instanceID).Scan(&server, &database, &account, &id, &sealed, &owner)
 	if err != nil {
+		if disconnected(err) {
+			return nil, err
+		}
+		if (errors.Is(err, sql.ErrNoRows) || missingTable(err)) && s.guard != nil {
+			return nil, s.guard.reject(errIdentityMissing)
+		}
 		return nil, errStoreUnavailable
 	}
 	if err = s.target.matchConnection(server, database, account); err != nil {
-		return nil, err
+		return nil, s.guard.reject(err)
 	}
 	if err = s.matchIdentity(s.target, id, sealed); err != nil {
-		return nil, err
+		return nil, s.guard.reject(err)
 	}
 	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
 		// Confirm on the lock-owning session before stopping this instance.
-		s.connMu.Lock()
-		s.checkLeaseLocked()
-		s.connMu.Unlock()
+		signalBackground(s.leaseWake)
 		return nil, errStoreUnavailable
 	}
 	if path == "/api/workbench/changes" {

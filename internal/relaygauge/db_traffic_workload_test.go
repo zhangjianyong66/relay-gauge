@@ -95,6 +95,22 @@ const (
 
 func newTrafficWorkload(t *testing.T, meters [2]*dbtraffic.Meter) *trafficWorkload {
 	t.Helper()
+	return newTrafficWorkloadWithPools(t, meters, defaultTrafficPolicy(t), nil)
+}
+
+func defaultTrafficPolicy(t *testing.T) connectionPolicy {
+	t.Helper()
+	policy, err := connectionPolicyFromEnv()
+	defaults := connectionPolicy{Interpolate: true, BulkCompress: "ranking", SummaryRead: true, SummaryWorker: true,
+		MainIdle: 2, RankingOpen: 4, RankingIdle: 2}
+	if err != nil || policy != defaults {
+		t.Fatal("expected default runtime policy")
+	}
+	return policy
+}
+
+func newTrafficWorkloadWithPools(t *testing.T, meters [2]*dbtraffic.Meter, policy connectionPolicy, waits *[2]poolWaits) *trafficWorkload {
+	t.Helper()
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
 	config := preflightTestTarget(t, db)
@@ -138,22 +154,42 @@ func newTrafficWorkload(t *testing.T, meters [2]*dbtraffic.Meter) *trafficWorklo
 	})
 	for index, label := range []string{"node-a", "node-b"} {
 		config.meter = meters[index]
-		pool, err := config.openPool(false, true)
+		if waits != nil {
+			config.waitObserver = waits[index].observe
+		}
+		pool, err := config.openRuntimePool(policy, key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		storage, err := startTestStoreOnNode(t, pool, config.Target, key, label)
+		storage, err := connectStore(t.Context(), pool, key)
 		if err != nil {
 			pool.Close()
 			t.Fatal(err)
 		}
-		storage.node = label
-		handler := newHandler(storage, false)
-		work.nodes[index] = handler
-		storage.rankingDB, err = storage.openRankingPool(t.Context(), config)
+		storage.nodeID = label
+		if err = storage.verifyDatabase(t.Context(), config.Target); err == nil {
+			err = storage.configureRanking(t.Context(), config, policy)
+		}
+		if err == nil && (storage.rankingDB == nil || storage.rankingDB == pool) {
+			err = fmt.Errorf("expected independent ranking pool")
+		}
+		if err == nil {
+			done := measureTestPhase(t, "store_start")
+			err = storage.start(t.Context(), config.Target.Database)
+			done()
+		}
 		if err != nil {
+			discardConnection(storage.conn)
+			if storage.rankingDB != nil {
+				storage.rankingDB.Close()
+			}
+			pool.Close()
 			t.Fatal(err)
 		}
+		storage.node = label
+		storage.startRankingWorker()
+		handler := newHandler(storage, false)
+		work.nodes[index] = handler
 		handler.responses.SetTransportOverride(transport)
 		// 本场景无导入、同步或核价。两节点的管理端请求一律计入并在模拟边界拒绝。
 		mockPersonal(t, handler.relay, func(*http.Request) (int, string) {
