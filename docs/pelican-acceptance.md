@@ -53,6 +53,8 @@ Go 用例位于 `internal/relaygauge`，表中省略 `Test` 前缀和适用的 `
 
 首轮 `full` 和整包 `race` 各有同一项失败：`TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL` 断开模拟站点会话后立即尝试取锁，返回未就绪，未报数据竞争。该测试与站点锁代码不在本次改动内，未改断言；原用例独立复跑普通 12/12、带 `-race` 20/20 通过。保留间歇性风险，未确认根因。
 
+**后续追溯（#379）**：`KILL CONNECTION` 返回不代表旧会话已释放站点锁。在隔离 MySQL 中让批量写入停在提交前，断线后立即手动接管，失败时 `IS_USED_LOCK` 仍指向原会话，并非后台续租抢回。测试改用独立连接阻塞获取一次同名锁并核实释放，再执行原有的单次非阻塞接管断言；产品取锁行为不变。[交接回归](../internal/relaygauge/relay_sync_shared_test.go) 同时覆盖正常释放等待在途写入、断线回滚和旧心跳失效。用 `./scripts/test.sh mysql-repeat TestSharedRelayBrowserLeaseHandoffMySQL --count 5 --statistics` 对照，未加屏障时 5 轮均命中原断言，加屏障后 5 轮均通过。
+
 此前参数插值和出口提示问题以 `CodexRouteQualityInterpolatedOverview`、`PelicanQueueRecheckOnTakeover/interpolated` 和 `SiteEgressNoRoute` 复核。本轮复现质量暂停通知误入检测记录，修正为定位「模型与接入」对应行后，实测从暂停到放行、提前结束、查看耗尽结果及确认重启均通过。
 
 ## 整体审查修复专项
