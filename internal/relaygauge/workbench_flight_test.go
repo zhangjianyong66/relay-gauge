@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -42,4 +43,37 @@ func TestWorkbenchPanicReturnsToHandler(t *testing.T) {
 		}
 	}()
 	_, _ = s.shareWorkbenchRead(r, func(context.Context, uint64) (any, error) { panic("test panic") })
+}
+
+func TestWorkbenchCancelSupersededRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &store{ctx: t.Context()}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		old := httptest.NewRequestWithContext(ctx, "GET", "/api/codex/requests?id=example", nil)
+		stopped := make(chan struct{})
+		go func() {
+			_, _ = s.shareWorkbenchRead(old, func(ctx context.Context, _ uint64) (any, error) {
+				<-ctx.Done()
+				close(stopped)
+				return nil, ctx.Err()
+			})
+		}()
+		synctest.Wait()
+		refresh := old.Clone(t.Context())
+		refresh.Header.Set("Cache-Control", "no-cache")
+		_, err := s.shareWorkbenchRead(refresh, func(context.Context, uint64) (any, error) {
+			cancel()
+			synctest.Wait()
+			select {
+			case <-stopped:
+			default:
+				t.Error("abandoned read still running after refresh replaced it")
+			}
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -143,8 +143,12 @@ func (s *store) shareWorkbenchRead(r *http.Request, read func(context.Context, u
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		f.waiters--
-		if f.waiters == 0 && m.reads[key] == f {
-			delete(m.reads, key)
+		if f.waiters == 0 {
+			// A refresh may have replaced this flight. Stop the abandoned
+			// read without detaching its replacement.
+			if m.reads[key] == f {
+				delete(m.reads, key)
+			}
 			f.cancel()
 		}
 	}()

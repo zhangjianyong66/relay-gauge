@@ -185,7 +185,15 @@ func (s *store) readHistory(parent context.Context, q url.Values, page, size, of
 }
 
 func (h *benchmarkHandler) getHistory(w http.ResponseWriter, r *http.Request, q url.Values, page, size, offset int) {
-	result, err := h.workspace.readHistory(r.Context(), q, page, size, offset)
+	var result any
+	var err error
+	if q.Has("id") {
+		result, err = h.workspace.shareWorkbenchRead(r, func(ctx context.Context, _ uint64) (any, error) {
+			return h.workspace.readHistory(ctx, q, page, size, offset)
+		})
+	} else {
+		result, err = h.workspace.readHistory(r.Context(), q, page, size, offset)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "未找到该请求。")
 		return
