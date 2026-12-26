@@ -64,6 +64,21 @@ TRAFFIC_PACKAGE = "./internal/relaygauge"
 TRAFFIC_CALIBRATIONS = ("TestDBTrafficMySQL", "TestDBTrafficLogMySQL", "TestDBTrafficRankingFallbackMySQL")
 TRAFFIC_WINDOW = "TestDBTrafficWindowMySQL"
 
+
+def go_packages(mode, selection):
+    if mode == "affected":
+        return selection["go_packages"]
+    return [TRAFFIC_PACKAGE] if mode in ("race", "route", "serve", "accept") else ["./..."]
+
+
+DATABASE_TESTS_WITHOUT_SUFFIX = frozenset({
+    "TestBoundMissingProxyNodeFailsClosed", "TestBrowserRelaySyncUsesProductionProtocolWithoutFactory",
+    "TestCodexOrderedChannelsSkipFrozenPrimary", "TestCreateProxySubscriptionKeepsSavedViewAfterInitialRefreshFailure",
+    "TestDiscoverSavedStationUsesDirect", "TestResponsesLegacyGroupAfterRouteRemoval", "TestSaveRelayQuoteRefreshesTimeAndKeepsZero",
+    "TestBrowserQuotaMySQLSerializesSensitiveReservations", "TestNekoSyncWithMySQLLatency",
+    "TestSharedRelayStationWritesRejectLostMySQLLock", "TestProxyManagementReadsRefreshTimeWithRuntimeMySQLConfig",
+})
+
 OPTIONAL_TESTS = {
     TRAFFIC_WINDOW: "benchmark",
     "TestGroupRankingsWriteGateMySQL": "benchmark",
@@ -80,7 +95,18 @@ OPTIONAL_TESTS = {
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
 
+HEAVY_MODES = frozenset({"full", "disk", "race", "accept", "db-traffic"})
+
+
+def heavy_run(mode, selection):
+    return mode in HEAVY_MODES or mode == "affected" and (selection["full"] or selection["accept"])
+
+
 FULL_RUNNER_PATHS = frozenset({
+    "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
+    "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
+    "scripts/runner_evidence.py",
+    "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
     "scripts/db_traffic.py",
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",

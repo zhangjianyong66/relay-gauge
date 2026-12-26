@@ -195,4 +195,6 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh full
 ```
 
-测试使用临时用户目录。若 `codex` 是依赖用户目录的启动脚本，请改指向实际二进制。核对 `TestResponsesCodexCLI` 和 `TestResponsesCodexHTTPSCatalogAndRouting` 的执行结果，包括 HTTPS 模型目录、流式输出、工具回传、鉴权和改绑。未指定程序时这两项跳过，不能据 `full` 通过认定真实 CLI 已验证。浏览器另跑 `./scripts/test.sh accept`。[协议与验收记录](../.trellis/research/codex-cli-custom-provider.md)
+测试使用临时用户目录。若 `codex` 是依赖用户目录的启动脚本，请改指向实际二进制。仅在测试夹具内禁用 `plugins`、`shell_snapshot` 并禁止 Git 协议传输。模拟模型接口并不能隔离客户端后台任务：单请求对照中，插件会触发 Git 远端探测，Shell 快照会启动 Bash，两者都可能在客户端退出后仍存活。`TestAstraCLI/offline_features` 核对两项开关实际关闭，不改变日常客户端配置。
+
+核对 `TestResponsesCodexCLI` 和 `TestResponsesCodexHTTPSCatalogAndRouting` 的 HTTPS 模型目录、流式输出、工具回传、鉴权和改绑，以及 `TestAstraCLI`、`TestAstraRetriesDisabled` 和 `TestAstraToolStreamRecoveryDoesNotRepeatSideEffect` 的工具、并发、压缩与重试断言。未指定程序时这五项跳过，不能据 `full` 通过认定真实 CLI 已验证。浏览器另跑 `./scripts/test.sh accept`。[协议与验收记录](../.trellis/research/codex-cli-custom-provider.md)

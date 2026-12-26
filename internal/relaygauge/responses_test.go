@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -211,11 +210,9 @@ enabled = false
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
-			env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "RELAYGAUGE_API_KEY=" + key}
 			if tc.name == "text" {
-				catalog := exec.CommandContext(ctx, bin, "debug", "models")
-				catalog.Env = env
-				catalog.Dir = home
+				catalog := codexFixtureCommand(ctx, bin, home, "debug", "models")
+				catalog.Env = append(catalog.Env, "RELAYGAUGE_API_KEY="+key)
 				output, err := catalog.Output()
 				var data struct {
 					Models []struct {
@@ -238,9 +235,8 @@ enabled = false
 					t.Fatalf("CLI did not load the RelayGauge model catalog after %d directory requests", catalogs.Load())
 				}
 			}
-			cmd := exec.CommandContext(ctx, bin, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
-			cmd.Env = env
-			cmd.Dir = home
+			cmd := codexFixtureCommand(ctx, bin, home, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
+			cmd.Env = append(cmd.Env, "RELAYGAUGE_API_KEY="+key)
 			output, err := cmd.CombinedOutput()
 			if ctx.Err() != nil || (err == nil) != tc.success || calls.Load() != tc.calls || tc.success && !strings.Contains(string(output), "relaygauge-ok") {
 				t.Fatalf("CLI exit %v, calls %d: %s", err, calls.Load(), output)

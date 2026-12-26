@@ -14,8 +14,10 @@
 | --- | --- | --- |
 | 日常开发 | `./scripts/test.sh affected` | 优先运行改动对应的同名 Node/Go 测试；无唯一对应测试时回退到领域测试。命中页面、扩展或其他浏览器验收相关改动时，仍自动运行整套 `accept` |
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果和原因，不启动服务或浏览器 |
+| 仅检查本轮依赖 | `./scripts/test.sh affected --preflight` | 命中浏览器时启动 Chromium 空白页后关闭；不运行测试或启动数据库 |
 | 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
 | [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic` | 双节点、模拟上游、独占测试库；默认同版交替配对，`--smoke` 只检查流程 |
+| [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断) | `./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 5` | 单包精确名称，默认首次失败即停，`--statistics` 仅在普通失败且隔离完好时继续；不接受 `--formal` |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
 | 磁盘持久化专项 | `./scripts/test.sh disk` | 与 `full` 相同的 Node/Go 集合，强制私有磁盘临时 MySQL；仅在需要验证落盘语义或介质对照时运行 |
@@ -27,9 +29,49 @@
 
 `disk` 和 `race` 是按风险选择的补充入口，不是每次合并前都要附加的重复步骤；各入口覆盖、重叠与不能删减的边界见[测试矩阵审计](test-framework.md#测试矩阵与覆盖审计)。需要在本机同时验证全仓回归和浏览器时，分别运行 `full` 与 `accept`。GitHub Actions 的 `browser_accept` job 使用同样的 `accept` 入口，并单独创建 Python Playwright、Chromium 和 MySQL 环境。若 `affected` 已跑完整套浏览器验收，无需为同一工作区重复运行 `accept`。
 
+## 重型回归协调
+
+同一本机 Git 仓库（含所有关联工作树）的 `full`、`disk`、`race`、`accept`、`db-traffic` 和选中全仓或浏览器的 `affected` 共用一个执行名额。局部 `affected`（包括局部 MySQL）、`billing`、`relay`、`route`、隔离 MySQL 单例诊断、`quick`、`delivery`、`serve`、`--dry-run`、独立 `--preflight` 和只读核验不占名额。独立仓库互不影响；不改变 Go `--parallel` 或 CI 分工。
+
+- 冲突默认立即非零退出，提示持有者模式、运行编号、UTC 开始时间和已运行秒数。需要等待时用 `./scripts/test.sh full --wait-seconds 120`（正整数，最多 86400 秒）。超时或版本、范围变化后请重新发起。取得名额后重新核对提交、工作树及选测，再按本轮条件预检，不复用上一轮结果。重型运行需要可核实的本仓库提交；开发模式仍可带改动调试。
+- 仅在明确安排并发、隔离或清理验证时，给**每个参与的重型命令**加 `--parallel-verification --report <独立新文件>`。只允许这些验证彼此并行，仍与普通重型回归互斥；不能与 `--formal`、预检或预览合用。不得为了少等而启用。
+- 锁异常时先核实本地 Git 公共目录、权限和文件系统锁支持，不删除锁文件强行放行。正常、失败或可处理中断均先清理再释放。强杀后内核解锁，旧描述不会独占名额，但会持续提示复核。请按运行编号联系执行者，独立核对进程归属、临时实例和目录清理；无法确认时暂停验收。不得靠 PID、文件年龄或超时判死，也不自动终止别的任务或清理不明资源。确认遗留记录所属任务已退出且资源清理完成后，仅由负责人处理该轮对应的描述，勿动共享名额文件。
+
+等待时限包含锁登记；登记完成时已超时也会释放名额并要求重新发起。编排器在持锁期间接管本轮失去父进程的后代（含独立会话）。遇到残留会停止并回收，清理无法确认时保留警告记录，即使尚未启动数据库也不例外。
+
+主代理统一安排重型回归，明确委派后不重复启动，负责确认最终验收版本、汇总证据及核实工作树清理。实施代理执行单元测试、局部专项及复现，交回脱敏结果并清理自身临时资源。审查代理默认只读，按需做轻量验证，独立核对版本和证据，不自行启动重型回归或删除工作树。
+
+## 正式验收与只读核验
+
+默认是开发模式，即使工作树干净也不会自动切换。可带改动调试，报告可选。`operation`、`conflict`、`dirty`、`unknown` 或 `revision_changed` 提示进行中的 Git 操作、冲突、改动、无法确认状态或提交漂移。开发报告、预览、独立预检、`serve` 和 `--smoke` 不能充当正式验收。
+
+正式验收前自行确认干净提交和比较基线，把 `OUT` 指向已存在的仓库外私有目录，每次使用新文件。示例假定 `BASE` 是明确的本地比较提交，`TARGET` 是要核验的提交，且本次改动应覆盖浏览器：
+
+```bash
+./scripts/test.sh affected --formal --base "$BASE" --report "$OUT/affected.json"
+./scripts/test.sh verify-report --report "$OUT/affected.json" --commit "$TARGET" --mode affected --base "$BASE" --require-browser
+./scripts/test.sh full --formal --parallel 4 --report "$OUT/full.json"
+./scripts/test.sh verify-report --report "$OUT/full.json" --commit "$TARGET" --mode full --parallel 4 --require-mysql
+```
+
+`--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；只有文档等未命中实际检查的改动不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
+
+`verify-report` 只读本地报告和 Git 对象，无需切到旧提交，不执行报告中的代码或启动回归。除 `--report`、`--commit` 外，按目标补充 `--mode`、`--base`、`--baseline`（流量对照）、`--parallel`、`--shuffle` / `--no-shuffle`、`--require-browser`、`--require-mysql`。未指定条件不代表已覆盖，尤其 `quick` 不能当作 `full`。退出码 `0` 表示报告完整且满足条件，`1` 表示明确不符合，`2` 表示参数、格式、必要字段或本地对象不足以可靠核实。详见[报告契约](test-framework.md#正式证据契约)。
+
+## 环境预检
+
+各模式选定范围后、编排器自测前自动预检，不提供跳过参数。不确定环境是否齐备时，可给同一命令加 `--preflight`，例如 `./scripts/test.sh full --preflight` 或 `./scripts/test.sh affected --base HEAD --preflight`。这与 `affected --dry-run` 互斥：后者只做选测，不要求业务依赖就绪。预检不执行自测、业务用例或数据库初始化，不启动工作台，不安装、下载或替换工具，不访问外部服务。预检成功不是验收，下一次执行仍重新探测。
+
+- 先核对入口使用的 `python3`（Python 3.9+、标准库）和编排器自测用的 Git。纯文档改动无需业务工具。安全专项才检查固定版本的 Gitleaks；`quick` 只额外需要 Node 与 Go。
+- Node 需要支持 `--test --test-reporter=tap` 和 `node:test`；Go 必须能在本地满足 `go.mod`，预检关闭工具链下载。`race` 另查 `go env CGO_ENABLED` 和 `go env CC` 指定的 C 编译器能否编译。跨版本 `db-traffic` 核对本地 `--baseline` 提交、指定包的窗口和三个校准测试声明及安全解包支持。
+- 需要数据库时按 [MySQL 静态预检](mysql-test-environment.md#静态预检) 排查。仅 `full` 读取指定的 CLI 和历史程序配置；指定 `RELAYGAUGE_TEST_CODEX` 时须能执行 `--version`，版本不低于 0.179.0。未指定仍按原有条件跳过。
+- 仅 `accept` 和选中浏览器的 `affected` 要求 Playwright；`full` 和 `serve` 不需要。模块可导入不代表通道可用：核对当前 Python 环境的固定版本、配套 Chromium 及系统库。预检以独立临时配置、无头 `channel="chromium"` 打开空白页，禁用外部解析，关闭后检查进程和目录清理，不探测默认 headless shell。
+
+失败或超时会列出各项原因和修复指引，汇总能独立检查的问题后非零退出。按提示修复再执行原命令。用 `--report <新 JSON 文件>` 保存[逐项结果](test-framework.md#预检结果)，不要把预检报告当作测试通过凭证。
+
 ## Python 交付保障专项
 
-`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、工单与联合交付专项不需要 Gitleaks。只有实际运行安全专项时，才要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
+`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、工单与联合交付专项不需要 Gitleaks。选中安全专项时，自动和独立预检都要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
 
 给 `affected` 或 `delivery` 加 `--report <新 JSON 文件>`，从 `selection.python_tests` 查看计划，从 `stages` 按测试文件名查看 `status` 和 `duration_seconds`。专项加载时提前退出（即使退出码为 0）、无用例或有跳过也算失败。首个失败使入口非零退出；计划中没有对应阶段的专项尚未执行。
 

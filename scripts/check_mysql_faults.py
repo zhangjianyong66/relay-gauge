@@ -6,6 +6,57 @@ import sys
 
 
 REQUIRED_SELF_TESTS = frozenset({
+    "test_node_each_file_needs_a_real_test",
+    "test_quick_mysql_needs_fixture_evidence_including_subtests",
+    "test_database_options_are_absent_without_selected_mysql",
+    "test_quick_rejects_unexpected_skips_and_impossible_passes",
+    "test_conditional_skip_cannot_be_promoted_or_hide_missing_cli",
+    "test_effective_options_and_cli_are_bound_to_actual_execution",
+    "test_traffic_rebuilds_raw_windows_and_contributions",
+    "test_invalid_arguments_do_not_echo_values",
+    "test_preflight_requires_tap_and_all_baseline_calibrations",
+    "test_mysql_repeat_preflight_limits_scope_and_arguments",
+    "test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",
+    "test_mysql_repeat_rejects_missing_test_before_database",
+    "test_mysql_repeat_statistics_stops_on_missing_or_unsafe_evidence",
+    "test_mysql_repeat_early_stop_excludes_unattempted_rounds",
+    "test_mysql_repeat_statistics_never_overwrites_failure",
+    "test_mysql_repeat_failure_with_skip_counts_failure_and_stops",
+    "test_mysql_repeat_detached_descendant_stops_statistics",
+    "test_mysql_repeat_timeout_keeps_observed_terminal_and_timings",
+    "test_mysql_repeat_batch_deadline_during_guard_handoff",
+    "test_mysql_repeat_deadlines_stop_and_reap",
+    "test_mysql_repeat_interrupt_keeps_completed_samples",
+    "test_mysql_repeat_startup_counts_against_batch_budget",
+    "test_mysql_repeat_build_timeout_reaps_compiler_before_startup",
+    "test_mysql_repeat_stops_on_lost_identity_without_raw_output",
+    "test_mysql_repeat_late_cleanup_failure_invalidates_last_pass",
+    "test_mysql_repeat_redacts_traffic_checks",
+    "test_five_linked_worktrees_admit_one_heavy_run",
+    "test_actual_heavy_selection_and_repository_boundary",
+    "test_wait_timeout_then_new_attempt_runs_again",
+    "test_wait_deadline_includes_lock_registration",
+    "test_detached_nested_cleanup_precedes_unlock",
+    "test_completed_self_test_with_live_descendant_stops_before_node",
+    "test_unverified_process_cleanup_leaves_warning_without_database",
+    "test_interrupted_wait_and_unknown_revision_do_not_affect_holder",
+    "test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools",
+    "test_kill_releases_lock_but_never_claims_child_cleanup",
+    "test_unsafe_lock_fails_closed_and_stale_description_does_not_block",
+    "test_lost_description_cannot_unlock_live_holder",
+    "test_parallel_verification_is_separate_from_normal_runs",
+    "test_interrupted_holder_retains_lock_until_cleanup_then_reruns",
+    "test_formal_requires_normal_heavy_coordination",
+    "test_git_checks_stop_formal_execution_between_suites",
+    "test_formal_replays_selection_and_requires_completed_stages",
+    "test_formal_requires_actual_go_and_node_results",
+    "test_verify_requires_mysql_identity_inventory_faults_and_cleanup",
+    "test_browser_requires_both_executed_scenarios_and_versions",
+    "test_preflight_only_is_not_a_test_or_reusable_pass",
+    "test_probe_timeout_reaps_detached_child_and_reports_other_failures",
+    "test_mysql_preflight_is_static_and_honors_disk_policy",
+    "test_browser_launch_fails_before_business_tests_or_mysql",
+    "test_interrupt_during_browser_preflight_cleans_profile_and_process",
     "test_repeated_interrupt_waits_before_removing_directory",
     "test_error_flood_does_not_create_disk_log",
     "test_diagnostics_only_emit_error_codes",
@@ -62,6 +113,12 @@ def verify_receipt(receipt, phase, storage):
 
 
 def verify_report(report):
+    if report.get("mode") != "full":
+        raise RuntimeError("需要完整 full 报告")
+    verify_faults(report)
+
+
+def verify_faults(report):
     verify_self_tests(report.get("orchestrator_passed"))
     required = ["initialize", "running", "guard"]
     evidence = report.get("mysql_fault_evidence")
@@ -69,7 +126,7 @@ def verify_report(report):
         statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
         if statuses != ["pass"]:
             raise RuntimeError(f"缺少唯一成功阶段: {name}")
-    if (report.get("mode") != "full" or report.get("status") != "pass" or report.get("cleanup") != "pass"
+    if (report.get("status") != "pass" or report.get("cleanup") != "pass"
             or report.get("mysql_fault_cleanup") != "pass"
             or report.get("mysql_faults") != required or not isinstance(evidence, list) or len(evidence) != len(required)):
         raise RuntimeError("缺少完整的真实 MySQL 故障回归或清理结果")

@@ -14,9 +14,7 @@ import time
 from unittest.mock import patch
 
 import run_tests
-
-
-PR_SET_CHILD_SUBREAPER = 36
+from exec_test_mysql import PR_SET_CHILD_SUBREAPER, wait_for_children
 
 
 def inject(root, phase, instance, data):
@@ -75,23 +73,6 @@ def run_victim(root, storage, phase):
                 return
             raise
     raise RuntimeError("没有触发预期的异常退出")
-
-
-def wait_for_children(deadline, force=False):
-    exits = {}
-    while time.monotonic() < deadline:
-        try:
-            pid, status = os.waitpid(-1, os.WNOHANG)
-        except ChildProcessError:
-            return exits
-        if pid:
-            exits[pid] = os.waitstatus_to_exitcode(status)
-            continue
-        if force:
-            for child in Path("/proc/thread-self/children").read_text().split():
-                os.kill(int(child), signal.SIGKILL)
-        time.sleep(0.02)
-    raise RuntimeError("故障注入后回收超时，仍有子进程残留")
 
 
 @run_tests.defer_interrupts()
