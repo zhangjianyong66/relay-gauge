@@ -1,6 +1,6 @@
 # 父子工单验收清单与交付检查
 
-只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。`issue_check.py` 与 `delivery_check.py` 只发起 GET 请求。另有独立的[批量交付](#批量交付)脚本，默认预览，仅显式执行才写入远端。
+合入 `reg` 前使用[集成基线检查](#集成基线检查)；只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。`issue_check.py` 与 `delivery_check.py` 只发起 GET 请求。另有独立的[批量交付](#批量交付)脚本，默认预览，仅显式执行才写入远端。
 
 ## 运行
 
@@ -39,6 +39,41 @@ python3 -I scripts/test_issue_check.py
 测试使用临时 `gh` 和合成数据，不读取真实账号或访问网络。包括模拟 #261 已关闭但六项未勾选的历史场景，并非当前工单状态。
 
 联合检查复用 `issue_check.check_issues(parent_number)` 和 `print_report(issues)`。前者返回父单在首位的 `list[Issue]`，无法核实时抛出 `VerificationError`。按 `repository`、`number` 关联证据；`state`、`state_reason` 是关闭依据，`checked`、`missing`、`has_checklist`、`complete`、`closed_with_gaps` 是清单依据。`body_html`、`comment_count` 用于核对人工验收和评论分页，不输出完整正文。
+
+## 集成基线检查
+
+功能 PR 不触发完整 CI。以下检查的是**已经推送到 `reg` 的基线**，不是候选提交的 CI、合并授权或分支保护。先核对仓库，将已同步的比较基线和干净候选提交分别固定为完整 SHA；保留这两个值，不在合并前重新取值覆盖原记录。
+
+```bash
+BASE=$(git rev-parse --verify 'origin/reg^{commit}')
+TARGET=$(git rev-parse --verify 'HEAD^{commit}')
+python3 -I scripts/delivery_check.py --base-ci --base-sha "$BASE" --wait --timeout-minutes 15
+```
+
+`--base-ci` 不需要 PR。通过后按同一 `BASE` 和 `TARGET` 完成[本机正式验收](test-environment.md#正式验收与只读核验)。准备合并时以实际 PR 编号和原冻结值复查：
+
+```bash
+python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" --head-sha "$TARGET" --json
+```
+
+- 两种模式只查 `reg`，将远端分支顶端与 `BASE` 比对；用该 SHA 查询 `ci.yml` 的唯一 `push` 运行，按[独立模式](#独立验收合并后-ci)核对最新轮次的四项任务和整体结论。共用其等待预算、退出码和 `--json` 格式；用预期 `base_sha`、`head_sha` 代替 `merge_sha`、`contains_merge`，预查时 `pr` 和 `head_sha` 为空。只安排一个执行者使用 `--wait`。
+- `--pre-merge` 还要求 PR 开放、非草稿、未合并，目标仓库、分支、PR base 和 head 均与预期一致，并通过提交比较证明候选包含基线。每次轮询和放行前重新读取 PR 与远端分支。两种模式在放行前复查版本时如发生网络重试，须在原等待时限内重新核验版本和最新 CI 轮次。
+- PR 数据滞后、版本变化或无法核实时暂停，核对同步状态和原证据适用性后再查。只读检查不能原子锁定远端；紧接着按已授权流程合并并限制 head，分支再变须重查。合并后另用 `--ci-only` 核对实际合并提交。
+- 只有 `0` 可继续常规交付。失败时先读对应轮次、任务和失败用例，对齐相关条件做最小复现。例如升级历史测试涉及时间边界时，先运行 `./scripts/test.sh mysql-repeat TestPelicanUpgradeHistoryOnlyMySQL`，核对[环境一致性](mysql-test-environment.md#环境一致性)，不要全局改时区或反复重跑整仓。缺失、取消、跳过和无法核实都不算成功。
+- 若当前 PR 专门修复已定位的红基线，检查仍如实阻塞。由人确认失败归属、修复范围、复现和修复后证据，明确批准单次例外后才可继续；没有自动绕过选项，不适用于 `main` 分支保护。
+
+## 单次例外记录
+
+基线修复或跨提交验收需显式批准。按下列字段在同一条脱敏记录中保留原结论，尚未取得的证据注明待核实。跨提交时检查原提交是否为修复提交的祖先并逐项审查差异；包含关系本身不能证明修复正确。不得通过改写历史失败措辞消除阻塞。
+
+```text
+原提交与失败：完整 SHA、运行链接及轮次、失败任务和复现条件
+修复与包含关系：修复 SHA、祖先核对结果、差异范围与未改变的验收要求
+验证：隔离复现、修复后实测、修复提交同一轮 CI 链接及四项任务与整体结论
+授权：明确批准依据、适用工单与提交、例外边界、剩余事项
+```
+
+人工结论与工具退出码分开记录。例外不修改原 CI，不使后继提交自动接管验收，也不成为其他交付的授权。
 
 ## 独立验收合并后 CI
 
@@ -132,7 +167,7 @@ python3 -I scripts/delivery_batch.py "$PLAN" --apply "$DIGEST"
 
 ## 交付检查隔离回归
 
-独立、联合与批量模式共用[交付专项](test-framework.md#测试归属声明)，通过模拟 `gh`、合成分页、模拟回写和可控时钟验证，不访问远端：
+基线、独立、联合与批量模式共用[交付专项](test-framework.md#测试归属声明)，通过模拟 `gh`、合成分页、模拟回写和可控时钟验证，不访问远端：
 
 ```bash
 python3 -I scripts/test_delivery_check.py

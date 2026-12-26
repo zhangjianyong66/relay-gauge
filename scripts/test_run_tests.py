@@ -969,6 +969,8 @@ class ExecutionPolicyTests(unittest.TestCase):
                 return subprocess.run(command, capture_output=True, timeout=5).returncode
 
             self.assertEqual(gate(), 0)
+            for mode in ("affected", "disk"):
+                self.assertNotEqual(gate(mode=mode), 0)
             self.assertNotEqual(gate(stages=report["stages"][1:]), 0)
             self.assertNotEqual(gate(orchestrator_passed=[]), 0)
             self.assertNotEqual(gate(orchestrator_passed=sorted(REQUIRED_SELF_TESTS - {"test_error_flood_does_not_create_disk_log"})), 0)
@@ -1053,6 +1055,7 @@ Path(sys.argv[2]).touch()
                     patch.object(run_tests, "run_go"), patch.object(run_tests, "check_changed_scripts"), \
                     patch.object(run_tests, "captured", return_value=SimpleNamespace(returncode=0, stdout=tap)):
                 run_tests.execute(SimpleNamespace(mode=mode), selection, {}, {})
+                self.assertEqual("mysql_fault_tests" in run_tests.evidence.stages(mode, selection), expected)
                 self.assertEqual(database.call_args.kwargs["fault_tests"], expected)
 
     def test_fault_injection_checks_control_instance_after_each_phase(self):
@@ -1152,7 +1155,7 @@ class Example(unittest.TestCase):
 
     def test_invalid_arguments_do_not_echo_values(self):
         for args in (("mysql-repeat", "TestFixture", "--count"), ("quick", "--parallel"),
-                     ("verify-report", "--report", "file", "--commit", "HEAD"), ("private-marker",)):
+                     ("verify-report", "--report", "file", "--commit", "HEAD"), ("cli-smoke",), ("private-marker",)):
             with self.subTest(mode=args[0]):
                 result = self.command(*args, "private-marker")
                 self.assertEqual(result.returncode, 2)
@@ -1235,7 +1238,8 @@ class Example(unittest.TestCase):
         result, report = self.reported("affected", "--base", base, "--formal", "--parallel", "2")
         self.assertEqual(result.returncode, 0, result.stdout)
         other = self.commit()
-        self.verify(report, commit, "--mode", "affected", "--base", base, "--parallel", "2")
+        output = self.verify(report, commit, "--mode", "affected", "--base", base, "--parallel", "2")
+        self.assertIn("MySQL 故障凭证：未选中", output)
         self.assertIn("同树", self.verify(report, other, code=1))
         self.assertIn("树不同", self.verify(report, base, code=1))
         for flags in (("--mode", "full"), ("--base", other), ("--parallel", "4"), ("--require-browser",)):
@@ -1274,7 +1278,7 @@ class Example(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(report["evidence"]["valid"])
 
-    def go_fixture(self, events):
+    def go_fixture(self, events, checks=""):
         self.quick_tools()
         (self.repo / "go.mod").write_text("module relaygauge\n\ngo 1.25.7\n")
         package = self.repo / "internal/relaygauge"
@@ -1283,6 +1287,7 @@ class Example(unittest.TestCase):
         (package / "fixture_test.go").write_text("".join(f"func {test}(t *testing.T) {{}}\n" for test in sorted(tests)))
         data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
         self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
+{checks}
 printf '%s\\n' '{data}' ''')
         (self.repo / "web").mkdir()
         (self.repo / "web/fixture.test.cjs").touch()
@@ -1300,6 +1305,51 @@ ok 2 - second
 # cancelled 0
 # todo 0';;
 *) echo v24.0.0;; esac''')
+
+    def test_cli_smoke_requires_actual_cases_and_clean_exit(self):
+        names = ("TestAstraCLI", "TestAstraCLI/offline_features", "TestAstraCLI/high")
+        checks = '''test "$GOPROXY:$GOSUMDB:$GOVCS" = 'off:off:*:off' || exit 1
+test "$*" = 'test -json -count=1 -timeout=2m -run ^TestAstraCLI$/^(offline_features|high)$ ./internal/relaygauge' || exit 1'''
+        self.go_fixture([*[dict(Action="run", Test=name) for name in names],
+                         *[dict(Action="pass", Test=name) for name in reversed(names)], dict(Action="pass")], checks)
+        self.assertNotEqual(self.command("cli-smoke").returncode, 0)
+        self.env["RELAYGAUGE_TEST_CODEX"] = self.tool("private-marker", "echo codex-cli 0.179.0")
+        self.assertEqual(self.command("cli-smoke", "--formal").returncode, 2)
+        tool = self.tools / "go"
+        original = tool.read_text()
+        result = self.command("cli-smoke")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        start = '"Action": "run"'
+        for invalid in (original.replace("/high", "/missing"), original.replace('"pass"', '"skip"'),
+                        original.replace(start, '"Action": "output"'), original.replace('"pass"', '"run"', 1),
+                        original + "\nexit 1\n"):
+            tool.write_text(invalid)
+            result = self.command("cli-smoke")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("private-marker", result.stdout)
+        for redirect in (" >/dev/null 2>&1", ""):
+            tool.write_text(original + f"\npython3 -c 'import time; time.sleep(5)'{redirect} &\n")
+            result = self.command("cli-smoke")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("残留子进程", result.stdout)
+            self.assertNotIn("private-marker", result.stdout)
+
+    def test_cli_smoke_cleans_private_build_directory_after_timeout_and_interrupt(self):
+        self.env["RELAYGAUGE_TEST_CODEX"] = self.tool("client", "exit 1")
+        marker = self.tools / "temp-root"
+        for action in ('kill -TERM "$PPID"', '''exec python3 -c 'import time; time.sleep(5)' '''):
+            self.tool("go", f'''test -n "$TMPDIR" && test "$TMPDIR" = "$GOTMPDIR" || exit 1
+echo "$TMPDIR" > "{marker}"
+echo fixture > "$TMPDIR/artifact"
+{action}''')
+            if action.startswith("kill"):
+                self.assertEqual(self.command("cli-smoke").returncode, 130)
+            else:
+                with patch.dict(os.environ, self.env, clear=True), patch.object(run_tests, "CLI_SMOKE_TIMEOUT", 1):
+                    with self.assertRaisesRegex(RuntimeError, "超时"):
+                        run_tests.cli_smoke([])
+            self.assertFalse(Path(marker.read_text().strip()).exists())
+            marker.unlink()
 
     def test_node_each_file_needs_a_real_test(self):
         self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"), dict(Action="pass")])
@@ -1491,7 +1541,7 @@ printf'''))
 
     def test_verify_requires_mysql_identity_inventory_faults_and_cleanup(self):
         report = self.mysql_report()
-        self.verify(report, "HEAD", "--require-mysql")
+        self.assertIn("MySQL 故障凭证：已核验", self.verify(report, "HEAD", "--require-mysql"))
         for change in (dict(process_cleanup="unverified"), dict(cleanup="unverified"),
                        dict(mysql_identity="fail"), dict(mysql_inventory="fail"),
                        dict(mysql_fault_evidence=[]), dict(mysql_fault_cleanup="unverified"), dict(mysql_storage="unknown"),
@@ -1506,16 +1556,34 @@ printf'''))
         del report["coordination"]
         self.verify(report, "HEAD", code=2)
 
+    def add_browser_evidence(self, report):
+        versions = dict(version="142.0.0.0", playwright_version="1.66.1")
+        report["preflight"]["chromium"] = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01,
+                                               cleanup="pass", channel="chromium", **versions)
+        scenarios = [dict(scenario=name, **versions) for name in ("workspace", "route")]
+        report.update(accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
+        return scenarios
+
+    def test_verify_affected_full_selection_requires_mysql_fault_evidence(self):
+        self.base = self.commit()
+        report = self.mysql_report()
+        paths = self.git("diff", "--name-only", self.base, "HEAD").splitlines()
+        selection = dict(self.preview(), paths=paths)
+        self.assertTrue(selection["full"])
+        report.update(mode="affected", base=self.base, selection=selection)
+        self.add_browser_evidence(report)
+        flags = ("--mode", "affected", "--base", self.base, "--require-mysql", "--require-browser")
+        self.assertIn("MySQL 故障凭证：已核验", self.verify(report, "HEAD", *flags))
+        for change in (dict(mysql_fault_evidence=[]), dict(mysql_fault_cleanup="unverified")):
+            self.verify(dict(report, **change), "HEAD", *flags, code=1)
+
     def test_browser_requires_both_executed_scenarios_and_versions(self):
         report = self.mysql_report()
         for key in ("node", "node_counts", "node_files", "mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
             del report[key]
         del report["preflight"]["node"]
-        versions = dict(version="142.0.0.0", playwright_version="1.66.1")
-        report["preflight"]["chromium"] = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01,
-                                               cleanup="pass", channel="chromium", **versions)
-        scenarios = [dict(scenario=name, **versions) for name in ("workspace", "route")]
-        report.update(mode="accept", accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
+        scenarios = self.add_browser_evidence(report)
+        report["mode"] = "accept"
         report["go_started"].remove(run_tests.evidence.GO_PREFIX + "TestFirst")
         del report["tests"][run_tests.evidence.GO_PREFIX + "TestFirst"]
         self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "go_tests", "mysql_cleanup"])
