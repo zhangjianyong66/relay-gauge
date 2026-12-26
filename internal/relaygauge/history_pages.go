@@ -155,24 +155,38 @@ func (s *store) readHistory(parent context.Context, q url.Values, page, size, of
 			HistoryPage
 			Requests []requestSummary `json:"requests"`
 		}{HistoryPage: HistoryPage{Page: page, PageSize: size, AsOf: to.Format(time.RFC3339Nano)}}
-		// Terminal membership is append-only. Count by status in the covering
-		// index, but also bind the IDs behind the interruption markers: a late
-		// finish can replace a recovered interruption with a client disconnect
-		// without changing the underlying disconnected count.
+		countWhere := where
+		successSQL := "COUNT(IF(r.status='success',1,NULL))"
+		var params []any
+		if q.Get("scope") != "current" && q.Get("status") == "" {
+			// Count the dominant status by subtraction in this same read view.
+			// Keep the primary count unfiltered; the two disjoint exclusions
+			// use started_at and (status, started_at) ranges. List the entire
+			// non-success ENUM (including MySQL's invalid value) because <>
+			// scans the whole index instead of seeking those ranges.
+			successSQL = `(SELECT COUNT(*) FROM codex_relay_requests FORCE INDEX (PRIMARY))
+ - (SELECT COUNT(*) FROM codex_relay_requests WHERE started_at>=?) - COUNT(*)`
+			countWhere = " WHERE r.status IN ('running','error','disconnected','') AND r.started_at<?"
+			params = append(params, to)
+		}
+		// A late finish can replace an interruption without changing the
+		// disconnected count. Bind marker IDs against the original filter.
 		// Both backfill tables are insert-once. Subtract newer requests via
 		// the start index so ordinary new traffic does not invalidate browsing.
-		var success, failed, filled, bases int64
+		var success, failed, disconnected, filled, bases int64
 		var interrupted string
-		params := append([]any{to}, args...)
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(IF(r.status='success',1,NULL)),COUNT(IF(r.status='error',1,NULL)),
+		params = append(params, to)
+		params = append(params, args...)
+		err = tx.QueryRowContext(ctx, `SELECT `+successSQL+`,COUNT(IF(r.status='error',1,NULL)),COUNT(IF(r.status='disconnected',1,NULL)),
  (SELECT COUNT(*) FROM official_price_backfills),
  (SELECT COUNT(*) FROM codex_cache_estimates)-(SELECT COUNT(*) FROM codex_relay_requests n JOIN codex_cache_estimates e ON e.request_id=n.id WHERE n.started_at>=?),
  (SELECT IF(COUNT(*)=0,'',HEX(BIT_XOR(UNHEX(SHA2(i.request_id,256)))))
   FROM codex_relay_interruptions i JOIN codex_relay_requests r ON r.id=i.request_id`+where+` AND r.status='disconnected')
- FROM codex_relay_requests r`+where, append(params, args...)...).Scan(&result.Total, &success, &failed, &filled, &bases, &interrupted)
+ FROM codex_relay_requests r`+countWhere, append(params, args...)...).Scan(&success, &failed, &disconnected, &filled, &bases, &interrupted)
 		if err != nil {
 			return err
 		}
+		result.Total = success + failed + disconnected
 		result.Snapshot = historySnapshot(to, "requests", q.Get("scope"), node, q.Get("status"), result.Total, success, failed, filled, bases, interrupted)
 		if token != "" && token != result.Snapshot {
 			return errHistoryChanged
