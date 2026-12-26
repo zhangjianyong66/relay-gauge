@@ -13,6 +13,7 @@ esac
 
 source ./deploy.env
 source ./timing.sh
+source ./estimate-only.sh
 timing_start ECS2 核验主机
 trap 'timing_finish "$?"' EXIT
 
@@ -121,7 +122,7 @@ check_host() {
   else
     fail "ECS2 旧主站 unit 文件缺失。"
   fi
-  if [[ $mode != --rollback ]] && ! cmp -s relaygauge-mc.service "$unit_file"; then
+  if ! cmp -s relaygauge-mc.service "$unit_file"; then
     grep -Fvx "LoadCredential=node-id:$config/node-id" relaygauge-mc.service | cmp -s "$unit_file" - ||
       fail "现有 MC 服务配置与项目模板不符，请先核对差异。"
   fi
@@ -151,7 +152,7 @@ check_host() {
 }
 
 if [[ $mode != --rollback ]]; then
-  [[ -x ./relaygauge && ! -L ./relaygauge ]] || fail "缺少候选程序。"
+  estimate_only ./relaygauge || fail "缺少仅估算候选程序。"
 fi
 
 check_host
@@ -187,7 +188,6 @@ save_release() {
     install -m 755 -- "$source" "$release_dir/relaygauge.tmp.$deploy_tag"
     mv -T -- "$release_dir/relaygauge.tmp.$deploy_tag" "$release_dir/relaygauge"
   fi
-  install -m 644 -- "$unit_file" "$release_dir/relaygauge-mc.service"
 }
 write_previous() {
   local version=$1 temporary="$releases/previous-good.tmp.$deploy_tag"
@@ -201,7 +201,8 @@ write_previous() {
 }
 install_binary() {
   local source=$1 temporary="$dir/relaygauge.new.$deploy_tag"
-  install -m 755 -- "$source" "$temporary"
+  install -m 755 -- "$source" "$temporary" || return 1
+  safe_release "$temporary" "$2" || { rm -f -- "$temporary"; return 1; }
   mv -T -- "$temporary" "$binary"
 }
 wait_ready() {
@@ -215,37 +216,27 @@ wait_ready() {
 
 if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
-  [[ -f $previous_file && ! -L $previous_file ]] || fail "没有可回滚的健康版本。"
-  previous=$(<"$previous_file")
-  [[ $previous =~ ^[0-9a-f]{64}$ ]] || fail "回滚版本记录格式无效。"
-  rollback_binary=$(release_path "$previous")
-  [[ -f $rollback_binary && ! -L $rollback_binary && $(hash_file "$rollback_binary") == "$previous" ]] ||
-    fail "回滚版本文件缺失或校验失败。"
+  load_safe_previous
   current_digest=$(hash_file "$binary")
   current_was_healthy=false
   timing_phase 检查当前服务
-  local_ready && https_ready && current_was_healthy=true
+  local_ready && https_ready && estimate_only "$binary" && current_was_healthy=true
   timing_phase 保存当前版本
-  save_release "$binary" "$current_digest"
+  if [[ $current_was_healthy == true ]]; then save_release "$binary" "$current_digest"; fi
   timing_phase 停止服务
   systemctl stop "$unit" || fail "无法停止 MC 服务。"
   if [[ -n $(ss -H -lnt "sport = :$mc_port") ]]; then
-    systemctl start "$unit" >/dev/null 2>&1 || true
-    fail "$mc_port 端口仍有监听进程，已恢复原服务，拒绝回滚。"
+    fail "$mc_port 端口仍有监听进程，保持停止，拒绝回滚。"
   fi
   timing_phase 安装回滚版本
-  install_binary "$rollback_binary"
-  if ! cmp -s "$releases/$previous/relaygauge-mc.service" "$unit_file"; then
-    install -m 644 -- "$releases/$previous/relaygauge-mc.service" "$unit_file"
-    systemctl daemon-reload
-  fi
+  install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
   if ! systemctl start "$unit" || ! { timing_phase 等待服务就绪; wait_ready; }; then
     systemctl stop "$unit" >/dev/null 2>&1 || true
     fail "回滚版本未通过健康检查，MC 服务已停止。目标程序已恢复为回滚版本。"
   fi
   timing_phase 更新版本记录
-  if [[ $current_was_healthy == true ]]; then write_previous "$current_digest"; else write_previous ""; fi
+  if [[ $current_was_healthy == true ]]; then write_previous "$current_digest"; else write_previous "$previous"; fi
   echo "ECS2 MC 已回滚到健康版本 $previous。"
   exit 0
 fi
@@ -253,12 +244,15 @@ fi
 timing_phase 检查当前服务
 local_ready && https_ready || fail "当前 MC 版本未通过健康检查，无法建立自动回滚点。"
 timing_phase 保存当前版本
-old_digest=$(hash_file "$binary")
-save_release "$binary" "$old_digest"
-legacy_unit_was_active=false
-legacy_unit_was_enabled=false
-legacy_unit_moved=false
-legacy_site_moved=false
+if estimate_only "$binary"; then
+  old_digest=$(hash_file "$binary")
+  save_release "$binary" "$old_digest"
+else
+  load_safe_previous
+  old_digest=$previous
+fi
+# Do not restore an arbitrary archived unit: its ExecStart could bypass the
+# verified program. Keep the checked MC service and the retired site retired.
 deployment_complete=false
 cleanup_deploy() {
   local status=$?
@@ -267,25 +261,14 @@ cleanup_deploy() {
     timing_phase 自动回滚 "$status"
     local recovery_status=1
     systemctl stop "$unit" >/dev/null 2>&1 || true
-    install_binary "$(release_path "$old_digest")" || true
-    if ! cmp -s "$releases/$old_digest/relaygauge-mc.service" "$unit_file"; then
-      install -m 644 -- "$releases/$old_digest/relaygauge-mc.service" "$unit_file" || true
-      systemctl daemon-reload >/dev/null 2>&1 || true
-    fi
-    if [[ $legacy_site_moved == true && -e $old_site.disabled ]]; then mv -T -- "$old_site.disabled" "$old_site" || true; fi
-    if [[ $legacy_unit_moved == true && -e $retired_unit ]]; then
-      mv -T -- "$retired_unit" "$old_unit_file" || true
-      systemctl daemon-reload >/dev/null 2>&1 || true
-    fi
-    if [[ $legacy_unit_was_enabled == true && -f $old_unit_file ]]; then systemctl enable "$old_unit" >/dev/null 2>&1 || true; fi
     reload_proxy >/dev/null 2>&1 || true
-    if [[ $legacy_unit_was_active == true && -f $old_unit_file ]]; then systemctl start "$old_unit" >/dev/null 2>&1 || true; fi
-    if systemctl start "$unit" >/dev/null 2>&1 && wait_ready; then
+    if install_binary "$(release_path "$old_digest")" "$old_digest" &&
+        systemctl start "$unit" >/dev/null 2>&1 && wait_ready; then
       recovery_status=0
       echo "ECS2 候选部署失败，已自动恢复 MC 健康版本 $old_digest。" >&2
     else
       systemctl stop "$unit" >/dev/null 2>&1 || true
-      echo "ECS2 候选部署失败，已恢复旧程序文件，但服务未通过健康检查并保持停止。" >&2
+      echo "ECS2 候选部署失败，无法安全恢复，MC 服务保持停止。" >&2
     fi
     timing_finish "$recovery_status"
   else
@@ -299,20 +282,16 @@ trap 'exit 143' TERM HUP
 
 timing_phase 核对并归档旧站点
 if [[ $(systemctl show "$old_unit" --property=LoadState --value) != not-found ]]; then
-  systemctl is-active --quiet "$old_unit" && legacy_unit_was_active=true
-  systemctl is-enabled --quiet "$old_unit" && legacy_unit_was_enabled=true
   systemctl stop "$old_unit" || fail "无法停止旧主站服务。"
   systemctl disable "$old_unit" || fail "无法禁用旧主站服务。"
   [[ ! -e $retired_unit ]] || fail "旧主站 unit 归档文件已存在。"
   mkdir -p -m 755 -- "$retired_dir"
   mv -T -- "$old_unit_file" "$retired_unit"
-  legacy_unit_moved=true
   systemctl daemon-reload
 fi
 if [[ -f $old_site ]]; then
   [[ ! -e $old_site.disabled ]] || fail "旧主站点停用目标已存在。"
   mv -T -- "$old_site" "$old_site.disabled"
-  legacy_site_moved=true
   reload_proxy || fail "Nginx 停用旧主站配置失败。"
 fi
 if nginx -T -c "$nginx_conf" 2>&1 | grep -Fq "$old_domain"; then fail "Nginx 仍配置旧主站域名。"; fi
@@ -326,7 +305,7 @@ if [[ -n $remaining_listeners ]]; then
 fi
 timing_phase 安装新版本
 ensure_node_id
-install_binary relaygauge
+install_binary relaygauge "$digest"
 if ! cmp -s relaygauge-mc.service "$unit_file"; then
   install -m 644 -- relaygauge-mc.service "$unit_file"
   systemctl daemon-reload

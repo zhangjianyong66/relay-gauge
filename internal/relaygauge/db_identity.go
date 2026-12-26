@@ -31,8 +31,15 @@ func (t databaseTarget) validate() error {
 func (t databaseTarget) checkConnection(ctx context.Context, conn *sql.Conn) error {
 	var server, database, account string
 	if err := conn.QueryRowContext(ctx, "SELECT @@server_uuid, DATABASE(), CURRENT_USER()").Scan(&server, &database, &account); err != nil {
+		if disconnected(err) {
+			return err
+		}
 		return errors.New("无法读取 MySQL 服务器、数据库名和授权账户。")
 	}
+	return t.matchConnection(server, database, account)
+}
+
+func (t databaseTarget) matchConnection(server, database, account string) error {
 	switch {
 	case !strings.EqualFold(server, t.ServerUUID):
 		return errors.New("MySQL 服务器 UUID 与预期不符。")
@@ -58,7 +65,12 @@ func (s *store) checkIdentity(ctx context.Context, t databaseTarget) error {
 		return errIdentityMissing
 	case err != nil:
 		return errors.New("无法读取数据库身份和主密钥校验密文。")
-	case id != t.DatabaseID:
+	}
+	return s.matchIdentity(t, id, sealed)
+}
+
+func (s *store) matchIdentity(t databaseTarget, id string, sealed []byte) error {
+	if id != t.DatabaseID {
 		return errors.New("数据库身份与预期不符。")
 	}
 	value, err := s.openRelayValue("database-identity", []byte(id), sealed)

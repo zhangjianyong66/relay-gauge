@@ -17,7 +17,7 @@ RelayGauge 是一个可自部署的模型中转与质量检测工作台。你可
 | 分组比较 | 按模型和时段对比计算倍率、缓存命中率、首字耗时、输出速度和成功率。 |
 | 模型路由 | 为每个模型安排多个渠道，跳过冻结渠道，并按[全局质量策略](docs/codex-cli.md#全局质量策略)使用人工评审结果。 |
 | 客户端接入 | 通过统一的 Base URL 和客户端 Key 转发 Responses 和 Chat Completions 请求。 |
-| 用量与费用 | 查看实时负载、请求趋势和单笔 Token 用量，并用可获取的站点账单核对估算费用。 |
+| 用量与费用 | 查看实时负载、请求趋势和单笔 Token 用量，按请求时的价格和分组报价估算费用。 |
 | 代理与线路 | 管理代理节点，比较不同线路到同一站点的延迟，选择直连或代理。 |
 
 ## 工作流程
@@ -77,11 +77,11 @@ flowchart LR
 | 维护站点 | [同步分组](docs/relay-stations.md#同步已导入的站点) · [排查导入失败](docs/relay-stations.md#导入失败与日志) · [代理与线路](docs/relay-stations.md#工作台设置与上游代理) |
 | 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
 | 分析请求 | [实时负载](docs/codex-cli.md#查看实时负载和分钟趋势) · [缓存指标](docs/codex-cli.md#查看缓存指标) · [渠道统计](docs/codex-cli.md#查看渠道统计) |
-| 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与账单](docs/request-billing.md) · [术语表](GLOSSARY.md) |
+| 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与排名](docs/request-billing.md) · [术语表](GLOSSARY.md) |
 
 ## 开发与部署
 
-- **构建与维护**：[部署指南](docs/deployment.md) · [服务日志](docs/logging.md) · [账单升级](docs/billing-upgrade.md) · [旧版渠道与回退](docs/new-api-channels.md) · [共库升级演练](docs/shared-database-rehearsal.md)
+- **构建与维护**：[部署指南](docs/deployment.md) · [服务日志](docs/logging.md) · [安全回滚](docs/billing-upgrade.md) · [旧版渠道与回退](docs/new-api-channels.md) · [共库升级演练](docs/shared-database-rehearsal.md)
 - **数据库流量**：查看[双节点隔离基线与复跑方法](docs/db-traffic.md)，区分 SQL 执行频率和数据库连接收发量。
 - **单例诊断**：用 `./scripts/test.sh mysql-repeat TestDBTrafficMySQL` [在私有 MySQL 复现单个测试](docs/mysql-test-environment.md#单用例隔离诊断)，可逐轮留证，不代替正式回归。
 - **开发与测试**：按[本机隔离测试说明](docs/test-environment.md)运行 `./scripts/test.sh affected`，按改动选测 Python 交付保障专项，浏览器相关改动自动跑整套 `accept`。各入口自动预检；加 `--preflight` [只检查依赖](docs/test-environment.md#环境预检)。同仓库关联工作树的[重型回归默认串行](docs/test-environment.md#重型回归协调)。交付时用 `--formal` 和 `verify-report` [绑定与核验版本](docs/test-environment.md#正式验收与只读核验)。`./scripts/test.sh full` 不含交付专项和浏览器验收，CI 单独执行。单独验收用 `./scripts/test.sh accept`，手动调试用 `./scripts/test.sh serve`，结束按 `Ctrl+C` 清理。详见[测试框架](docs/test-framework.md)、[临时 MySQL](docs/mysql-test-environment.md)和[模拟上游](docs/test-upstream.md)。

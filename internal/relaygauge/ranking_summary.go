@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -20,9 +21,11 @@ type rankingKey struct {
 }
 
 type rankStats struct {
-	Total, Success, Failed, Matched, Comparable                               int64
+	// Version this field with channelRowSQL; missing versions use live rows.
+	Stamp []byte `json:"s1,omitempty"`
+
+	Total, Success, Failed                                                    int64
 	Duration, Durations, First, Firsts, Output, Elapsed, Hits, Input, Samples int64
-	Amount, Standard                                                          big.Rat
 	Pricing                                                                   rankingPricing
 }
 
@@ -55,11 +58,22 @@ func (h rankingHour) add(f *rankFact, sign int64) error {
 }
 
 func (a *rankStats) merge(b *rankStats, sign int64) {
+	// BIT_XOR is its own inverse: removing a fact and adding its replacement
+	// works for an hourly batch and the read-side overlay alike. Old v2
+	// documents lack the stamp; never publish a partial digest for them.
+	if a.Total == 0 {
+		a.Stamp = make([]byte, sha256.Size)
+	}
+	if len(a.Stamp) != sha256.Size || len(b.Stamp) != sha256.Size {
+		a.Stamp = nil
+	} else {
+		for i, v := range b.Stamp {
+			a.Stamp[i] ^= v
+		}
+	}
 	a.Total += sign * b.Total
 	a.Success += sign * b.Success
 	a.Failed += sign * b.Failed
-	a.Matched += sign * b.Matched
-	a.Comparable += sign * b.Comparable
 	a.Pricing.Count += sign * b.Pricing.Count
 	a.Pricing.Input += sign * b.Pricing.Input
 	a.Pricing.Hits += sign * b.Pricing.Hits
@@ -76,8 +90,6 @@ func (a *rankStats) merge(b *rankStats, sign int64) {
 	if sign < 0 {
 		add = (*big.Rat).Sub
 	}
-	add(&a.Amount, &a.Amount, &b.Amount)
-	add(&a.Standard, &a.Standard, &b.Standard)
 	add(&a.Pricing.FullInput, &a.Pricing.FullInput, &b.Pricing.FullInput)
 	add(&a.Pricing.CachedInput, &a.Pricing.CachedInput, &b.Pricing.CachedInput)
 	add(&a.Pricing.Output, &a.Pricing.Output, &b.Pricing.Output)
@@ -91,14 +103,13 @@ func (a *rankStats) apply(g *groupRanking) error {
 		v := float64(n) * scale / float64(d)
 		return &v
 	}
-	g.Total, g.Matched, g.Comparable = a.Total, a.Matched, a.Comparable
+	g.Total = a.Total
 	g.SuccessRate = ratio(a.Success, a.Success+a.Failed, 1)
 	g.AvgDurationMS = ratio(a.Duration, a.Durations, 0.001)
 	g.AvgFirstByteMS = ratio(a.First, a.Firsts, 0.001)
 	g.OutputTPS = ratio(a.Output, a.Elapsed, 1e6)
 	g.CacheRate = ratio(a.Hits, a.Input, 1)
 	g.CacheSamples = a.Samples
-	g.ActualMultiplier = rankingRatio(&a.Amount, &a.Standard)
 	if a.Pricing.Count < 0 || a.Pricing.Hits < 0 || a.Pricing.Input < a.Pricing.Hits {
 		return errRankingPending
 	}
@@ -107,13 +118,16 @@ func (a *rankStats) apply(g *groupRanking) error {
 }
 
 // Both the worker and read-side overlay derive contributions from the same snapshot.
-const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,bill,fees,cache) */ q.request_id, f.data, r.started_at, r.group_id, COALESCE(rs.station_id,d.station_id),COALESCE(r.model,''),
- COALESCE(r.status,''),` + codexRequestDuration + `,` + codexRequestFirstByte + `,
+const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id,
+ COALESCE(rs.station_id,d.station_id) AS station_id, COALESCE(r.model,'') AS model, COALESCE(r.status,'') AS status,
+ ` + codexRequestDuration + ` AS duration_us, ` + codexRequestFirstByte + ` AS first_byte_us,
  d.input_tokens,d.output_tokens,d.cached_tokens,u.input_status,u.cached_status,
- bill.status,bill.reason,bill.amount,bill.currency,fees.standard_amount,fees.currency,
- COALESCE(fees.price_version,''), COALESCE(fees.input_price_per_million,''),COALESCE(fees.output_price_per_million,''),
- COALESCE(fees.long_context,0),COALESCE(fees.long_context_threshold,0),COALESCE(fees.long_context_input_multiplier,''),
- COALESCE(fees.long_context_output_multiplier,''),cache.basis
+ fees.standard_amount,fees.currency,
+ COALESCE(fees.price_version,'') AS price_version, COALESCE(fees.input_price_per_million,'') AS input_price,
+ COALESCE(fees.output_price_per_million,'') AS output_price, COALESCE(fees.long_context,0) AS long_ctx,
+ COALESCE(fees.long_context_threshold,0) AS threshold, COALESCE(fees.long_context_input_multiplier,'') AS input_mult,
+ COALESCE(fees.long_context_output_multiplier,'') AS output_mult, ce.basis,
+ ` + channelRowSQL + ` AS stamp
  FROM (`
 const rankingChangesJoins = `) q
  LEFT JOIN group_ranking_facts f ON f.request_id=q.request_id
@@ -121,9 +135,8 @@ const rankingChangesJoins = `) q
  LEFT JOIN codex_relay_request_stations rs ON rs.request_id=q.request_id
  LEFT JOIN codex_relay_request_details d ON d.request_id=q.request_id
  LEFT JOIN codex_relay_request_usage u ON u.request_id=q.request_id
- LEFT JOIN codex_relay_billing bill ON bill.request_id=q.request_id
  LEFT JOIN codex_relay_request_costs fees ON fees.request_id=q.request_id
- LEFT JOIN codex_cache_estimates cache ON cache.request_id=q.request_id`
+ LEFT JOIN codex_cache_estimates ce ON ce.request_id=q.request_id`
 
 type rankChange struct {
 	id        string
@@ -131,11 +144,11 @@ type rankChange struct {
 }
 
 type rankingSource struct {
-	status, version                                                          string
-	input, output, cached, duration, first                                   sql.NullInt64
-	inputStatus, cacheStatus, bill, reason, amount, currency, standard, unit sql.NullString
-	snap                                                                     codexRequestCostSnapshot
-	basis                                                                    []byte
+	status, version                          string
+	input, output, cached, duration, first   sql.NullInt64
+	inputStatus, cacheStatus, standard, unit sql.NullString
+	snap                                     codexRequestCostSnapshot
+	basis                                    []byte
 }
 
 func (r *rankingSource) stats(a *rankStats, rate priceRate) {
@@ -167,23 +180,12 @@ func (r *rankingSource) stats(a *rankStats, rate priceRate) {
 		a.Elapsed = r.duration.Int64
 	}
 
-	if r.bill.String == "matched" && r.reason.String != "ownership_conflict" && r.reason.String != "amount_conflict" && r.reason.String != "settlement_anomaly" {
-		a.Matched = 1
-	}
 	in, out := nullableInt64Pointer(r.input), nullableInt64Pointer(r.output)
-	standard := &codexRequestMoney{Amount: nullableStringPointer(r.standard), Currency: nullableStringPointer(r.unit)}
-	if ok, _ := codexRequestBillingComparison(r.bill.String, nullableStringPointer(r.amount), nullableStringPointer(r.currency), standard, in, out); ok {
-		a.Comparable = 1
-		amt, _ := requestBillingDecimal(&r.amount.String)
-		base, _ := requestBillingDecimal(standard.Amount)
-		a.Amount.Set(amt)
-		a.Standard.Set(base)
-	}
 	if a.Success == 0 || r.unit.String != "USD" || r.inputStatus.Valid && r.inputStatus.String != "valid" || r.cacheStatus.Valid && r.cacheStatus.String != "valid" {
 		return
 	}
 	r.snap.Currency, r.snap.CachedTokens = "USD", nullableInt64Pointer(r.cached)
-	a.Pricing.record(r.snap, in, out, standard.Amount, r.basis, rate)
+	a.Pricing.record(r.snap, in, out, nullableStringPointer(r.standard), r.basis, rate)
 }
 
 func rankingChanges(ctx context.Context, tx *sql.Tx, ids string, args ...any) ([]rankChange, error) {
@@ -203,9 +205,9 @@ func rankingChanges(ctx context.Context, tx *sql.Tx, ids string, args ...any) ([
 		f, r := new(rankFact), new(rankingSource)
 		s := &r.snap
 		if err := rows.Scan(&c.id, &raw, &start, &group, &station, &f.Key.Model, &r.status, &r.duration, &r.first,
-			&r.input, &r.output, &r.cached, &r.inputStatus, &r.cacheStatus, &r.bill, &r.reason, &r.amount, &r.currency, &r.standard, &r.unit,
+			&r.input, &r.output, &r.cached, &r.inputStatus, &r.cacheStatus, &r.standard, &r.unit,
 			&r.version, &s.InputPricePerMillion, &s.OutputPricePerMillion, &s.LongContext, &s.LongContextThreshold,
-			&s.LongContextInputMultiplier, &s.LongContextOutputMultiplier, &r.basis); err != nil {
+			&s.LongContextInputMultiplier, &s.LongContextOutputMultiplier, &r.basis, &f.Stats.Stamp); err != nil {
 			return nil, err
 		}
 		if raw != nil {

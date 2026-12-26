@@ -93,6 +93,9 @@ func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (fe
 			ON DUPLICATE KEY UPDATE credentials=?,revision=revision+1,last_ms=0,last_result=''`, robot.sealed, robot.sealed)
 		return err
 	})
+	if data != nil && err == nil {
+		signalBackground(s.feishuWake)
+	}
 	status.Configured = robot.Webhook != ""
 	status.Signed = robot.Secret != ""
 	status.Origin = robot.Origin

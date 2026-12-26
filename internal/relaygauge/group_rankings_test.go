@@ -220,9 +220,9 @@ func TestGroupRankingsMySQL(t *testing.T) {
 	exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at)
         VALUES('paid','{"version":2,"cached_price":"0.125","quote":"0"}',UTC_TIMESTAMP(6))`)
 	type wantGroup struct {
-		id                int64
-		total, comparable int64
-		actual, estimated float64
+		id             int64
+		total, samples int64
+		estimated      float64
 	}
 	freeGroup := wantGroup{id: free, estimated: 0}
 	unknownGroup := wantGroup{id: unknown}
@@ -234,31 +234,31 @@ func TestGroupRankingsMySQL(t *testing.T) {
 	}{
 		{
 			"default week", "",
-			[]wantGroup{freeGroup, {alpha, 8, 3, 0.85, 0.18902439024390244}, {id: beta, total: 1}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 8, 3, 0.18902439024390244}, {id: beta, total: 1}, unknownGroup, unquotedGroup},
 		},
 		{
 			"selected model", "?period=7d&model=gpt-5",
-			[]wantGroup{freeGroup, {alpha, 6, 2, 1, 0.18421052631578946}, {id: beta, total: 1}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 6, 2, 0.18421052631578946}, {id: beta, total: 1}, unknownGroup, unquotedGroup},
 		},
 		{
 			"selected model reorders groups", "?period=7d&model=gpt-5-mini",
-			[]wantGroup{freeGroup, {alpha, 1, 1, 0.4, 0.2}, {id: beta, total: 0}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 1, 1, 0.2}, {id: beta, total: 0}, unknownGroup, unquotedGroup},
 		},
 		{
 			"month extends history", "?period=30d",
-			[]wantGroup{freeGroup, {alpha, 8, 3, 0.85, 0.18902439024390244}, {id: beta, total: 2}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 8, 3, 0.18902439024390244}, {id: beta, total: 2}, unknownGroup, unquotedGroup},
 		},
 		{
 			"all history includes legacy requests", "?period=all",
-			[]wantGroup{freeGroup, {alpha, 109, 3, 0.85, 0.18902439024390244}, {id: beta, total: 3}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 109, 3, 0.18902439024390244}, {id: beta, total: 3}, unknownGroup, unquotedGroup},
 		},
 		{
 			"reported zero without a matched bill is excluded", "?period=all&model=gpt-5-mini",
-			[]wantGroup{freeGroup, {alpha, 1, 1, 0.4, 0.2}, {id: beta, total: 1}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 1, 1, 0.2}, {id: beta, total: 1}, unknownGroup, unquotedGroup},
 		},
 		{
 			"exact model ID and preserved quote", "?period=all&model=GPT-5",
-			[]wantGroup{freeGroup, {alpha, 0, 0, 0.2, 0}, {id: beta, total: 0}, unknownGroup, unquotedGroup},
+			[]wantGroup{freeGroup, {alpha, 0, 0, 0}, {id: beta, total: 0}, unknownGroup, unquotedGroup},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -274,18 +274,18 @@ func TestGroupRankingsMySQL(t *testing.T) {
 			}
 			for index, want := range tc.want {
 				got := got.Groups[index]
-				if got.GroupID != want.id || got.Total != want.total || got.Comparable != want.comparable {
+				if got.GroupID != want.id || got.Total != want.total || got.Comparable != 0 || got.Matched != 0 {
 					t.Errorf("row %d = %+v, want %+v", index, got, want)
 				}
 				quote, quoted := map[int64]float64{alpha: 0.2, beta: 0.8, free: 0}[want.id]
 				if quoted != (got.DeclaredMultiplier != nil) || quoted && *got.DeclaredMultiplier != quote {
 					t.Errorf("row %d has an incorrect declared multiplier: %+v", index, got)
 				}
-				hasHistory := want.comparable > 0
-				if hasHistory != (got.ActualMultiplier != nil) || hasHistory && math.Abs(*got.ActualMultiplier-want.actual) > 1e-12 {
+				hasHistory := want.samples > 0
+				if got.ActualMultiplier != nil {
 					t.Errorf("row %d has an incorrect historical multiplier: %+v", index, got)
 				}
-				if got.EstimatedCount != want.comparable || (!hasHistory && (got.Multiplier != nil || got.Source != "unknown")) ||
+				if got.EstimatedCount != want.samples || (!hasHistory && (got.Multiplier != nil || got.Source != "unknown")) ||
 					(hasHistory && (got.Source != "estimated" || got.Multiplier == nil || math.Abs(*got.Multiplier-want.estimated) > 1e-12)) {
 					t.Errorf("unexpected estimate: %+v, want %+v", got, want)
 				}
@@ -310,7 +310,7 @@ func TestGroupRankingsMySQL(t *testing.T) {
             VALUES ('old','USD','1','1.25','10',1)`)
 		defer exec("DELETE FROM codex_relay_request_costs WHERE request_id='old'")
 		defer exec("UPDATE relay_group_quotes SET multiplier=0.8 WHERE group_id=?", beta)
-		check := func(want float64, matched int64) {
+		check := func(want float64) {
 			t.Helper()
 			rankings := get(t, "?period=30d&model=gpt-5")
 			var first groupRanking
@@ -320,20 +320,20 @@ func TestGroupRankingsMySQL(t *testing.T) {
 					break
 				}
 			}
-			if first.GroupID != beta || first.EstimatedCount != 1 || first.Matched != matched || first.Multiplier == nil || math.Abs(*first.Multiplier-want) > 1e-12 {
+			if first.GroupID != beta || first.EstimatedCount != 1 || first.Matched != 0 || first.Multiplier == nil || math.Abs(*first.Multiplier-want) > 1e-12 {
 				t.Fatalf("expected beta at %v, got %+v; all=%+v", want, first, rankings.Groups)
 			}
 		}
 		exec("UPDATE relay_group_quotes SET multiplier=0.04 WHERE group_id=?", beta)
-		check(0.04, 0)
+		check(0.04)
 		exec("UPDATE relay_group_quotes SET multiplier=0.035 WHERE group_id=?", beta)
-		check(0.035, 0)
+		check(0.035)
 		exec(`INSERT INTO codex_relay_billing (request_id,status,attempt,next_at,provider,amount,currency)
             VALUES ('old','matched',1,UTC_TIMESTAMP(6),'newapi','9','USD')`)
 		defer exec("DELETE FROM codex_relay_billing WHERE request_id='old'")
-		check(0.035, 1)
+		check(0.035)
 		exec("UPDATE relay_group_quotes SET multiplier=0 WHERE group_id=?", beta)
-		check(0, 1)
+		check(0)
 	})
 
 	t.Run("large amounts preserve a finite multiplier and sample counts", func(t *testing.T) {
@@ -541,14 +541,14 @@ func TestGroupRankingsMySQL(t *testing.T) {
 			return groupRanking{}
 		}
 		candidate := getAlpha("?period=all&model=gpt-5&passed_only=true")
-		if candidate.ActualMultiplier == nil || math.Abs(*candidate.ActualMultiplier-1) > 1e-12 ||
+		if candidate.ActualMultiplier != nil ||
 			candidate.DeclaredMultiplier == nil || *candidate.DeclaredMultiplier != 0.2 ||
-			candidate.Total < 101 || candidate.Comparable != 2 {
+			candidate.Total < 101 || candidate.EstimatedCount != 2 {
 			t.Fatalf("all-history routing candidate = %+v", candidate)
 		}
 		all := getAlpha("?period=7d")
 		filtered := getAlpha("?period=7d&passed_only=true")
-		if all.Total-filtered.Total != 3 || all.Comparable != 3 || filtered.Comparable != 3 ||
+		if all.Total-filtered.Total != 3 || all.EstimatedCount != 3 || filtered.EstimatedCount != 3 ||
 			filtered.Multiplier == nil || math.Abs(*filtered.Multiplier-0.18902439024390244) > 1e-12 ||
 			filtered.CacheSamples != 3 || all.CacheSamples != 5 ||
 			filtered.SuccessRate == nil || *filtered.SuccessRate != 1 || all.SuccessRate == nil || *all.SuccessRate >= 1 {
@@ -665,7 +665,7 @@ func TestGroupRankingsMySQL(t *testing.T) {
 		judge(pending, "fail")
 		judge(oldGPT, "pass")
 		updated := getAlpha("?period=7d&passed_only=true")
-		if updated.Total != 1 || updated.Comparable != 1 || updated.Multiplier == nil ||
+		if updated.Total != 1 || updated.EstimatedCount != 1 || updated.Multiplier == nil ||
 			math.Abs(*updated.Multiplier-0.2) > 1e-12 {
 			t.Errorf("ranking after latest model judgment changed = %+v", updated)
 		}
@@ -679,6 +679,11 @@ func TestGroupRankingsMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		drainRanking(t, db)
+		exec("UPDATE codex_relay_billing SET amount='99' WHERE request_id='paid'")
+		var pendingBills int
+		if err := db.QueryRow("SELECT COUNT(*) FROM (" + rankingPendingSQL + ") p").Scan(&pendingBills); err != nil || pendingBills != 0 {
+			t.Fatalf("historical bill triggered ranking work: %d, %v", pendingBills, err)
+		}
 		for _, model := range []string{"", gpt, cached, legacy} {
 			for _, since := range []time.Time{now.AddDate(0, 0, -7), now.AddDate(0, 0, -30), {}} {
 				compareRankingFiltered(t, db, since, model, false, true)
@@ -763,9 +768,8 @@ func TestGroupRankingsUseMatchedBillingTotalsMySQL(t *testing.T) {
 		if got.GroupID != group.ID {
 			continue
 		}
-		if got.Total != 5 || got.Matched != 3 || got.Comparable != 2 || got.ActualMultiplier == nil ||
-			math.Abs(*got.ActualMultiplier-0.25) > 1e-12 || got.Source != "unknown" || got.Multiplier != nil {
-			t.Fatalf("ranking should use matched billing totals and count all coverage levels: %+v", got)
+		if got.Total != 5 || got.Matched != 0 || got.Comparable != 0 || got.ActualMultiplier != nil || got.EstimatedCount != 0 || got.Source != "unknown" || got.Multiplier != nil {
+			t.Fatalf("ranking should ignore old bills and response amounts: %+v", got)
 		}
 		return
 	}

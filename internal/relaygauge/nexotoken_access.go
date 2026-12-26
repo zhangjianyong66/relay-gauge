@@ -6,7 +6,7 @@ import (
 	"relaygauge/internal/relayprotocol"
 )
 
-// Management capabilities shared by personal tokens. Billing and batch reveal are New API only.
+// Management capabilities shared by personal tokens. Batch reveal is New API only.
 type tokenAccess interface {
 	Account(context.Context, *relayprotocol.Session) (string, error)
 	Groups(context.Context, *relayprotocol.Session) ([]relayprotocol.Group, error)

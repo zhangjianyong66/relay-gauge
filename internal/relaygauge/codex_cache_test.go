@@ -17,6 +17,7 @@ func TestCodexCacheHTTPValidation(t *testing.T) {
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	for _, path := range []string{
 		"/api/codex/overview/cache?minutes=10",
+		"/api/codex/overview/cache?view=unknown",
 		"/api/codex/overview/cache?scope=all&scope=current",
 		"/api/codex/overview/cache?protocol=unknown",
 		"/api/codex/overview/cache?station_id=-1",
@@ -35,7 +36,7 @@ func TestCodexCacheHTTPValidation(t *testing.T) {
 
 func TestCodexCacheStatsAndRequestsMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, _ := openRelayTestStore(t)
+	s, _, _ := testNodePair(t)
 	asOf := time.Date(2026, 12, 10, 9, 15, 30, 0, time.UTC)
 	start := asOf.Add(-10 * time.Minute)
 	ptr := func(value int64) *int64 { return &value }
@@ -69,7 +70,7 @@ func TestCodexCacheStatsAndRequestsMySQL(t *testing.T) {
 	if err := s.recordCodexRequest(failed); err != nil {
 		t.Fatal(err)
 	}
-	// A pre-migration record has no status row. Its NULL cache usage is treated as missing.
+	// Unknown identity stays out of real-time samples even with a matching hostname.
 	if _, err := s.db.Exec(`INSERT INTO codex_relay_requests
 		(id, model, group_id, group_name, started_at, finished_at, status)
 		VALUES ('legacy-cache', 'm', 11, 'group', ?, ?, 'success')`, start, start.Add(8*time.Minute)); err != nil {
@@ -121,23 +122,34 @@ func TestCodexCacheStatsAndRequestsMySQL(t *testing.T) {
 	}
 	var result codexCacheResult
 	call("/api/codex/overview/cache?"+query.Encode(), &result)
-	if result.AsOf != asOf || result.Summary.Requests != 9 || result.Summary.CacheSamples != 6 ||
-		result.Summary.InputTokens != "810" || result.Summary.CachedTokens != "192" ||
-		result.Summary.InputMissing != 1 || result.Summary.CacheMissing != 3 ||
-		result.Summary.CacheAssumedZero != 2 || result.Summary.InvalidUsage != 1 || result.Summary.CacheExceedsInput != 2 {
+	if result.AsOf != asOf || result.Summary.Requests != 8 || result.Summary.CacheSamples != 5 ||
+		result.Summary.InputTokens != "610" || result.Summary.CachedTokens != "192" ||
+		result.Summary.InputMissing != 1 || result.Summary.CacheMissing != 2 ||
+		result.Summary.CacheAssumedZero != 1 || result.Summary.InvalidUsage != 1 || result.Summary.CacheExceedsInput != 2 {
 		t.Fatalf("cache summary = %+v", result.Summary)
 	}
-	if result.Summary.CacheRate == nil || math.Abs(*result.Summary.CacheRate-192.0/810) > 1e-9 {
-		t.Fatalf("cache rate = %v, want %g", result.Summary.CacheRate, 192.0/810)
+	if result.Summary.CacheRate == nil || math.Abs(*result.Summary.CacheRate-192.0/610) > 1e-9 {
+		t.Fatalf("cache rate = %v, want %g", result.Summary.CacheRate, 192.0/610)
 	}
 	if len(result.Trend) != 16 || len(result.Combinations) != 2 || result.Total != 2 ||
-		result.Combinations[0].Model != "m" || result.Combinations[0].Requests != 8 || result.Combinations[1].Model != "other" {
+		result.Combinations[0].Model != "m" || result.Combinations[0].Requests != 7 || result.Combinations[1].Model != "other" {
 		t.Fatalf("trend or combinations = %d / %+v (total %d)", len(result.Trend), result.Combinations, result.Total)
 	}
 	if result.Trend[11].Requests != 2 || result.Trend[11].CacheSamples != 2 {
 		t.Fatalf("per-minute cache summary = %+v", result.Trend[11])
 	}
 
+	var combinations map[string]json.RawMessage
+	call("/api/codex/overview/cache?view=combinations&"+query.Encode(), &combinations)
+	if string(combinations["total"]) != "2" || combinations["combinations"] == nil || combinations["summary"] != nil || combinations["trend"] != nil || combinations["models"] != nil {
+		t.Fatal("combination page should not include analysis or filters")
+	}
+	query.Set("model", "none")
+	var empty codexCacheResult
+	call("/api/codex/overview/cache?"+query.Encode(), &empty)
+	if empty.Summary.Requests != 0 || empty.Summary.InputTokens != "0" || empty.Summary.CacheRate != nil || len(empty.Trend) != 16 {
+		t.Fatal("empty analysis lost its time window or zero totals")
+	}
 	query.Set("model", "m")
 	query.Set("station_id", "1")
 	query.Set("group_id", "11")
@@ -145,10 +157,10 @@ func TestCodexCacheStatsAndRequestsMySQL(t *testing.T) {
 	query.Set("as_of", asOf.Format(time.RFC3339Nano))
 	var page codexCacheRequestPage
 	call("/api/codex/overview/cache/requests?"+query.Encode(), &page)
-	if page.Total != 8 || len(page.Requests) != 3 || page.Requests[0].ID != "legacy-cache" ||
-		page.Requests[1].ID != "next-minute-boundary" ||
-		page.Requests[1].InputTokensStatus != "valid" || page.Requests[1].CachedTokensStatus != "valid" ||
-		page.Requests[2].ID != "over-cache" || page.Requests[2].CachedTokensStatus != "valid" {
+	if page.Total != 7 || len(page.Requests) != 3 || page.Requests[2].ID != "invalid-cache" ||
+		page.Requests[0].ID != "next-minute-boundary" ||
+		page.Requests[0].InputTokensStatus != "valid" || page.Requests[0].CachedTokensStatus != "valid" ||
+		page.Requests[1].ID != "over-cache" || page.Requests[1].CachedTokensStatus != "valid" {
 		t.Fatalf("cache request page = %+v", page)
 	}
 	query.Set("minute", start.Add(5*time.Minute).Truncate(time.Minute).Format(time.RFC3339))

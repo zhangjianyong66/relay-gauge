@@ -26,12 +26,14 @@ import (
 )
 
 type mysqlSettings struct {
-	meter    *dbtraffic.Meter
-	Socket   string         `json:"unix_socket"`
-	Database string         `json:"database"`
-	User     string         `json:"user"`
-	Password string         `json:"password"`
-	Target   databaseTarget `json:"expected_target"`
+	guard        *databaseGuard
+	waitObserver func(string, time.Duration)
+	meter        *dbtraffic.Meter
+	Socket       string         `json:"unix_socket"`
+	Database     string         `json:"database"`
+	User         string         `json:"user"`
+	Password     string         `json:"password"`
+	Target       databaseTarget `json:"expected_target"`
 }
 
 func readMySQLSettings(dir string) (mysqlSettings, error) {
@@ -59,21 +61,33 @@ func (config mysqlSettings) openDatabase() (*sql.DB, error) {
 }
 
 func (config mysqlSettings) openPool(ranking, interpolate bool) (*sql.DB, error) {
+	return config.newPool(ranking, ranking, interpolate)
+}
+
+func (config mysqlSettings) newPool(ranking, compress, interpolate bool) (*sql.DB, error) {
 	dsn := mysql.NewConfig()
 	dsn.InterpolateParams = interpolate
 	dsn.Net, dsn.Addr = "unix", config.Socket
 	dsn.User, dsn.Passwd, dsn.DBName = config.User, config.Password, config.Database
 	dsn.ParseTime = true
 	dsn.Timeout, dsn.ReadTimeout, dsn.WriteTimeout = 8*time.Second, 25*time.Second, 25*time.Second
-	if err := dsn.Apply(mysql.EnableCompression(ranking)); err != nil {
+	if err := dsn.Apply(mysql.EnableCompression(compress)); err != nil {
 		return nil, err
 	}
 	if config.meter == nil {
 		config.meter = new(dbtraffic.Meter)
 	}
-	connector, err := config.meter.Connector(dsn, ranking)
+	lifetime := context.Background()
+	if config.guard != nil {
+		lifetime = config.guard.ctx
+		dsn.Logger = config.guard
+	}
+	connector, err := config.meter.Connector(lifetime, dsn, ranking)
 	if err != nil {
 		return nil, errors.New("无法配置 MySQL 连接")
+	}
+	if config.guard != nil {
+		connector = &guardedConnector{Connector: connector, guard: config.guard, slots: make(chan struct{}, 4)}
 	}
 	return sql.OpenDB(connector), nil
 }
@@ -115,11 +129,18 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	if err != nil || len(key) != 32 {
 		return errors.New("主密钥 master-key 应为 32 字节随机数的十六进制编码")
 	}
-	// Avoid a separate prepare round trip for each relay snapshot statement
-	// over the SSH tunnel. Keep administrative commands on the original pool.
-	runtimePool := !enroll && !checkOnly && !checkRanking && os.Getenv("RELAYGAUGE_RANKING_LEGACY") != "1"
 	defer config.startTrafficReporting()()
-	db, err := config.openPool(false, runtimePool)
+	var db *sql.DB
+	var policy connectionPolicy
+	if checkOnly || checkRanking || enroll {
+		db, err = config.openDatabase()
+	} else {
+		policy, err = connectionPolicyFromEnv()
+		if err != nil {
+			return err
+		}
+		db, err = config.openRuntimePool(policy, key)
+	}
 	if err != nil {
 		return err
 	}
@@ -166,30 +187,27 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 		return err
 	}
 
+	store.serviceNodes, err = loadServiceNodes(dir, store.nodeID)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	if os.Getenv("RELAYGAUGE_RANKING_LEGACY") != "1" {
-		if pool, err := store.openRankingPool(startup, config); err == nil {
-			defer pool.Close()
-			store.rankingDB = pool
-			// Older databases have no summary schema. They still benefit from compression.
-			_ = pool.QueryRowContext(startup, "SELECT enabled FROM group_ranking_meta WHERE id=1 AND version=2").Scan(&store.rankingSummary)
-		} else {
-			slog.Warn("ranking.pool_unavailable", "event", "ranking.pool_unavailable")
-		}
+	if err := store.configureRanking(startup, config, policy); err != nil {
+		return err
+	}
+	if store.rankingDB != nil && store.rankingDB != db {
+		defer store.rankingDB.Close()
 	}
 	if err := store.start(startup, config.Target.Database); err != nil {
 		return err
 	}
 	defer store.close()
 	configureFingerprintRunner(store)
-	if store.rankingSummary {
-		store.group.Add(1)
-		go store.scheduleRanking()
-	}
+	store.startRankingWorker()
 	if err := store.bootstrapWorkspacePassword(dir); err != nil {
 		return err
 	}
@@ -198,7 +216,6 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	store.priceWake = make(chan struct{}, 1)
 	store.group.Add(1)
 	go store.schedulePrices()
 	handler := newHandler(store, secure)
@@ -319,12 +336,15 @@ func (d *relayDrain) shutdown(server *http.Server, interrupt context.CancelCause
 }
 
 func (s *store) openRankingPool(ctx context.Context, config mysqlSettings) (*sql.DB, error) {
-	pool, err := config.openPool(true, true)
+	return s.rankingPool(ctx, config, connectionPolicy{Interpolate: true, BulkCompress: "ranking", RankingOpen: 4, RankingIdle: 2})
+}
+
+func (s *store) rankingPool(ctx context.Context, config mysqlSettings, p connectionPolicy) (*sql.DB, error) {
+	pool, err := config.newPool(true, p.BulkCompress != "off", p.Interpolate)
 	if err != nil {
 		return nil, err
 	}
-	pool.SetMaxIdleConns(2)
-	pool.SetMaxOpenConns(4)
+	p.tune(pool, p.RankingOpen, p.RankingIdle)
 	conn, err := pool.Conn(ctx)
 	if err == nil {
 		probe := &store{conn: conn, cipher: s.cipher}

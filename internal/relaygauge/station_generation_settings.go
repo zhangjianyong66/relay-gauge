@@ -21,7 +21,7 @@ func (s *store) saveStationGenerationURL(stationID int64, rawURL string) (string
 			return "", validationError("生成 API 地址格式无效，请使用不含认证信息、查询参数或片段的 HTTPS 地址。")
 		}
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var connectionID int64
 		err := tx.QueryRowContext(ctx, "SELECT id FROM relay_connections WHERE station_id = ? FOR UPDATE", stationID).Scan(&connectionID)
 		if errors.Is(err, sql.ErrNoRows) {

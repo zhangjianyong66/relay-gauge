@@ -31,35 +31,6 @@ type estimateBasis struct {
 	Original        *string `json:"original,omitempty"`
 	Warning         string  `json:"warning,omitempty"`
 	CalculatedAt    string  `json:"calculated_at,omitempty"`
-	Difference      string  `json:"difference,omitempty"`
-	Percent         string  `json:"percent,omitempty"`
-	CheckQuote      bool    `json:"check_quote,omitempty"`
-}
-
-func (b *estimateBasis) compare(bill codexRequestBilling, currency string) {
-	if bill.Status != "matched" || (bill.Reason != nil && *bill.Reason != "") {
-		return
-	}
-	if bill.Amount == nil || bill.Currency == nil || currency == "" || !strings.EqualFold(*bill.Currency, currency) || b.Amount == nil {
-		return
-	}
-	a, ok := new(big.Rat).SetString(*bill.Amount)
-	if !ok || a.Sign() < 0 {
-		return
-	}
-	e, ok := new(big.Rat).SetString(*b.Amount)
-	if !ok || e.Sign() < 0 {
-		return
-	}
-	diff := new(big.Rat).Sub(e, a)
-	b.Difference = formatRequestCost(diff)
-	if a.Sign() == 0 {
-		return
-	}
-	percent := new(big.Rat).Quo(diff, a)
-	percent.Mul(percent, big.NewRat(100, 1))
-	b.Percent = percent.FloatString(2)
-	b.CheckQuote = percent.Abs(percent).Cmp(big.NewRat(5, 1)) > 0 && diff.Abs(diff).Cmp(big.NewRat(1, 100000)) > 0
 }
 
 type estimateBatch []any
@@ -80,6 +51,17 @@ func (batch estimateBatch) save(ctx context.Context, tx *sql.Tx) error {
 		strings.TrimSuffix(strings.Repeat("(?,?,UTC_TIMESTAMP(6)),", len(batch)/2), ",")+
 		` ON DUPLICATE KEY UPDATE request_id=VALUES(request_id)`, batch...)
 	return err
+}
+
+func (s *store) saveRankingBackfill(ctx context.Context, tx *sql.Tx, batch estimateBatch) error {
+	if err := batch.save(ctx, tx); err != nil || !s.rankingSummary {
+		return err
+	}
+	ids := make([]any, 0, len(batch)/2)
+	for i := 0; i < len(batch); i += 2 {
+		ids = append(ids, batch[i])
+	}
+	return s.queueRanking(ctx, tx, ids...)
 }
 
 // Only activated versions can supply historical cache prices. The current
@@ -121,7 +103,7 @@ func estimatePrices(ctx context.Context, tx *sql.Tx) (map[[2]string]priceRate, e
 }
 
 // Caller holds the shared price scheduler lock. Keep legacy estimates intact.
-func backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
+func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.model,COALESCE(f.price_version,''),f.group_multiplier,f.estimate_amount,
  d.input_tokens,d.output_tokens,d.cached_tokens,COALESCE(u.cached_status,''),COALESCE(u.input_status,''),
  f.standard_amount,f.currency,f.input_price_per_million,f.output_price_per_million
@@ -176,7 +158,7 @@ func backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 0, err
 		}
 	}
-	return len(items), batch.save(ctx, tx)
+	return len(items), s.saveRankingBackfill(ctx, tx, batch)
 }
 func samePrice(raw *string, value string) bool {
 	if raw == nil {

@@ -66,7 +66,7 @@ func (s *store) saveNotificationSubscription(channel string, sub notificationSub
 	if err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if channel == "feishu" {
 			if err := prepareFeishuSubscription(ctx, tx, sub.Enabled); err != nil {
 				return err
@@ -76,6 +76,10 @@ func (s *store) saveNotificationSubscription(channel string, sub notificationSub
 			ON DUPLICATE KEY UPDATE enabled=?, events_json=?`, channel, sub.Enabled, events, sub.Enabled, events)
 		return err
 	})
+	if err == nil && channel == "feishu" {
+		signalBackground(s.feishuWake)
+	}
+	return err
 }
 
 func (h *benchmarkHandler) notificationSettings(w http.ResponseWriter, data map[string]json.RawMessage) {

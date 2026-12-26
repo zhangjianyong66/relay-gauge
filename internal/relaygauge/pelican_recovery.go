@@ -51,7 +51,7 @@ func (s *store) restartPelicanRecovery(target detectionTarget) error {
 	if err := validateGPTModel(target.Model); err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
@@ -67,6 +67,10 @@ func (s *store) restartPelicanRecovery(target detectionTarget) error {
 		}
 		return err
 	})
+	if err == nil {
+		signalBackground(s.autoWake)
+	}
+	return err
 }
 
 func reviewPelicanRecovery(ctx context.Context, tx *sql.Tx, target detectionTarget, runID int64, judgment string) error {

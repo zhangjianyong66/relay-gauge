@@ -9,7 +9,7 @@
 - docs/pelican-acceptance.md — 复核按组合自动检测、评审、质量选路与恢复的 26 项验收证据及外部送达边界。
 - docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。
 - docs/browser-extension-import-acceptance-report.md — 查看 ECS2 隔离工作台实测结果、官网 Key 清理记录和未完成事项。
-- docs/request-billing.md — 核对官方价格同步、调价确认、历史补算、全站单笔费用记录、账单适配器接口、匹配条件与实施验收场景。
+- docs/request-billing.md — 核对官方价格、历史补算、全渠道估算、独立核价与排名口径。
 - docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
 - .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
 - .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及模型指纹旁证的实现边界。
@@ -26,13 +26,13 @@
 - docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
 - docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
-- docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。
+- docs/billing-upgrade.md — 仅估算安全版本的留存、逐节点部署与回滚。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
 - docs/issue-check.md — 核对父子工单清单、关单前后联合检查、独立合并后 CI 验收，以及批量交付的预览、授权与中断恢复。
 - docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
 - .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
 - .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。
 - .trellis/research/new-api-request-cost.md — 核对 New API 模型响应、消费日志与单笔请求记账金额的关系。
-- .trellis/research/sub2api-request-cost.md — 核对 Sub2API 请求编号、用户逐笔用量接口及浏览器授权查账方案。
+- .trellis/research/sub2api-request-cost.md — 核对 Sub2API 请求编号、用户逐笔用量接口及已取消的浏览器授权查账方案。
 - .trellis/research/github-existing-projects.md — 对照 GitHub 现有项目对中转站导入、检测、路由、倍率和 Codex 接入的覆盖情况。
 - .trellis/research/go-native-proxy-library-evaluation.md — 判断首期 Go 原生代理协议方案、HTTP transport 适配与依赖许可证边界。

@@ -11,10 +11,9 @@ import (
 )
 
 const (
-	codexRequestOwnerSQL = "IS_USED_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), LEFT(SHA2(r.id, 256), 40)))"
-	codexRunningOwnerSQL = "r.status = 'running' AND r.finished_at IS NULL AND " + codexRequestOwnerSQL
-	codexTrendMinutes    = 60
-	codexNodeScopeSQL    = "CAST(d.node AS BINARY) = CAST(? AS BINARY)"
+	codexTrendMinutes = 60
+	codexMetricJoins  = ` FROM codex_relay_requests r LEFT JOIN codex_relay_request_stations s ON s.request_id=r.id` + codexRequestDetailsJoin
+	codexNodeScopeSQL = "EXISTS (SELECT 1 FROM codex_relay_request_nodes n WHERE n.request_id=r.id AND n.node_id=?)"
 )
 
 type codexOverview struct {
@@ -39,47 +38,37 @@ func (s *store) codexOverview(ctx context.Context, node string, now time.Time) (
 
 func (s *store) codexOverviewWithRecent(ctx context.Context, node string, now time.Time, limit int, failuresOnly bool) (codexOverview, error) {
 	ctx = dbtraffic.Overview.Context(ctx)
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexOverview, error) {
+		return queryCodexOverviewWithRecent(ctx, conn, node, now, limit, failuresOnly)
+	})
+}
+
+func queryCodexOverviewWithRecent(ctx context.Context, conn *sql.Conn, node string, now time.Time, limit int, failuresOnly bool) (codexOverview, error) {
 	// Dashboard reads use a pooled connection so a full history count does not
 	// block the worker's connection or risk its named locks on timeout.
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexOverview{}, err
 	}
 	defer tx.Rollback()
 
 	asOf := now.UTC().Truncate(time.Microsecond)
-	result := codexOverview{AsOf: asOf, TPM: "0", Trend: make([]codexOverviewMinute, codexTrendMinutes)}
-	totalSQL := "SELECT COUNT(*) FROM codex_relay_requests r"
-	activeSQL := totalSQL
+	result := codexOverview{AsOf: asOf, TPM: "0"}
+	totalSQL := "SELECT COUNT(*) FROM codex_relay_requests r WHERE " + codexTerminalSQL
 	var scopeArgs []any
 	if node != "" {
-		totalSQL += codexRequestDetailsJoin + " WHERE " + codexNodeScopeSQL
-		activeSQL += codexRequestDetailsJoin
+		totalSQL += " AND " + codexNodeScopeSQL
 		scopeArgs = []any{node}
-	}
-	// Check the live locks before scanning request history.
-	activeSQL += " WHERE " + codexRunningOwnerSQL + " IS NOT NULL"
-	if node != "" {
-		activeSQL += " AND " + codexNodeScopeSQL
-	}
-	if err := tx.QueryRowContext(ctx, activeSQL, append([]any{codexRequestLockPrefix}, scopeArgs...)...).Scan(&result.Active); err != nil {
-		return codexOverview{}, err
 	}
 	if err := tx.QueryRowContext(ctx, totalSQL, scopeArgs...).Scan(&result.Total); err != nil {
 		return codexOverview{}, err
 	}
 
-	start := asOf.Truncate(time.Minute).Add(-(codexTrendMinutes - 1) * time.Minute)
-	for i := range result.Trend {
-		result.Trend[i] = codexOverviewMinute{Minute: start.Add(time.Duration(i) * time.Minute), TPM: "0"}
-	}
-	if err := readCodexTrend(ctx, tx, &result, node, start, asOf); err != nil {
+	if err := readCodexTrend(ctx, tx, &result, node); err != nil {
 		return codexOverview{}, err
 	}
 
-	conditions := make([]string, 0, 2)
+	conditions := []string{codexTerminalSQL}
 	var recentArgs []any
 	if node != "" {
 		conditions = append(conditions, codexNodeScopeSQL)
@@ -100,7 +89,14 @@ func (s *store) codexOverviewWithRecent(ctx context.Context, node string, now ti
 	return result, tx.Commit()
 }
 
-func readCodexTrend(ctx context.Context, tx *sql.Tx, result *codexOverview, node string, start, now time.Time) error {
+func readCodexTrend(ctx context.Context, tx codexRequestQueryer, result *codexOverview, node string) error {
+	now := result.AsOf
+	result.Trend = make([]codexOverviewMinute, codexTrendMinutes)
+	start := now.Truncate(time.Minute).Add(-(codexTrendMinutes - 1) * time.Minute)
+	for i := range result.Trend {
+		result.Trend[i] = codexOverviewMinute{Minute: start.Add(time.Duration(i) * time.Minute), TPM: "0"}
+	}
+
 	recent := now.Add(-time.Minute)
 	query := `SELECT TIMESTAMPDIFF(MINUTE, ?, r.finished_at) AS bucket,
 		COUNT(*), COALESCE(SUM(d.total_tokens), 0),
@@ -143,9 +139,13 @@ type codexMinuteRequestPage struct {
 }
 
 func (s *store) codexMinuteRequestsPage(ctx context.Context, node string, minute, asOf time.Time, sortByTokens bool, page, pageSize, offset int) (codexMinuteRequestPage, error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexMinuteRequestPage, error) {
+		return queryCodexMinuteRequestsPage(ctx, conn, node, minute, asOf, sortByTokens, page, pageSize, offset)
+	})
+}
+
+func queryCodexMinuteRequestsPage(ctx context.Context, conn *sql.Conn, node string, minute, asOf time.Time, sortByTokens bool, page, pageSize, offset int) (codexMinuteRequestPage, error) {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexMinuteRequestPage{}, err
 	}
@@ -178,8 +178,12 @@ func (s *store) codexMinuteRequestsPage(ctx context.Context, node string, minute
 }
 
 func (s *store) codexMinuteRequests(ctx context.Context, node string, minute, asOf time.Time, sortByTokens bool) ([]codexRelayRequestView, error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
-	defer cancel()
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) ([]codexRelayRequestView, error) {
+		return queryCodexMinuteRequests(ctx, conn, node, minute, asOf, sortByTokens)
+	})
+}
+
+func queryCodexMinuteRequests(ctx context.Context, conn *sql.Conn, node string, minute, asOf time.Time, sortByTokens bool) ([]codexRelayRequestView, error) {
 	query := " WHERE r.status = 'success' AND r.finished_at >= ? AND r.finished_at < ?"
 	args := []any{minute, minute.Add(time.Minute)}
 	if !asOf.IsZero() {
@@ -194,5 +198,75 @@ func (s *store) codexMinuteRequests(ctx context.Context, node string, minute, as
 	if sortByTokens {
 		query += "d.total_tokens DESC, "
 	}
-	return queryCodexRequests(ctx, s.db, query+"r.finished_at DESC, r.id DESC", args...)
+	return queryCodexRequests(ctx, conn, query+"r.finished_at DESC, r.id DESC", args...)
+}
+
+type codexLiveTrend struct {
+	AsOf  time.Time             `json:"as_of"`
+	Trend []codexOverviewMinute `json:"trend"`
+}
+
+func (s *store) codexLiveTrend(ctx context.Context, now time.Time) (codexLiveTrend, error) {
+	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexLiveTrend, error) {
+		return queryCodexLiveTrend(ctx, conn, now, s.nodeID)
+	})
+}
+
+func queryCodexLiveTrend(ctx context.Context, conn *sql.Conn, now time.Time, node string) (codexLiveTrend, error) {
+	result := codexOverview{AsOf: now}
+	err := readCodexTrend(ctx, conn, &result, node)
+	return codexLiveTrend{AsOf: now, Trend: result.Trend}, err
+}
+
+type codexLiveSummary struct {
+	AsOf      time.Time   `json:"as_of"`
+	RPM       int64       `json:"rpm"`
+	TPM       json.Number `json:"tpm"`
+	CacheRate *float64    `json:"cache_rate"`
+	Output    struct {
+		Samples int64    `json:"samples"`
+		Average *float64 `json:"average_tps"`
+	} `json:"output_tps"`
+	Duration struct {
+		Samples int64    `json:"samples"`
+		Average *float64 `json:"average_ms"`
+	} `json:"duration"`
+}
+
+// One bounded scan and one statement snapshot for all completed-request cards.
+// Speed includes non-successful completions with usable output and duration.
+func (s *store) codexLiveSummary(ctx context.Context, minutes int, now time.Time) (codexLiveSummary, error) {
+	ctx = dbtraffic.Overview.Context(ctx)
+	return pooledRead(ctx, s, smallRead, func(ctx context.Context, conn *sql.Conn) (codexLiveSummary, error) {
+		return queryCodexLiveSummary(ctx, conn, minutes, now, s.nodeID)
+	})
+}
+
+func queryCodexLiveSummary(ctx context.Context, conn *sql.Conn, minutes int, now time.Time, node string) (codexLiveSummary, error) {
+	const query = `WITH recent AS (
+		SELECT r.finished_at, r.status='success' AS ok, ` + codexRequestDuration + ` AS elapsed,
+			d.total_tokens,d.output_tokens,d.input_tokens,d.cached_tokens,
+			` + codexCacheInputStatus + ` AS input_status, ` + codexCacheCachedStatus + ` AS cached_status
+		FROM codex_relay_requests r` + codexRequestDetailsJoin + codexCacheUsageJoin + `
+		WHERE ` + codexTerminalSQL + ` AND r.finished_at BETWEEN ? AND ? AND ` + codexNodeScopeSQL + `
+	), samples AS (
+		SELECT recent.*, ok AND finished_at>=? AS rolling,
+			ok AND finished_at>=? AND ` + codexCacheSample + ` AS hit_sample,
+			finished_at>=? AND output_tokens>=0 AND elapsed>0 AS speed_sample,
+			ok AND finished_at>=? AND elapsed IS NOT NULL AS duration_sample
+		FROM recent
+	) SELECT COUNT(IF(rolling,1,NULL)), COALESCE(SUM(IF(rolling,total_tokens,NULL)),0),
+		COALESCE(SUM(IF(hit_sample AND cached_status='valid',cached_tokens,0)),0),
+		COALESCE(SUM(IF(hit_sample,input_tokens,0)),0),
+		COUNT(IF(speed_sample,1,NULL)), SUM(IF(speed_sample,output_tokens,NULL))*1000000e0 / NULLIF(SUM(IF(speed_sample,elapsed,NULL)),0),
+		COUNT(IF(duration_sample,1,NULL)), AVG(IF(duration_sample,elapsed,NULL))/1000e0 FROM samples`
+	result := codexLiveSummary{AsOf: now}
+	cacheStart := now.Add(-15 * time.Minute)
+	start := now.Add(-time.Duration(minutes) * time.Minute)
+	var hits, input json.Number
+	err := conn.QueryRowContext(ctx, query, now.Add(-time.Duration(max(minutes, 15))*time.Minute), now, node,
+		now.Add(-time.Minute), cacheStart, start, start).Scan(&result.RPM, &result.TPM, &hits, &input,
+		&result.Output.Samples, &result.Output.Average, &result.Duration.Samples, &result.Duration.Average)
+	result.CacheRate = cacheRate(hits, input)
+	return result, err
 }

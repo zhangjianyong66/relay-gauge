@@ -2,7 +2,6 @@
 
 const byId = (id) => document.getElementById(id);
 const historyList = byId("history");
-const groupDirectory = byId("detection-groups");
 const rankingPeriod = byId("history-ranking-period");
 const rankingModel = byId("history-ranking-model");
 const rankingRetry = byId("history-ranking-retry");
@@ -56,13 +55,17 @@ let openWorkspaceGroupRequests;
 let hasLoaded = false;
 let historyRowNumber = 0;
 let rankingQuery;
-let rankingController;
+let rankingController, rankingRound;
 let rankingRead;
 let rankingTimer;
 let rankingGroups = null;
 let rankingModels = [];
 let rankingFrom;
 let rankingPage = 1;
+let rankingTotal;
+let rankingSnapshot;
+let rankingCompleted;
+let serverRankings = true;
 let rankingVisibleCount = 0;
 const historyGroupPage = new Map();
 let shownRankingModels = [];
@@ -71,7 +74,12 @@ let groupDetectionFilter = null;
 let pollTimer;
 let workspaceDataPage = "overview";
 let stateReadPromise;
-let stateRefreshQueued = false;
+let statePage, stateController, workbenchEvents, eventTimer;
+let configVersion, workVersions, historyVersion = 0;
+let summaryKey, summaryRequest, detailRequest;
+let resumeGroups = false;
+let groupConclusions = new Map();
+let workFilter = { failed: [], models: [], archived: [] };
 let stateRequestNumber = 0;
 let refreshCodexRelayView;
 let relaySyncTimer;
@@ -90,13 +98,14 @@ function element(tagName, className, content) {
   return node;
 }
 
-async function request(path, data, { signal, method = "POST" } = {}) {
+async function request(path, data, { signal, method = "POST", refresh = false } = {}) {
   const options = data === undefined ? {} : {
     method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   };
   if (signal) options.signal = signal;
+  if (refresh) options.headers = { ...options.headers, "Cache-Control": "no-cache" };
   const response = await fetch(path, options);
   if (response.status === 401) {
     const target = window.location.hash;
@@ -380,14 +389,20 @@ function scheduleRelaySyncRead(state) {
 }
 
 function setWorkspaceDataPage(page) {
+  const leftGroups = workspaceDataPage === "groups" && page !== "groups";
+  if (leftGroups) {
+    linkedGroupKey = undefined;
+    pauseWorkbench();
+  }
   workspaceDataPage = page;
+  if (leftGroups) window.relaygaugeBellUpdate?.();
   if (page === "stations") {
     renderStationList();
     void window.relaygaugeDetectExtension?.();
   }
   window.clearTimeout(pollTimer);
   if (page === "overview" || page === "stations" || page === "groups") {
-    if (document.visibilityState !== "hidden" && (hasLoaded || !stateReadPromise)) void loadState();
+    if (document.visibilityState !== "hidden") void loadState();
   }
   if (page === "stations" || relaySyncHasActiveWork(relaySyncState)) {
     if (document.visibilityState !== "hidden") void readRelaySync();
@@ -767,21 +782,81 @@ function createHistoryRow() {
 }
 
 function enableHistoryPaging(row) {
-  row.more.addEventListener("click", () => {
-    const firstNew = row.runs[row.limit];
-    if (!firstNew) return;
-    row.limit += historyPageSize;
+  row.more.addEventListener("click", async () => {
+    const index = row.limit;
+    if (row.runs.length <= index && row.cursor) await readHistory(row, { more: true });
+    if (!row.expanded || !watchingGroups() || row.runs.length <= index) return;
+    row.limit = index + historyPageSize;
     renderHistoryCards(row);
-    const card = row.cards.get(firstNew.id).node;
+    const card = row.cards.get(row.runs[index].id).node;
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "nearest", inline: "start" });
   });
   row.collapse.addEventListener("click", () => {
     row.limit = historyPageSize;
-    renderHistoryCards(row);
+    if (row.anchor) {
+      row.cards.clear();
+      row.track.replaceChildren();
+      row.anchor = undefined;
+      void readHistory(row);
+    } else renderHistoryCards(row);
     row.track.scrollLeft = 0;
     row.more.focus({ preventScroll: true });
   });
+}
+
+function cancelHistory(row) {
+  if (!row?.read) return;
+  row.read.controller.abort();
+  row.read = undefined;
+  row.more.disabled = false;
+}
+
+function readHistory(row, { more = false, retry = true, refresh = false } = {}) {
+  const key = `${historyVersion}:${row.anchor || ""}`;
+  if (row.read?.key === key) return row.read.promise;
+  cancelHistory(row);
+  if (!more && row.loaded === key) return;
+  const read = { key, controller: new AbortController() };
+  row.read = read;
+  row.more.disabled = true;
+  const group = row.details.group_id;
+  const path = `/api/workbench/history?group_id=${group}`;
+  const { signal } = read.controller;
+  read.promise = (async () => {
+    try {
+      let cursor = more ? row.cursor : "";
+      const items = more ? [...row.history] : [];
+      // Refresh only the portion already displayed; never splice two revisions.
+      const count = more ? items.length + 1 : row.limit;
+      do {
+        const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : row.anchor ? `&anchor=${row.anchor}` : "";
+        const page = await request(path + suffix, undefined, { signal, refresh });
+        if (signal?.aborted || row.read !== read) return;
+        items.push(...page.runs);
+        cursor = page.cursor;
+      } while (cursor && items.length < count);
+      row.history = items;
+      row.cursor = cursor;
+      row.loaded = key;
+      renderHistoryRow(row, row.details, row.configured);
+      if (row.expanded) renderHistoryCards(row);
+    } catch (error) {
+      if (signal.aborted || row.read !== read) return;
+      if (error.status === 409 && retry) {
+        showGenerationFeedback(row, "作品历史已变化，正在重新加载。请重新选择更早记录。");
+        row.loaded = row.read = undefined;
+        return readHistory(row, { retry: false });
+      }
+      showGenerationFeedback(row, `读取作品失败。${error.message} 请刷新分组。`, true);
+    } finally {
+      if (row.read === read) {
+        row.read = undefined;
+        row.more.disabled = false;
+      }
+    }
+  })();
+  return read.promise;
 }
 
 function renderHistoryCards(row) {
@@ -810,9 +885,10 @@ function renderHistoryCards(row) {
     else row.track.insertBefore(card.node, cursor);
   }
   const remaining = row.runs.length - visible.length;
-  row.more.textContent = `显示更早记录（剩 ${remaining} 条）`;
-  row.more.hidden = remaining === 0;
-  row.collapse.hidden = visible.length <= historyPageSize;
+  row.more.textContent = "显示更早记录";
+  row.more.hidden = !row.cursor && remaining === 0;
+  row.collapse.hidden = !row.anchor && visible.length <= historyPageSize;
+  row.collapse.textContent = row.anchor ? "返回最近作品" : "收起较早记录";
   row.actions.hidden = row.more.hidden && row.collapse.hidden;
   row.track.hidden = visible.length === 0;
   row.empty.hidden = visible.length > 0;
@@ -858,7 +934,7 @@ function renderGenerationControls(row) {
   row.generate.disabled = Boolean(locked || !valid);
   row.generate.textContent = row.busy ? (pending?.run?.status === "submitting" ? "正在提交…" : "任务进行中…") : "生成";
   row.generate.setAttribute("aria-label", `生成动画 · ${title}`);
-  const hasWork = row.runs.some((run) => run.model === model && run.status === "success");
+  const hasWork = detectionConclusions.has(historyRowKey(station_id, group_id, model)) || row.runs.some((run) => run.model === model && run.status === "success");
   row.workEmpty.hidden = !editable || !valid || hasWork || !row.runs.length;
   const conclusion = detectionConclusions.get(historyRowKey(station_id, group_id, model));
   row.conclusion.textContent = conclusion ? detectionConclusionLabel(conclusion) : "";
@@ -876,7 +952,7 @@ async function saveGenerationDefault(row) {
     row.configured.default_generation_model = saved.default_generation_model;
     row.selection = undefined;
     showGenerationFeedback(row, "已保存分组默认模型。");
-    await loadState();
+    if (watchingGroups()) await loadState({ changed: true });
   } catch (error) {
     showGenerationFeedback(row, error.message, true);
   } finally {
@@ -921,7 +997,7 @@ async function submitGeneration(row, model = row.target.model) {
     renderHistory();
     if (row.node.isConnected && row.target) showGenerationFeedback(row, error.message, true);
     else showActionMessage(error.message, true);
-    await loadState();
+    if (watchingGroups()) await loadState({ changed: true });
     if (!row.node.isConnected || !row.target || row.relayUnavailable) showActionMessage(error.message, true);
     return;
   }
@@ -936,7 +1012,7 @@ async function submitGeneration(row, model = row.target.model) {
   pending.refreshFrom = stateRequestNumber + 1;
   renderHistory();
   if (row.node.isConnected && row.target) showGenerationFeedback(row, "已提交生成任务。");
-  await loadState();
+  if (watchingGroups()) await loadState({ changed: true });
 }
 
 function compareHistoryGroups(left, right) {
@@ -1060,22 +1136,29 @@ function createHistoryGroup() {
       row.selection = groupDetectionModel;
       renderGenerationControls(row);
     }
-    if (!models.hidden && group.recentWork) {
-      row.limit = Math.max(row.limit, row.runs.findIndex((run) => run.id === group.recentWork.id) + 1);
+    if (models.hidden) {
+      row.limit = historyPageSize;
+      if (row.anchor) {
+        row.anchor = row.loaded = row.cursor = undefined;
+        row.history = [];
+        renderHistoryRow(row, row.details, row.configured);
+      }
     }
     renderGroupExpansion(group);
   });
   return group;
 }
 
-function renderGroupExpansion(group) {
+function renderGroupExpansion(group, refresh = false) {
   const expanded = !group.models.hidden;
   group.toggle.setAttribute("aria-expanded", String(expanded));
   group.toggle.title = expanded ? "收起历史" : "展开历史";
   group.toggle.setAttribute("aria-label", `${group.toggle.title} · ${group.station.textContent} · ${group.name.textContent}`);
   const row = group.row;
   if (!row) return;
-  if (!expanded) {
+  row.expanded = expanded;
+  if (!expanded || group.node.hidden) {
+    cancelHistory(row);
     row.closeOptions();
     // Unmount sandboxed previews while the group is collapsed.
     if (row.cards.size) {
@@ -1084,12 +1167,13 @@ function renderGroupExpansion(group) {
     }
     return;
   }
+  if (watchingGroups()) void readHistory(row, { refresh });
   renderHistoryCards(row);
 }
 
 function renderRankingModelOptions(configuredGroups) {
   const selected = rankingModel.value || "";
-  const modelNames = new Set([selected, ...rankingModels]);
+  const modelNames = new Set([selected, ...rankingModels, ...workFilter.models]);
   for (const { model, models } of configuredGroups.values()) {
     modelNames.add(model);
     for (const candidate of gptCandidates(models)) modelNames.add(candidate);
@@ -1110,29 +1194,53 @@ function showRankingStatus(message, failed = false) {
   rankingRetry.hidden = !failed;
 }
 
+function cancelPageWorks() {
+  detailRequest?.abort();
+  for (const { row } of historyGroups.values()) cancelHistory(row);
+  summaryRequest?.abort();
+  summaryRequest = undefined;
+}
+
 function invalidateGroupRankings() {
   window.clearTimeout(rankingTimer);
   showRankingStatus("");
   rankingController?.abort();
   rankingController = undefined;
+  rankingCompleted = undefined;
   rankingRead = undefined;
   rankingGroups = null;
   rankingModels = [];
   rankingFrom = undefined;
+  rankingTotal = undefined;
+  rankingSnapshot = undefined;
 }
 
-function loadGroupRankings() {
+function loadGroupRankings({ page, locate, refresh = false, size = rankingPageSize } = {}) {
+  if (!watchingGroups()) return Promise.resolve(false);
   const period = encodeURIComponent(rankingPeriod.value || "7d");
   const model = rankingModel.value ? `&model=${encodeURIComponent(rankingModel.value)}` : "";
   const excludeFailed = rankingExcludeFailed.checked ? "&exclude_failed=true" : "";
-  const query = `period=${period}${model}${excludeFailed}`;
-  if (rankingQuery === query && rankingRead) return rankingRead;
-  rankingController?.abort();
-  const controller = new AbortController();
-  rankingController = controller;
+  const selection = groupDetectionFilter ? `&group_ids=${[...groupDetectionFilter].map(key => JSON.parse(key)[1]).join(",")}` : "";
+  const query = `period=${period}${model}${excludeFailed}${selection}`;
   const filtersChanged = rankingQuery !== query;
+  const requestedPage = filtersChanged ? 1 : page ?? rankingPage;
+  let path = `${query}&page=${requestedPage}&page_size=${size}`;
+  if (page && rankingSnapshot && !filtersChanged && !refresh) path += `&snapshot=${encodeURIComponent(rankingSnapshot)}`;
+  if (locate) path += `&locate_group=${encodeURIComponent(locate)}`;
+  if (!refresh && rankingCompleted?.path === path) return Promise.resolve(true);
+  rankingCompleted = undefined;
+  if (rankingController?.path === path && (!refresh || rankingController.refresh)) return rankingRead;
+  rankingController?.abort();
+  const changingPage = serverRankings && (resumeGroups || filtersChanged || page !== undefined || locate !== undefined || rankingGroups === null);
+  if (changingPage) cancelPageWorks();
+  const controller = Object.assign(new AbortController(), { path, refresh, size, changingPage });
+  rankingController = controller;
+  rankingRound = stateRequestNumber;
   if (filtersChanged) {
     rankingPage = 1;
+    // Never fall back to a locally assembled page while replacing a server page.
+    if (rankingTotal !== undefined) rankingTotal = 0;
+    rankingSnapshot = undefined;
     rankingGroups = null;
     for (const group of historyGroups.values()) group.models.hidden = true;
   }
@@ -1145,11 +1253,20 @@ function loadGroupRankings() {
     }, 150);
   }
   if (filtersChanged && hasLoaded) renderHistory();
-  rankingRead = readGroupRankings(query, controller);
+  rankingRead = readGroupRankings(path, controller, requestedPage);
   return rankingRead;
 }
 
-let originalGroupSelections;
+let originalGroupSelections, linkedGroupKey;
+
+function selectRankingModel(model) {
+  // Assigning a value not yet in a native select silently clears it.
+  if (model && !shownRankingModels.includes(model)) {
+    rankingModel.append(new Option(model, model));
+    shownRankingModels.push(model);
+  }
+  rankingModel.value = model;
+}
 
 function setGroupDetectionScope({ model = "", targets, context = "", period } = {}) {
   if (!originalGroupSelections) {
@@ -1157,7 +1274,7 @@ function setGroupDetectionScope({ model = "", targets, context = "", period } = 
   }
   groupDetectionModel = model;
   groupDetectionFilter = targets ? new Set(targets.map(historyGroupKey)) : null;
-  rankingModel.value = model;
+  selectRankingModel(model);
   rankingExcludeFailed.checked = false;
   if (period) rankingPeriod.value = period;
   const note = byId("groups-detection-context");
@@ -1178,19 +1295,39 @@ function clearGroupDetectionScope() {
     }
     originalGroupSelections = undefined;
   }
-  return loadGroupRankings();
+  invalidateGroupRankings();
 }
 
 async function focusGroupDetectionTarget(target, focusModel = true) {
-  if (rankingRead) await rankingRead;
+  if (stateReadPromise) await stateReadPromise;
+  if (rankingRead && !await rankingRead) return false;
+  if (!watchingGroups()) return false;
   const key = historyGroupKey(target);
+  if (!historyGroupPage.has(key) && target.group_id) {
+    if (target.run_id && groupDetectionFilter && !groupDetectionFilter.has(key)) {
+      if (!await setGroupDetectionScope({ model: target.model, targets: [target], context: "正在定位通知中的作品。" })) return false;
+    } else {
+      // A filtered-out target has no page in the old snapshot. Locate it in
+      // the new scope directly, without mounting or reading page one first.
+      const hidden = target.run_id && rankingExcludeFailed.checked && workFilter.failed.includes(target.group_id);
+      if (hidden) rankingExcludeFailed.checked = false;
+      if (target.run_id) linkedGroupKey = key;
+      if ((rankingSnapshot || target.run_id) && !await loadGroupRankings({ locate: target.group_id })) return false;
+      if (target.run_id && rankingSnapshot && !historyGroupPage.has(key) && rankingExcludeFailed.checked) {
+        rankingExcludeFailed.checked = false;
+        if (!await loadGroupRankings({ locate: target.group_id })) return false;
+      }
+    }
+  }
+  if (!watchingGroups()) return false;
   const targetPage = historyGroupPage.get(key);
   if (targetPage && targetPage !== rankingPage) {
     rankingPage = targetPage;
     renderHistory();
   }
   const group = historyGroups.get(key);
-  if (!group || !group.row) {
+  if (!targetPage || !group || !group.row) {
+    if (target.run_id) showActionMessage("该通知对应的分组已不可用，请刷新分组。", true);
     const note = byId("groups-detection-context");
     if (group && !group.row) {
       note.textContent = "此分组暂时无法生成检测作品。";
@@ -1198,19 +1335,22 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
     }
     return false;
   }
-  if (group.node.hidden) {
-    group.node.hidden = false;
-    historyList.hidden = false;
-  }
   group.row.selection = target.model || group.row.selection;
   renderGenerationControls(group.row);
   group.models.hidden = false;
   group.toggle.setAttribute("aria-expanded", "true");
-  const revealID = target.run_id ?? group.recentWork?.id;
-  if (revealID) {
-    group.row.limit = Math.max(group.row.limit, group.row.runs.findIndex((run) => run.id === revealID) + 1);
+  if (target.run_id) {
+    const index = group.row.runs.findIndex(run => run.id === target.run_id);
+    if (index < 0) group.row.anchor = target.run_id;
+    group.row.limit = Math.max(historyPageSize, index + 1);
   }
   renderGroupExpansion(group);
+  await group.row.read?.promise;
+  if (!watchingGroups() || !group.row.expanded || historyGroups.get(key) !== group) return false;
+  if (target.run_id && !group.row.cards.has(target.run_id)) {
+    showActionMessage("暂时无法定位该测试，请刷新分组后重试。", true);
+    return false;
+  }
   group.node.scrollIntoView?.({ block: "center" });
   if (group.row.relayUnavailable) {
     const note = byId("groups-detection-context");
@@ -1218,6 +1358,7 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
     note.hidden = false;
   }
   requestAnimationFrame(() => {
+    if (!watchingGroups() || group.models.hidden || historyGroups.get(key) !== group) return;
     const card = group.row.cards.get(target.run_id);
     if (card) {
       card.node.scrollIntoView?.({ block: "nearest", inline: "center" });
@@ -1230,18 +1371,40 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
   return true;
 }
 
-async function readGroupRankings(query, controller) {
+async function readGroupRankings(query, controller, requestedPage) {
   try {
-    const result = await request(`/api/group-rankings?${query}`, undefined, { signal: controller.signal });
+    const result = await request(`/api/group-rankings?${query}`, undefined, { signal: controller.signal, refresh: controller.refresh });
     if (controller.signal.aborted) return;
+    controller.changingPage = false;
+    rankingSnapshot = result.snapshot;
+    serverRankings = Boolean(rankingSnapshot);
+    rankingTotal = rankingSnapshot ? result.total : undefined;
+    rankingPage = result.page ?? requestedPage;
     rankingGroups = result.groups ?? [];
     rankingModels = result.models ?? [];
     rankingFrom = result.from;
-    showRankingStatus("");
-    renderHistory();
+    showRankingStatus(result.as_of ? `更新于 ${dateLabel(result.as_of)}` : "");
+    if (rankingSnapshot) {
+      rankingCompleted = controller;
+      window.setTimeout(() => { if (rankingCompleted === controller) rankingCompleted = undefined; }, 0);
+      if (controller.size !== rankingPageSize) saveRankingSize(controller.size);
+      rankingRetry.textContent = "刷新排名";
+      rankingRetry.hidden = false;
+    }
+    renderHistory(controller.refresh);
+    return true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      const previous = rankingGroups === null ? "" : "当前显示上次结果。";
+      byId("history-page-size").value = String(rankingPageSize);
+      if (error.status === 409) {
+        controller.changingPage = false;
+        rankingGroups = [];
+        rankingPage = 1;
+        rankingSnapshot = undefined;
+        rankingTotal = 0;
+        renderHistory();
+      }
+      const previous = rankingGroups === null || error.status === 409 ? "" : "当前显示上次结果。";
       showRankingStatus(`读取分组倍率排名失败。${previous}${error.message}`, true);
     }
   } finally {
@@ -1249,26 +1412,62 @@ async function readGroupRankings(query, controller) {
       window.clearTimeout(rankingTimer);
       rankingController = undefined;
       rankingRead = undefined;
+      if ((rankingGroups === null || controller.changingPage) && watchingGroups()) renderHistory();
     }
   }
 }
 
-function allGroupModelsFailed(configured, works, failed) {
-  const candidates = new Set(gptCandidates(configured?.models));
-  if (configured?.model) candidates.add(configured.model);
-  for (const work of works) {
-    if (work.status === "success") candidates.add(work.model);
+function loadPageSummary(ids, refresh) {
+  if (!watchingGroups() || !workVersions || !ids.length || rankingController && rankingGroups === null) {
+    summaryRequest?.abort();
+    summaryRequest = undefined;
+    return;
   }
-  return candidates.size > 0 && [...candidates].every(failed);
+  const model = rankingModel.value ? `&model=${encodeURIComponent(rankingModel.value)}` : "";
+  const path = `/api/workbench/summary?groups=${ids.join(",")}${model}`;
+  const key = `${historyVersion}:${path}`;
+  if (summaryRequest?.key === key) return;
+  summaryRequest?.abort();
+  summaryRequest = undefined;
+  if (summaryKey === key) return;
+  const controller = new AbortController();
+  controller.key = key;
+  summaryRequest = controller;
+  request(path, undefined, { signal: controller.signal, refresh }).then(data => {
+    if (controller.signal.aborted) return;
+    summaryKey = key;
+    runs = [...workVersions.runs, ...data.runs].sort(compareRunsNewestFirst);
+    groupConclusions = new Map((data.groups || []).map(item => [item.group_id, item]));
+    detectionConclusions = new Map((data.detection_conclusions || []).map(item => [historyRowKey(item.station_id, item.group_id, item.model), item]));
+    renderHistory();
+    byId("history-updated").textContent = `更新于 ${dateLabel(Date.now())}`;
+  }).catch(error => {
+    if (!controller.signal.aborted) showActionMessage(`读取作品摘要失败。${error.message} 请刷新分组。`, true);
+  }).finally(() => {
+    if (summaryRequest === controller) summaryRequest = undefined;
+  });
 }
 
-function renderHistory() {
+function renderHistory(refresh = false) {
+  // Never synthesize a replacement page from configuration while the server
+  // is resolving membership. Keep mounted rows for scroll/focus restoration.
+  if (rankingController?.changingPage && rankingGroups !== null) return;
+  if (serverRankings && rankingQuery && rankingGroups === null) {
+    historyGroupPage.clear();
+    byId("history-count").textContent = "";
+    byId("history-placeholder").hidden = true;
+    historyList.hidden = byId("history-pagination").hidden = true;
+    return;
+  }
+  if (resumeGroups && watchingGroups()) return;
+  const paged = rankingTotal !== undefined;
   const configuredGroups = new Map();
   const websites = new Map();
   const directory = new Map((rankingGroups ?? []).map((group) => [historyGroupKey(group), { ...group, runs: [] }]));
+  // Configuration and work updates may enrich, but never repopulate, a server page.
   function groupFor(item) {
     const key = historyGroupKey(item);
-    if (!directory.has(key)) {
+    if (!paged && !directory.has(key)) {
       directory.set(key, { ...item, multiplier: null, source: rankingGroups ? "unknown" : undefined, runs: [] });
     }
     return directory.get(key);
@@ -1277,16 +1476,22 @@ function renderHistory() {
   for (const station of stations) {
     websites.set(station.id, stationWebsite(station.official_url));
     for (const group of stationGroups(station)) {
-      const details = groupFor({
+      const details = {
         station_id: station.id, group_id: group.id, station_name: station.name, group_name: group.name,
-      });
+      };
+      groupFor(details);
       configuredGroups.set(historyGroupKey(details), group);
     }
   }
-  for (const run of runs) groupFor(run).runs.push(run);
+  for (const archived of workFilter.archived) {
+    const group = groupFor(archived);
+    if (group) group.archived = true;
+  }
+  for (const run of runs) directory.get(historyGroupKey(run))?.runs.push(run);
   for (const { run, previousRuns } of pendingGenerations.values()) {
     if (!run) continue;
     const group = groupFor(run);
+    if (!group) continue;
     if (run.status === "submitting") {
       // A poll may see the new run before the POST returns its ID.
       group.runs = [run, ...previousRuns];
@@ -1296,42 +1501,48 @@ function renderHistory() {
   }
   for (const [key, group] of historyGroups) {
     if (directory.has(key)) continue;
+    cancelHistory(group.row);
     group.node.remove();
     setGroupPreview(group.latestFrame, null);
     historyGroups.delete(key);
   }
 
   // Keep the picker and visible works mounted across polls.
-  const groups = [...directory].filter(([, item]) => !configuredGroups.get(historyGroupKey(item))?.relay_unavailable)
+  const groups = paged ? directory :
+    [...directory].filter(([key]) => key === linkedGroupKey || groupDetectionFilter?.has(key) || !configuredGroups.get(key)?.relay_unavailable)
     .sort(([, left], [, right]) => compareHistoryGroups(left, right));
   historyGroupPage.clear();
-  for (const group of historyGroups.values()) group.node.hidden = true;
+  for (const [key, group] of historyGroups) {
+    group.node.hidden = true;
+    if (configuredGroups.get(key)?.relay_unavailable && key !== linkedGroupKey && !groupDetectionFilter?.has(key)) cancelHistory(group.row);
+  }
   let cursor = historyList.firstElementChild;
+  const visibleGroups = [];
+  const failed = new Set(workFilter.failed);
   let visibleCount = 0;
   const firstVisible = (rankingPage - 1) * rankingPageSize;
+  if (paged) visibleCount = firstVisible;
   const lastVisible = rankingPage * rankingPageSize;
   for (const [key, details] of groups) {
     const configured = configuredGroups.get(key);
-    const matchingRun = details.runs.some(run => !model || model === run.model);
-    const inScope = configured || matchingRun || details.total !== undefined || (!model && !rankingExcludeFailed.checked);
-    // A historical request can keep a group eligible even when every current model failed.
-    const failed = candidate => detectionConclusions.get(historyRowKey(details.station_id, details.group_id, candidate))?.judgment === "fail";
-    const hideFailed = rankingExcludeFailed.checked && (model ? failed(model) :
-      !details.total && allGroupModelsFailed(configured, details.runs, failed));
-    const eligible = inScope && !hideFailed && (!groupDetectionFilter || groupDetectionFilter.has(key));
+    const inScope = configured || details.archived || details.total !== undefined || (!model && !rankingExcludeFailed.checked);
+    const hideFailed = rankingExcludeFailed.checked && failed.has(details.group_id);
+    const eligible = paged || (inScope && !hideFailed && (!groupDetectionFilter || groupDetectionFilter.has(key)));
     if (eligible) historyGroupPage.set(key, Math.floor(visibleCount / rankingPageSize) + 1);
     const visible = eligible && visibleCount >= firstVisible && visibleCount < lastVisible;
     if (eligible) visibleCount++;
+    if (visible && details.group_id) visibleGroups.push(details.group_id);
     if (!visible && !historyGroups.has(key)) continue;
     const group = historyGroups.get(key) ?? createHistoryGroup();
     historyGroups.set(key, group);
     group.node.hidden = !visible;
     if (!visible && group.models.hidden && eligible) continue;
-    renderHistoryGroup(group, details, configured, model, websites.get(details.station_id) || "");
+    renderHistoryGroup(group, details, configured, model, websites.get(details.station_id) || "", refresh);
     if (group.node === cursor) cursor = cursor.nextElementSibling;
     else historyList.insertBefore(group.node, cursor);
   }
   renderRankingModelOptions(configuredGroups);
+  if (paged) visibleCount = rankingTotal;
   historyList.hidden = visibleCount === 0;
   const count = byId("history-count");
   if (count.textContent !== String(visibleCount)) count.textContent = String(visibleCount);
@@ -1343,9 +1554,11 @@ function renderHistory() {
   rankingVisibleCount = visibleCount;
   const pageCount = Math.max(1, Math.ceil(visibleCount / rankingPageSize));
   if (rankingPage > pageCount) {
+    if (paged) return void loadGroupRankings({ page: pageCount });
     rankingPage = pageCount;
     return renderHistory();
   }
+  loadPageSummary(visibleGroups, refresh);
   const pagination = byId("history-pagination");
   pagination.hidden = visibleCount === 0;
   byId("history-pagination-count").textContent = visibleCount ? `${(rankingPage - 1) * rankingPageSize + 1}–${Math.min(rankingPage * rankingPageSize, visibleCount)} / 共 ${visibleCount} 条` : "共 0 条";
@@ -1382,15 +1595,16 @@ function renderHistory() {
   detectionView?.render();
 }
 
-function renderHistoryGroup(group, details, configured, model, website) {
+function renderHistoryGroup(group, details, configured, model, website, refresh) {
   renderStationName(group, details.station_name, website);
+  if (details.directory_only) details.total = undefined;
   group.name.textContent = runGroupName(details);
   group.unavailable.hidden = !configured?.relay_unavailable;
   group.unavailable.title = configured?.relay_unavailable ? "远端分组已下架或撤销访问权限，立即更新后可恢复" : "";
   const rankedMultiplier = parseMultiplier(details.multiplier);
   group.multiplier.textContent = rankedMultiplier === null ? "—" : `×${rankingNumberFormat.format(rankedMultiplier)}`;
   group.multiplier.title = rankedMultiplier === null ? "暂无有效样本" : `计算倍率 ${rankedMultiplier}×${details.ranking_cache_rate == null ? "" : ` · 缓存率 ${(details.ranking_cache_rate * 100).toFixed(1)}%`}`;
-  group.ranking.hidden = !details.source && details.declared_multiplier == null;
+  group.ranking.hidden = Boolean(details.directory_only) || (!details.source && details.declared_multiplier == null);
   group.source.textContent = rankedMultiplier === null && details.declared_multiplier != null ? "标称倍率 · 暂无有效样本" : rankedMultiplier === null ? "缺少报价" : `计算倍率 · 80% 基准${details.ranking_cache_rate == null ? "" : ` · 样本缓存率 ${formatRelayPercent(details.ranking_cache_rate)}`}`;
   if (group.declared) group.declared.remove();
   group.declared = element("span", "history-ranking-declared", details.declared_multiplier == null ? "标称倍率 —" : `标称倍率 ×${rankingNumberFormat.format(details.declared_multiplier)}`);
@@ -1425,37 +1639,30 @@ function renderHistoryGroup(group, details, configured, model, website) {
     if (value.textContent !== text) value.textContent = text;
   }
   group.cacheCoverage.textContent = details.total === undefined ? "" : `${details.cache_samples ?? 0} / ${details.total} 笔`;
-  if (!group.row && (configured || details.runs.length)) {
+  if (!group.row && (configured || details.archived || details.runs.length)) {
     group.row = createHistoryRow();
     group.models.append(group.row.node);
   }
   if (group.row) renderHistoryRow(group.row, details, configured);
 
   // The ranking scope affects the header, never the contents of the history track.
-  const passed = new Set();
-  let latestWork, latestConclusion, latestAttempt;
-  for (const run of details.runs) {
-    if (model && model !== run.model) continue;
-    const conclusion = detectionConclusions.get(historyRowKey(run.station_id, run.group_id, run.model));
-    if (conclusion?.judgment === "pass") passed.add(run.model);
-    latestAttempt ??= run;
-    if (!latestWork && run.status === "success" && (!conclusion || run.id === conclusion.latest_work_id)) {
-      latestWork = run;
-      latestConclusion = conclusion;
-    }
-  }
-  const visible = Boolean(latestAttempt || configured);
+  const passed = [...detectionConclusions.values()].filter(item => item.group_id === details.group_id && item.judgment === "pass");
+  const latestConclusion = groupConclusions.get(details.group_id);
+  const candidates = details.runs.filter(run => !model || model === run.model);
+  const latestAttempt = candidates[0];
+  const latestWork = candidates.find(run => run.status === "success");
+  const visible = Boolean(latestAttempt || configured || details.archived);
   group.toggle.disabled = !visible;
   if (!visible) group.models.hidden = true;
   group.detect.hidden = !configured || configured.legacy;
   group.detect.disabled = Boolean(configured?.relay_unavailable);
   group.detect.setAttribute("aria-label", `检测 · ${details.station_name} · ${runGroupName(details)}`);
   group.passed.hidden = Boolean(model) || !latestWork;
-  group.passed.textContent = `${passed.size} 个模型过关`;
-  group.judgment.textContent = latestWork ? detectionConclusionLabel(latestConclusion) : statusNames[latestAttempt?.status] || "未检测";
-  group.judgment.dataset.judgment = latestWork ? (latestConclusion?.pending ? "pending" : latestConclusion?.judgment || "pending") : "";
+  group.passed.textContent = `${passed.length} 个模型过关`;
+  group.judgment.textContent = latestConclusion || latestWork ? detectionConclusionLabel(latestConclusion) : statusNames[latestAttempt?.status] || "未检测";
+  group.judgment.dataset.judgment = latestConclusion || latestWork ? (latestConclusion?.pending ? "pending" : latestConclusion?.judgment || "pending") : "";
   renderLatestGroupWork(group, latestWork);
-  renderGroupExpansion(group);
+  renderGroupExpansion(group, refresh);
 }
 
 // Leave browser connections available for ranking refreshes and live events.
@@ -1534,9 +1741,12 @@ function renderHistoryRow(row, details, configured) {
   }
   row.relayUnavailable = Boolean(configured?.relay_unavailable);
   // Keep the cards already shown when newer entries arrive.
-  const lastVisible = details.runs.findLastIndex((run) => row.cards.has(run.id));
+  const pending = pendingGenerations.get(details.group_id);
+  const current = details.runs.filter(run => activeRunStatuses.has(run.status) || run === pending?.run);
+  const history = (row.history || []).filter(run => !current.some(item => item.id === run.id));
+  row.runs = pending?.run?.status === "submitting" ? [pending.run, ...pending.previousRuns] : [...current, ...history];
+  const lastVisible = row.runs.findLastIndex(run => row.cards.has(run.id));
   row.limit = Math.max(row.limit, lastVisible + 1);
-  row.runs = details.runs;
   renderGenerationControls(row);
 }
 
@@ -1553,10 +1763,19 @@ function detectionConclusionLabel(conclusion) {
 async function showRunDetails(run) {
   const dialog = byId("run-detail-dialog");
   const content = byId("run-detail-content");
-  const metrics = run.metrics || {};
-  try { run = await request(`/api/runs/${run.id}/details`, undefined, { method: "GET" }); }
-  catch { /* Render the current state snapshot if the detail read is temporarily unavailable. */ }
-  const detailMetrics = run.metrics || metrics;
+  detailRequest?.abort();
+  const controller = new AbortController();
+  detailRequest = controller;
+  try {
+    run = await request(`/api/runs/${run.id}/details`, undefined, { signal: controller.signal });
+    if (controller.signal.aborted) return;
+  } catch (error) {
+    if (!controller.signal.aborted) showActionMessage(`读取详情失败。${error.message}`, true);
+    return;
+  } finally {
+    if (detailRequest === controller) detailRequest = undefined;
+  }
+  const detailMetrics = run.metrics || {};
   const fields = [
     ["模型", run.model], ["站点", run.station_name], ["分组", runGroupName(run)],
     ["上游请求 ID", run.upstream_request_id || "未采集"],
@@ -1573,7 +1792,7 @@ async function showRunDetails(run) {
     ["缓存费用", run.cache_amount ? `${run.cache_amount} ${run.currency || "USD"}` : "未采集"],
     ["输出费用", run.output_amount ? `${run.output_amount} ${run.currency || "USD"}` : "未采集"],
     ["估算费用", run.estimate_amount ? `${run.estimate_amount} ${run.currency || "USD"}` : run.estimate_note || "未采集"],
-    ["错误", run.error || metrics.failure_kind || "—"], ["评审", run.judgment ? judgmentNames[run.judgment] : "未判断"],
+    ["错误", run.error || detailMetrics.failure_kind || "—"], ["评审", run.judgment ? judgmentNames[run.judgment] : "未判断"],
   ];
   content.replaceChildren(...fields.flatMap(([label, value]) => [element("dt", "", label), element("dd", "", String(value))]));
   dialog.showModal();
@@ -2018,101 +2237,132 @@ function applyStationFilters() {
   byId("station-list-empty").hidden = visible > 0;
 }
 
-function renderState(data, generationStateChanged) {
-  const nextRuns = data.runs.slice().sort(compareRunsNewestFirst);
-  const nextDemands = data.pelican_demands ?? [];
-  const demandsChanged = JSON.stringify(pelicanDemands) !== JSON.stringify(nextDemands);
-  const stationsChanged = !hasLoaded || JSON.stringify(stations) !== JSON.stringify(data.stations);
-  const nextConclusions = (data.detection_conclusions ?? []).map((item) => [historyRowKey(item.station_id, item.group_id, item.model), item]);
-  const conclusionsChanged = JSON.stringify([...detectionConclusions]) !== JSON.stringify(nextConclusions);
-  const nextConclusionMap = new Map(nextConclusions);
-  const isFail = (conclusion) => conclusion?.judgment === "fail";
-  const eligibilityChanged = rankingExcludeFailed.checked && conclusionsChanged && (
-    nextConclusions.some(([key, item]) => isFail(item) !== isFail(detectionConclusions.get(key))) ||
-    [...detectionConclusions].some(([key, item]) => isFail(item) && !nextConclusionMap.has(key))
-  );
-  const refreshRanking = hasLoaded && (stationsChanged || eligibilityChanged);
-  if (refreshRanking) invalidateGroupRankings();
-  if (stationsChanged) {
+function renderState(data) {
+  const initial = !hasLoaded;
+  const changed = initial || JSON.stringify(stations) !== JSON.stringify(data.stations);
+  hasLoaded = true;
+  configVersion = data.config;
+  if (changed) {
     stations = data.stations;
     renderStationList();
-  }
-  hasLoaded = true;
-  if (stationsChanged || generationStateChanged || conclusionsChanged || demandsChanged || JSON.stringify(runs) !== JSON.stringify(nextRuns)) {
-    runs = nextRuns;
-    pelicanDemands = nextDemands;
-    detectionConclusions = nextConclusionMap;
-    activeGenerationGroups = new Set(runs.filter((run) => activeRunStatuses.has(run.status)).map((run) => run.group_id));
-    renderHistory();
+    refreshCodexRelayView?.(!initial);
   }
   byId("prompt-text").textContent = data.prompt;
   byId("detection-prompt").disabled = !data.prompt;
   byId("relay-browser-connect").disabled = false;
   byId("default-model-open").disabled = false;
-  byId("loading-status").textContent = "";
-  byId("load-notice").hidden = true;
-  if (stationsChanged || conclusionsChanged) {
-    refreshCodexRelayView?.(stationsChanged);
-  }
-  if (rankingQuery && refreshRanking && !groupDirectory.closest("[hidden]")) void loadGroupRankings();
-  detectionView?.refresh();
+  window.relaygaugeQuotesStart?.();
 }
 
-async function loadState() {
-  if (stateReadPromise) {
-    stateRefreshQueued = true;
-    return stateReadPromise;
-  }
-  const read = loadStateOnce();
-  stateReadPromise = read;
-  try {
-    await read;
-  } finally {
-    if (stateReadPromise === read) stateReadPromise = undefined;
-    if (stateRefreshQueued) {
-      stateRefreshQueued = false;
-      if (document.visibilityState !== "hidden") void loadState();
-    }
-  }
+function watchingGroups() {
+  return workspaceDataPage === "groups" && document.visibilityState !== "hidden";
 }
 
-async function loadStateOnce() {
+function pauseWorkbench() {
+  resumeGroups = true;
+  rankingCompleted = undefined;
+  cancelPageWorks();
   window.clearTimeout(pollTimer);
-  if (activeGenerationGroups.size > 0) {
-    const now = Date.now();
-    for (const { row } of historyGroups.values()) {
-      for (const card of row?.cards.values() ?? []) {
-        if (card.run.status === "running") renderHistoryCardMetrics(card, now);
-      }
-    }
+  window.clearTimeout(eventTimer);
+  workbenchEvents?.close();
+  workbenchEvents = undefined;
+  stateController?.abort();
+  stateReadPromise = undefined;
+  if (rankingRead) invalidateGroupRankings();
+}
+
+function watchWorkbench() {
+  if (workbenchEvents || typeof EventSource === "undefined") return;
+  const stream = new EventSource("/api/workbench/events");
+  workbenchEvents = stream;
+  function changed(event) {
+    if (stream !== workbenchEvents || !watchingGroups()) return;
+    window.clearTimeout(eventTimer);
+    eventTimer = window.setTimeout(async () => {
+      await stateReadPromise;
+      if (stream === workbenchEvents && watchingGroups() && (!workVersions || workVersions.revision < Number(event.data))) void loadState();
+    }, 100);
   }
+  stream.addEventListener("change", changed);
+  stream.addEventListener("ready", changed);
+}
+
+function loadState({ changed = false, force = false } = {}) {
+  if (stateReadPromise && statePage === workspaceDataPage && !force && !changed) return stateReadPromise;
+  if (stateReadPromise) stateController.abort();
+  statePage = workspaceDataPage;
+  if (!stateController || stateController.signal.aborted) stateController = new AbortController();
+  const read = loadStateOnce(stateController.signal, force);
+  stateReadPromise = read;
+  return read.finally(() => {
+    if (stateReadPromise === read) stateReadPromise = undefined;
+  });
+}
+
+async function loadStateOnce(signal, force) {
+  window.clearTimeout(pollTimer);
   const requestNumber = ++stateRequestNumber;
-  let nextPollDelay = 4000;
   try {
-    const data = await request("/api/state");
-    if (requestNumber !== stateRequestNumber) return;
-    let generationStateChanged = false;
-    for (const [groupId, { refreshFrom }] of pendingGenerations) {
-      if (requestNumber < refreshFrom) continue;
-      pendingGenerations.delete(groupId);
-      generationStateChanged = true;
+    if (!watchingGroups()) {
+      const data = await request("/api/workbench/config", undefined, { signal, refresh: force });
+      if (signal.aborted) return;
+      renderState(data);
+    } else {
+      watchWorkbench();
+      const data = await request("/api/workbench/changes", undefined, { signal, refresh: force });
+      if (signal.aborted || !watchingGroups()) return;
+      if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications);
+      const previous = workVersions;
+      const configChanged = force || data.config !== previous?.config;
+      const reviewChanged = force || data.reviews !== previous?.reviews;
+      const worksChanged = force || data.works !== previous?.works;
+      const refresh = configChanged || reviewChanged || worksChanged;
+      const [config, filter] = await Promise.all([
+        force || !hasLoaded || configVersion !== data.config ? request("/api/workbench/config", undefined, { signal, refresh: force }) : null,
+        refresh ? request("/api/workbench/filter", undefined, { signal, refresh: force }) : null,
+      ]);
+      if (signal.aborted || !watchingGroups()) return;
+      if (config) renderState(config);
+      if (filter) workFilter = {failed: filter.failed, models: filter.models || [], archived: filter.archived || []};
+      workVersions = data;
+      if (refresh) historyVersion++;
+      if (rankingQuery && (force || rankingRound !== requestNumber && previous && (configChanged || reviewChanged && rankingExcludeFailed.checked))) {
+        invalidateGroupRankings();
+        void loadGroupRankings({ refresh: force });
+      }
+      let submitted = false;
+      for (const [groupId, { refreshFrom }] of pendingGenerations) {
+        if (requestNumber < refreshFrom) continue;
+        pendingGenerations.delete(groupId);
+        submitted = true;
+      }
+      runs = [...data.runs, ...runs.filter(run => !activeRunStatuses.has(run.status))].sort(compareRunsNewestFirst);
+      activeGenerationGroups = new Set(data.runs.map(run => run.group_id));
+      pelicanDemands = data.pelican_demands ?? [];
+      if (resumeGroups || refresh || submitted || JSON.stringify(previous) !== JSON.stringify(data)) {
+        resumeGroups = false;
+        renderHistory(force);
+      }
+      else if (activeGenerationGroups.size) {
+        for (const { row } of historyGroups.values()) {
+          for (const card of row?.cards.values() ?? []) {
+            if (card.run.status === "running") renderHistoryCardMetrics(card, Date.now());
+          }
+        }
+      }
+      if (previous && (reviewChanged || worksChanged)) detectionView?.refresh();
     }
-    renderState(data, generationStateChanged);
-    window.relaygaugeQuotesStart?.();
-    nextPollDelay = activeGenerationGroups.size > 0 ? 2000 : 5000;
+    byId("loading-status").textContent = "";
+    byId("load-notice").hidden = true;
   } catch (error) {
-    if (requestNumber !== stateRequestNumber) return;
+    if (signal.aborted) return;
     byId("load-error").textContent = `读取工作台失败。 ${error.message}`;
     byId("load-notice").hidden = false;
     byId("loading-status").textContent = "";
-    if (!hasLoaded) {
-      byId("history-placeholder").textContent = "暂时无法读取模型和生成历史。";
-    }
+    if (!hasLoaded) byId("history-placeholder").textContent = "暂时无法读取模型和生成历史。";
   } finally {
-    if (requestNumber === stateRequestNumber && document.visibilityState !== "hidden") {
-      if (workspaceDataPage === "groups" || activeGenerationGroups.size > 0) {
-        pollTimer = window.setTimeout(loadState, nextPollDelay);
-      }
+    if (!signal.aborted && requestNumber === stateRequestNumber && watchingGroups()) {
+      pollTimer = window.setTimeout(loadState, activeGenerationGroups.size ? 2000 : 30000);
     }
   }
 }
@@ -2159,15 +2409,13 @@ function renderAccessEditor(station) {
   const nexo = view.provider === "nexotoken";
   const title = nexo ? "NexoToken 全局访问令牌" : "New API 访问令牌";
   const verified = configured ? "上次验证 " + new Date(view.verified_ms).toLocaleString() : "";
-  const billing = { ready: "已启用", matched: "已匹配", retryable: "等待重试", not_found: "未找到记录", conflict: "记录冲突", unavailable: "不可用" };
   let summary = "当前通过浏览器扩展同步。配置令牌后将保留原绑定。";
   if (configured) {
     if (nexo) {
       summary = (view.issue ? "全局令牌验证失败，已暂停同步和核价。请更新令牌。" : "全局令牌已验证 · 服务端同步") +
         (view.reuse_only ? " · 仅复用本地 Key" : "") + " · " + verified;
     } else {
-      summary = view.issue ? "同步已暂停，请更新令牌并检查「" + view.issue + "」。查账将尝试原分组 Key。" :
-        verified + " · 查账" + (billing[view.billing] || "已启用");
+      summary = view.issue ? "同步已暂停，请更新令牌并检查「" + view.issue + "」。" : verified + " · 服务端同步";
     }
   }
   if (editor.firstChild && editor.dataset.connection === String(view.connection_id) && editor.dataset.configured === String(configured) && editor.dataset.reuseOnly === String(Boolean(view.reuse_only))) {
@@ -2340,32 +2588,26 @@ for (const button of document.querySelectorAll("[data-close]")) {
 rankingPeriod.addEventListener("change", () => void loadGroupRankings());
 rankingModel.addEventListener("change", () => void loadGroupRankings());
 rankingExcludeFailed.addEventListener("change", () => void loadGroupRankings());
-byId("history-page-previous").addEventListener("click", () => {
-  if (rankingPage > 1) {
-    rankingPage--;
-    renderHistory();
-  }
-});
-byId("history-page-next").addEventListener("click", () => {
-  rankingPage = Math.min(rankingPage + 1, Math.ceil(rankingVisibleCount / rankingPageSize));
+function goToRankingPage(page) {
+  if (rankingSnapshot) return void loadGroupRankings({ page });
+  rankingPage = page;
   renderHistory();
-});
-byId("history-page-first").addEventListener("click", () => {
-  rankingPage = 1;
-  renderHistory();
-});
-byId("history-page-last").addEventListener("click", () => {
-  rankingPage = Math.max(1, Math.ceil(rankingVisibleCount / rankingPageSize));
-  renderHistory();
-});
+}
+byId("history-page-previous").addEventListener("click", () => goToRankingPage(Math.max(1, rankingPage - 1)));
+byId("history-page-next").addEventListener("click", () => goToRankingPage(Math.min(rankingPage + 1, Math.ceil(rankingVisibleCount / rankingPageSize))));
+byId("history-page-first").addEventListener("click", () => goToRankingPage(1));
+byId("history-page-last").addEventListener("click", () => goToRankingPage(Math.max(1, Math.ceil(rankingVisibleCount / rankingPageSize))));
 byId("history-page-size").addEventListener("change", (event) => {
   const size = Number(event.currentTarget.value);
   if (!rankingPageSizes.includes(size)) return;
-  rankingPageSize = size;
-  rankingPage = 1;
-  try { localStorage.setItem("relay-page-size:rankings", String(size)); } catch {}
-  renderHistory();
+  if (rankingSnapshot) return void loadGroupRankings({ page: 1, size });
+  saveRankingSize(size);
+  goToRankingPage(1);
 });
+function saveRankingSize(size) {
+  rankingPageSize = size;
+  try { localStorage.setItem("relay-page-size:rankings", String(size)); } catch {}
+}
 byId("history-page-go").addEventListener("click", () => {
   const input = byId("history-page-input");
   const value = Number(input.value);
@@ -2378,8 +2620,7 @@ byId("history-page-go").addEventListener("click", () => {
   }
   error.hidden = true;
   input.setAttribute("aria-invalid", "false");
-  rankingPage = Math.min(value, count);
-  renderHistory();
+  goToRankingPage(Math.min(value, count));
 });
 byId("history-page-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
@@ -2388,19 +2629,21 @@ byId("history-page-input").addEventListener("keydown", (event) => {
   }
 });
 rankingRetry.addEventListener("click", () => {
-  rankingPage = 1;
-  void loadGroupRankings();
+  void loadGroupRankings({ refresh: true });
 });
-byId("retry").addEventListener("click", loadState);
+for (const id of ["retry", "history-refresh"]) {
+  byId(id).addEventListener("click", () => void loadState({ force: true }));
+}
 window.setInterval(refreshStationTimes, 15000);
+window.addEventListener("pagehide", pauseWorkbench);
 document.addEventListener("visibilitychange", () => {
   refreshStationTimes();
   if (document.visibilityState === "visible") {
     if (workspaceDataPage === "overview" || workspaceDataPage === "stations" || workspaceDataPage === "groups") void loadState();
     if (workspaceDataPage === "stations" || relaySyncHasActiveWork(relaySyncState)) void readRelaySync();
-    if (rankingQuery && !groupDirectory.closest("[hidden]")) void loadGroupRankings();
+    if (rankingQuery && rankingGroups === null && watchingGroups()) void loadGroupRankings();
   } else {
-    window.clearTimeout(pollTimer);
+    pauseWorkbench();
     window.clearTimeout(relaySyncTimer);
   }
 });

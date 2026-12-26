@@ -3,9 +3,11 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"strings"
+	"encoding/hex"
+	"regexp"
 	"time"
+
+	"relaygauge/internal/responses"
 )
 
 const (
@@ -88,7 +90,7 @@ type quoteChange struct {
 	Source     string  `json:"source"`
 }
 
-func readQuoteStatus(ctx context.Context, tx *sql.Tx, c relayConnection, now int64) (quoteStatus, error) {
+func (s *store) readQuoteStatus(ctx context.Context, tx *sql.Tx, c relayConnection, now int64) (quoteStatus, error) {
 	site, _ := browserRelaySiteForConnection(c)
 	q := quoteStatus{relaySyncBrowserTask: relaySyncBrowserTask{ConnectionID: c.ID, StationID: c.StationID, StationName: c.Name, SiteID: site.id, Origin: site.origin}, Personal: c.Personal}
 	var lease, rev int64
@@ -114,12 +116,7 @@ func readQuoteStatus(ctx context.Context, tx *sql.Tx, c relayConnection, now int
 	}
 	q.Running = lease > now
 	q.Overdue = q.Checked == 0 || q.Checked+quoteInterval <= now
-	if !q.Overdue {
-		q.Deviation, err = quoteDeviation(ctx, tx, c.ID, q.Checked)
-		if err != nil {
-			return q, err
-		}
-	}
+	q.Deviation = s.hasQuoteHint(c, q.Checked) && !q.Overdue
 	paused := q.Failure == "token" || q.Failure == "login_required" || q.Failure == "permission_required" || q.Failure == "account_changed" ||
 		q.Failure == "device_verification_required" || q.Failure == "site_permission_denied"
 	q.Ready = !paused && !q.Running && now >= q.Cooldown && (q.Due <= now || q.Deviation)
@@ -141,7 +138,7 @@ func (s *store) quoteStatuses() ([]quoteStatus, error) {
 			if _, ok := browserRelaySiteForConnection(c); !ok {
 				continue
 			}
-			q, err := readQuoteStatus(ctx, tx, c, now)
+			q, err := s.readQuoteStatus(ctx, tx, c, now)
 			if err != nil {
 				return err
 			}
@@ -161,67 +158,51 @@ func (s *store) quoteStatuses() ([]quoteStatus, error) {
 	return result, err
 }
 
-// Compare only the newest three comparable requests per binding. Billing arrival
-// order must never make an old sample newer than a normal request or a check.
-func quoteDeviation(ctx context.Context, tx *sql.Tx, conn, checked int64) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `WITH comparable AS (
- SELECT r.group_id,e.basis,b.amount,b.currency,
-  ROW_NUMBER() OVER(PARTITION BY r.group_id ORDER BY r.started_at DESC,r.id DESC) AS newest
- FROM relay_group_bindings g JOIN relay_connections c ON c.id=g.connection_id
- JOIN relay_quote_times t ON t.group_id=g.group_id
- JOIN codex_relay_requests r ON r.group_id=g.group_id
- JOIN codex_relay_request_costs f ON f.request_id=r.id AND f.connection_id=g.connection_id
- JOIN codex_cache_estimates e ON e.request_id=r.id
- JOIN codex_relay_request_details d ON d.request_id=r.id
- JOIN codex_relay_billing b ON b.request_id=r.id
- LEFT JOIN codex_relay_billing_metadata m ON m.request_id=r.id
- WHERE g.connection_id=? AND r.status='success' AND r.started_at>? AND r.started_at>t.updated_at
- AND f.quote_captured_at>t.updated_at AND f.group_multiplier=t.multiplier
- AND BINARY g.remote_id=BINARY f.remote_group_id AND HEX(c.identity_hash)=UPPER(f.account_id_hash)
- AND d.cached_tokens BETWEEN 0 AND d.input_tokens AND d.output_tokens>=0
- AND b.status='matched' AND COALESCE(b.reason,'')='' AND b.currency=f.currency AND b.currency='USD'
- AND b.amount IS NOT NULL AND COALESCE(m.billing_request_id,m.detail_id,b.billing_id) IS NOT NULL AND b.connection_id=f.connection_id AND LOWER(b.account_id_hash)=LOWER(f.account_id_hash)
- )
- SELECT group_id,basis,amount,currency FROM comparable WHERE newest<=3 ORDER BY group_id,newest`, conn, time.UnixMilli(checked).UTC().Format("2006-01-02 15:04:05.000"))
-	if err != nil {
-		return false, err
+// One volatile reminder per station. The existing shared quote lease and
+// cooldown serialize checks across workspaces; no per-request SQL or wake-up.
+type quoteHint struct {
+	connection, captured int64
+	account              string
+}
+
+var quoteDecimal = regexp.MustCompile(`^[0-9]{1,10}(\.[0-9]{1,8})?$`)
+
+func (s *store) observeQuote(r responses.RequestRecord) {
+	q, e := r.CostSnapshot, r.QuoteEvidence
+	if !e.Verified || e.Basis != responses.AccountGroupRate || q.QuoteCapturedAt.IsZero() ||
+		q.Provider == "" || q.Provider != e.Provider || q.ConnectionID <= 0 || q.ConnectionID != e.ConnectionID ||
+		q.StationID <= 0 || q.StationID != r.StationID || q.StationID != e.StationID ||
+		q.AccountIDHash == "" || q.AccountIDHash != e.AccountIDHash ||
+		r.GroupID <= 0 || q.RemoteGroupID == "" || q.RemoteGroupID != e.RemoteGroupID ||
+		q.GroupMultiplier == nil || !quoteDecimal.MatchString(*q.GroupMultiplier) || !quoteDecimal.MatchString(e.Multiplier) {
+		return
 	}
-	defer rows.Close()
-	streak := map[int64]int{}
-	for rows.Next() {
-		var group int64
-		var raw []byte
-		var amount, currency string
-		if err := rows.Scan(&group, &raw, &amount, &currency); err != nil {
-			return false, err
-		}
-		if streak[group] == 4 {
-			continue
-		}
-		var b estimateBasis
-		if json.Unmarshal(raw, &b) != nil || b.Version != 2 || b.Warning != "" || b.Quote == nil || b.InputPrice == "" || b.OutputPrice == "" {
-			continue
-		}
-		b.CheckQuote, b.Percent = false, ""
-		b.compare(codexRequestBilling{Status: "matched", Amount: &amount, Currency: &currency}, currency)
-		if b.Percent == "" {
-			// A matched zero-cost row has no meaningful relative deviation and
-			// breaks the consecutive-sample streak.
-			streak[group] = 4
-			continue
-		}
-		dir := 1
-		if strings.HasPrefix(b.Difference, "-") {
-			dir = -1
-		}
-		if !b.CheckQuote || streak[group]*dir < 0 {
-			streak[group] = 4
-			continue
-		}
-		streak[group] += dir
-		if streak[group]*dir == 3 {
-			return true, nil
-		}
+	quoted, _ := requestDecimal(q.GroupMultiplier)
+	observed, _ := requestDecimal(&e.Multiplier)
+	if quoted.Cmp(observed) == 0 {
+		return
 	}
-	return false, rows.Err()
+	s.quoteHintMu.Lock()
+	defer s.quoteHintMu.Unlock()
+	if s.quoteHints == nil {
+		s.quoteHints = make(map[int64]quoteHint)
+	}
+	if at := q.QuoteCapturedAt.UnixMilli(); at > s.quoteHints[q.StationID].captured {
+		s.quoteHints[q.StationID] = quoteHint{connection: q.ConnectionID, captured: at, account: q.AccountIDHash}
+	}
+}
+
+func (s *store) hasQuoteHint(c relayConnection, checked int64) bool {
+	s.quoteHintMu.Lock()
+	defer s.quoteHintMu.Unlock()
+	hint, ok := s.quoteHints[c.StationID]
+	if !ok {
+		return false
+	}
+	identity := relayIdentity(c.Provider, c.PanelURL, c.AccountID)
+	if hint.captured <= checked || hint.connection != c.ID || hint.account != hex.EncodeToString(identity[:]) {
+		delete(s.quoteHints, c.StationID)
+		return false
+	}
+	return true
 }

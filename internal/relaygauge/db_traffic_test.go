@@ -20,6 +20,7 @@ type databaseTrafficWindow struct {
 	Seconds       float64
 	Before, After serverTraffic
 	Warmup, Work  trafficWork
+	MainReady     [2]bool
 	Nodes         [2]dbtraffic.Sample
 	Checks        dbtraffic.Counts
 }
@@ -37,6 +38,16 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	observer := newTrafficObserver(t)
 	work := newTrafficWorkload(t, meters)
 	defer work.close()
+	window := work.measureWindow(observer, meters, scenario, warmup, duration, nil)
+	data, err := json.Marshal(window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("DB_TRAFFIC %s", data)
+}
+
+func (work *trafficWorkload) measureWindow(observer trafficObserver, meters [2]*dbtraffic.Meter, scenario string, warmup, duration time.Duration, observe func() func()) databaseTrafficWindow {
+	t := work.t
 	var checkID uint64
 	if err := work.check.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&checkID); err != nil {
 		t.Fatal(err)
@@ -47,8 +58,16 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	observer.waitForCheckIdle(t, checkID)
 	work.checkMeter.Drain()
 	window.Before = observer.snapshot(t)
-	for _, meter := range meters {
-		meter.Drain()
+	for index, meter := range meters {
+		for _, row := range meter.Drain().Rows {
+			if row.Pool == "main" && row.SQL > 0 && row.Sent > 0 && row.Received > 0 {
+				window.MainReady[index] = true
+			}
+		}
+	}
+	if observe != nil {
+		stop := observe()
+		defer stop()
 	}
 	window.Start = time.Now()
 	window.Work = work.run(scenario, duration)
@@ -59,11 +78,7 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	}
 	window.Checks = work.checkMeter.Drain().Total
 	window.After = observer.snapshot(t)
-	data, err := json.Marshal(window)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("DB_TRAFFIC %s", data)
+	return window
 }
 
 func TestDBTrafficDisconnectMySQL(t *testing.T) {

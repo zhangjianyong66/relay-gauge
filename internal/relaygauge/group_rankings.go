@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -23,17 +24,20 @@ const groupRankingScopeSQL = codexStationGroupSQL + `
  LEFT JOIN relay_group_bindings b ON b.group_id = g.id`
 
 // Legacy requests without a station snapshot still have a globally unique group ID.
-const groupRankingRequestsSQL = groupRankingScopeSQL + `
+const groupRankingRequestBase = groupRankingScopeSQL + `
 	JOIN codex_relay_requests r ON r.group_id = g.id
 	LEFT JOIN codex_relay_request_stations rs ON rs.request_id = r.id
-	LEFT JOIN codex_relay_request_details d ON d.request_id = r.id
-	LEFT JOIN codex_cache_estimates cache ON cache.request_id=r.id
- LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id
-	LEFT JOIN codex_relay_billing bill ON bill.request_id = r.id
-	LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id
-	WHERE g.active = 1 AND COALESCE(b.unavailable,0)=0 AND COALESCE(rs.station_id, d.station_id, g.station_id) = g.station_id`
+	LEFT JOIN codex_relay_request_details d ON d.request_id = r.id`
+const groupRankingMembership = ` WHERE g.active = 1 AND COALESCE(b.unavailable,0)=0 AND COALESCE(rs.station_id, d.station_id, g.station_id) = g.station_id`
+const rankingUsageJoin = ` LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id`
+const groupRankingCostsSQL = groupRankingRequestBase + `
+ LEFT JOIN codex_cache_estimates cache ON cache.request_id=r.id
+ LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id` + rankingUsageJoin
 
 type groupRanking struct {
+	DirectoryOnly      bool     `json:"directory_only,omitempty"`
+	Snapshot           string   `json:"snapshot,omitempty"`
+	To                 string   `json:"to,omitempty"`
 	StationID          int64    `json:"station_id"`
 	StationName        string   `json:"station_name"`
 	GroupID            int64    `json:"group_id"`
@@ -54,15 +58,34 @@ type groupRanking struct {
 }
 
 type groupRankings struct {
+	*HistoryPage
+	To     string         `json:"to,omitempty"`
 	Groups []groupRanking `json:"groups"`
 	Models []string       `json:"models"`
 	From   string         `json:"from,omitempty"`
 }
 
 func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query()
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "排名筛选参数有误。")
+		return
+	}
 	var since time.Time
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	var page *HistoryPage
+	now, err := historyBoundary(query.Get("snapshot"))
+	if err != nil {
+		writeStoreResult(w, http.StatusOK, nil, err)
+		return
+	}
+	if query.Has("page") || query.Has("page_size") || query.Has("snapshot") {
+		n, size, _, err := parseListPage(query)
+		if err != nil {
+			writeStoreResult(w, http.StatusOK, nil, err)
+			return
+		}
+		page = &HistoryPage{Page: n, PageSize: size, Snapshot: query.Get("snapshot"), AsOf: now.Format(time.RFC3339Nano)}
+	}
 	switch query.Get("period") {
 	case "", "7d":
 		since = now.AddDate(0, 0, -7)
@@ -94,7 +117,17 @@ func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "全部分组的倍率排名暂不可用。")
 		return
 	}
-	result, err := h.workspace.listGroupRankingsFiltered(r.Context(), since, model, passedOnly, excludeFailed)
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed, inferStationFromGroup: true, page: page}}
+	if page != nil {
+		filter.to = now
+		if err := filter.selectGroups(query); err != nil {
+			writeStoreResult(w, http.StatusOK, nil, err)
+			return
+		}
+	}
+	result, err := h.workspace.shareWorkbenchRead(r, func(ctx context.Context, _ uint64) (any, error) {
+		return h.workspace.rankings(ctx, filter)
+	})
 	writeStoreResult(w, http.StatusOK, result, err)
 }
 
@@ -103,22 +136,23 @@ func (s *store) listGroupRankings(parent context.Context, since time.Time, model
 }
 
 func (s *store) listGroupRankingsFiltered(parent context.Context, since time.Time, model string, passedOnly, excludeFailed bool) (groupRankings, error) {
-	parent, cancel := context.WithTimeout(parent, storeTimeout)
-	defer cancel()
-	db := s.db
-	if s.rankingDB != nil {
-		db = s.rankingDB
-	}
-	if s.rankingSummary {
-		result, err := queryGroupRankingsFiltered(parent, s.rankingDB, since, model, passedOnly, excludeFailed, true)
-		if err == nil || parent.Err() != nil {
-			return result, err
+	return s.rankings(parent, rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed}})
+}
+
+func (s *store) rankings(parent context.Context, filter rankingFilter) (groupRankings, error) {
+	return pooledRead(parent, s, rankingRead, func(parent context.Context, db *sql.Conn) (groupRankings, error) {
+		if s.rankingSummary && !s.summaryReadDisabled {
+			result, err := queryRankings(parent, db, filter, true)
+			if err == nil || errors.Is(err, errHistoryChanged) || disconnected(err) || parent.Err() != nil {
+				return result, err
+			}
+			parent = dbtraffic.SummaryFallback.Context(parent)
+			if !errors.Is(err, errRankingPending) {
+				slog.Warn("ranking.summary_fallback", "error_type", fmt.Sprintf("%T", err))
+			}
 		}
-		if !errors.Is(err, errRankingPending) {
-			slog.Warn("ranking.summary_fallback", "error_type", fmt.Sprintf("%T", err))
-		}
-	}
-	return queryGroupRankingsFiltered(parent, db, since, model, passedOnly, excludeFailed, false)
+		return queryRankings(parent, db, filter, false)
+	})
 }
 
 func queryGroupRankings(parent context.Context, db *sql.DB, since time.Time, model string, passedOnly, fast bool) (groupRankings, error) {
@@ -126,6 +160,12 @@ func queryGroupRankings(parent context.Context, db *sql.DB, since time.Time, mod
 }
 
 func queryGroupRankingsFiltered(parent context.Context, db *sql.DB, since time.Time, model string, passedOnly, excludeFailed, fast bool) (groupRankings, error) {
+	return queryRankings(parent, db, rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed}}, fast)
+}
+
+func queryRankings(parent context.Context, db interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}, filter rankingFilter, fast bool) (groupRankings, error) {
 	ctx, cancel := context.WithTimeout(dbtraffic.Ranking.Context(parent), storeTimeout)
 	defer cancel()
 	// The read can scan years of history. Use a pooled connection so it cannot block request recording.
@@ -134,7 +174,7 @@ func queryGroupRankingsFiltered(parent context.Context, db *sql.DB, since time.T
 		return groupRankings{}, err
 	}
 	defer tx.Rollback()
-	result, err := readRankingTxFiltered(ctx, tx, since, model, passedOnly, excludeFailed, fast, false)
+	result, err := readRankingTxFiltered(ctx, tx, filter, fast, false)
 	if err != nil {
 		return result, err
 	}
@@ -142,29 +182,30 @@ func queryGroupRankingsFiltered(parent context.Context, db *sql.DB, since time.T
 }
 
 func readRankingTx(ctx context.Context, tx *sql.Tx, since time.Time, model string, passedOnly, fast, shadow bool) (groupRankings, error) {
-	return readRankingTxFiltered(ctx, tx, since, model, passedOnly, false, fast, shadow)
+	return readRankingTxFiltered(ctx, tx, rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly}}, fast, shadow)
 }
 
-func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, since time.Time, model string, passedOnly, excludeFailed, fast, shadow bool) (groupRankings, error) {
+func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, filter rankingFilter, fast, shadow bool) (groupRankings, error) {
+	since, model, passedOnly, excludeFailed := filter.from, filter.model, filter.passedOnly, filter.excludeFailed
 	result := groupRankings{Groups: []groupRanking{}, Models: []string{}}
 	if !since.IsZero() {
 		result.From = since.Format(time.RFC3339Nano)
 	}
 	models := map[string]struct{}{}
-	var candidates map[int64][]string
-	if excludeFailed && model == "" {
-		candidates = make(map[int64][]string)
-	}
-	groups, err := loadGroupRankingCatalog(ctx, tx, models, candidates)
+	groups, err := loadGroupRankingCatalog(ctx, tx, models)
 	if err != nil {
 		return result, err
 	}
-	if len(groups) == 0 {
+	if len(groups) == 0 && filter.page == nil {
 		return result, nil
 	}
 	var judgedTargets []detectionTarget
 	catalog := groups
 	scope, args := groupRankingHistoryScope(since, model)
+	if filter.page != nil {
+		scope += " AND " + codexTerminalSQL + " AND r.started_at<?"
+		args = append(args, filter.to)
+	}
 	if passedOnly {
 		judgedTargets, err = loadPassedDetectionTargets(ctx, tx, detectionTarget{Model: model})
 		if err != nil {
@@ -182,7 +223,7 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, since time.Time, mod
 		scope += " AND " + passedDetectionRequestSQL
 		args = append(args, data)
 	} else if excludeFailed {
-		judgedTargets, err = loadDetectionTargets(ctx, tx, detectionTarget{Model: model}, "fail", candidates)
+		judgedTargets, err = loadFailedDetectionTargets(ctx, tx, detectionTarget{Model: model})
 		if err != nil {
 			return result, err
 		}
@@ -194,7 +235,7 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, since time.Time, mod
 		args = append(args, data)
 	}
 	if fast {
-		if err := loadRankingSummaryFiltered(ctx, tx, groups, catalog, models, since, model, judgedTargets, passedOnly, excludeFailed, shadow); err != nil {
+		if err := loadRankingSummaryFiltered(ctx, tx, groups, catalog, models, since, filter.to, model, judgedTargets, passedOnly, excludeFailed, shadow); err != nil {
 			return result, err
 		}
 	} else {
@@ -206,24 +247,19 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, since time.Time, mod
 				return result, err
 			}
 		}
-		// Keep previously observed model IDs selectable across time and model filters.
-		rows, err := tx.QueryContext(ctx, "SELECT DISTINCT BINARY r.model "+groupRankingRequestsSQL)
+		if err := rankingModels(ctx, tx, models); err != nil {
+			return result, err
+		}
+	}
+	if filter.page != nil && !passedOnly {
+		extras, err := unrankedDirectory(ctx, tx, model)
 		if err != nil {
 			return result, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return result, err
-			}
-			if name != "" {
-				models[name] = struct{}{}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return result, err
-		}
+		groups = append(groups, extras...)
+	}
+	if filter.selection != nil {
+		groups = slices.DeleteFunc(groups, func(g groupRanking) bool { return !filter.selection[g.GroupID] })
 	}
 	if excludeFailed {
 		latestFailedGroups, err := loadLatestFailedGroupJudgments(ctx, tx)
@@ -250,10 +286,14 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, since time.Time, mod
 			g.SortSource = "unknown"
 		}
 	}
-	// Catalog order (station ID, group ID) breaks ties, including unpriced groups.
-	slices.SortStableFunc(result.Groups, func(a, b groupRanking) int {
-		return cmp.Compare(a.sortRate(), b.sortRate())
+	// Include unpriced directory entries in the same stable ordering.
+	slices.SortFunc(result.Groups, func(a, b groupRanking) int {
+		return cmp.Or(cmp.Compare(a.sortRate(), b.sortRate()), cmp.Compare(a.StationID, b.StationID), cmp.Compare(a.GroupID, b.GroupID))
 	})
+	if filter.page != nil {
+		err := result.paginate(ctx, tx, filter, scope, args)
+		return result, err
+	}
 	return result, nil
 }
 
@@ -267,39 +307,31 @@ func (g groupRanking) sortRate() float64 {
 	return math.Inf(1)
 }
 
-// loadLatestFailedGroupJudgments applies the group filter to the newest manually
+// latestFailedGroupSQL applies the group filter to the newest manually
 // judged successful work across all models. Newer unjudged work does not replace
 // the latest judgment.
+const latestFailedGroupSQL = ` FROM (
+  SELECT r.station_id,rg.group_id,d.judgment,ROW_NUMBER() OVER (PARTITION BY g.id ORDER BY ` + workTimeSQL + ` DESC,r.id DESC) AS position_in_group
+  ` + workScopeSQL + `WHERE r.status='success' AND d.judgment IS NOT NULL) verdict WHERE position_in_group=1 AND judgment='fail'`
+
 func loadLatestFailedGroupJudgments(ctx context.Context, tx *sql.Tx) (map[detectionTarget]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT r.station_id, g.id, d.judgment
-		FROM runs r JOIN run_groups rg ON rg.run_id = r.id
-		JOIN station_groups g ON g.id = rg.group_id AND g.station_id = r.station_id
-		JOIN run_detection d ON d.run_id = r.id AND d.judgment IS NOT NULL
-		WHERE r.status = 'success'
-		ORDER BY r.station_id, g.id, r.created_at DESC, r.id DESC`)
+	rows, err := tx.QueryContext(ctx, `SELECT station_id,group_id`+latestFailedGroupSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	failed := make(map[detectionTarget]bool)
-	seen := make(map[detectionTarget]bool)
 	for rows.Next() {
 		var target detectionTarget
-		var judgment string
-		if err := rows.Scan(&target.StationID, &target.GroupID, &judgment); err != nil {
+		if err := rows.Scan(&target.StationID, &target.GroupID); err != nil {
 			return nil, err
 		}
-		key := detectionTarget{StationID: target.StationID, GroupID: target.GroupID}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		failed[key] = judgment == "fail"
+		failed[target] = true
 	}
 	return failed, rows.Err()
 }
 
-func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]struct{}, candidates map[int64][]string) ([]groupRanking, error) {
+func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]struct{}) ([]groupRanking, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT s.id, s.name, g.id, g.name, g.model, COALESCE(m.models_json, '[]'),
 		q.multiplier,DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ') `+groupRankingScopeSQL+`
 		LEFT JOIN relay_group_quotes q ON q.group_id = b.group_id AND b.connection_id = c.id LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
@@ -309,7 +341,7 @@ func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]
 		return nil, err
 	}
 	defer rows.Close()
-	var groups []groupRanking
+	groups := []groupRanking{}
 	for rows.Next() {
 		var group groupRanking
 		var model string
@@ -318,7 +350,7 @@ func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]
 			return nil, err
 		}
 		group.Source = "unknown"
-		if quote, ok := requestBillingDecimal(group.quote); ok && quote.Sign() >= 0 {
+		if quote, ok := requestDecimal(group.quote); ok && quote.Sign() >= 0 {
 			value, _ := quote.Float64()
 			group.DeclaredMultiplier = &value
 		}
@@ -329,9 +361,6 @@ func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]
 		if model != "" {
 			groupModels = append(groupModels, model)
 		}
-		if candidates != nil {
-			candidates[group.GroupID] = groupModels
-		}
 		for _, name := range groupModels {
 			models[name] = struct{}{}
 		}
@@ -341,7 +370,7 @@ func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]
 }
 
 func groupRankingHistoryScope(since time.Time, model string) (string, []any) {
-	scope := groupRankingRequestsSQL
+	scope := groupRankingMembership
 	var args []any
 	if !since.IsZero() {
 		scope += " AND r.started_at >= ?"
@@ -360,7 +389,7 @@ func loadGroupRankingMetrics(ctx context.Context, tx *sql.Tx, groups []groupRank
 			`+codexRequestFirstByte+` AS first_byte_us, d.output_tokens, d.input_tokens, d.cached_tokens,
 			COALESCE(u.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) AS input_status,
 			COALESCE(u.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) AS cached_status
-		`+scope+`
+		`+groupRankingRequestBase+rankingUsageJoin+scope+`
 	), samples AS (
 		SELECT matching_requests.*, `+codexRequestMetricSamplesSQL+` FROM matching_requests
 	)
@@ -393,76 +422,57 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 	if err != nil {
 		return err
 	}
-	query := `SELECT r.group_id, bill.status, bill.reason, bill.amount, bill.currency,
-		fees.standard_amount, fees.currency, d.input_tokens, d.output_tokens,
-        r.model, r.status='success' AND COALESCE(u.input_status,'valid')='valid' AND COALESCE(u.cached_status,'valid')='valid',
-        d.cached_tokens, COALESCE(fees.price_version,''), COALESCE(fees.input_price_per_million,''), COALESCE(fees.output_price_per_million,''),
-        COALESCE(fees.long_context,0), COALESCE(fees.long_context_threshold,0),
-        COALESCE(fees.long_context_input_multiplier,''), COALESCE(fees.long_context_output_multiplier,''), cache.basis ` +
-		scope
-	rows, err := tx.QueryContext(ctx, query+" AND (r.status='success' OR bill.status='matched')", args...)
+	// Group only identical pricing inputs. Validate the single-request amount
+	// before applying multiplicity; never price a batch as one long prompt.
+	query := `WITH prices AS (
+ SELECT r.group_id, BINARY fees.standard_amount AS standard_cost, d.input_tokens, d.output_tokens, d.cached_tokens,
+ BINARY r.model AS model_key, BINARY COALESCE(fees.price_version,'') AS version_key,
+ fees.input_price_per_million, fees.output_price_per_million, fees.long_context,
+ COALESCE(fees.long_context_threshold,0) AS threshold_tokens,
+ COALESCE(fees.long_context_input_multiplier,'') AS long_input, COALESCE(fees.long_context_output_multiplier,'') AS long_output,
+ IF(JSON_VALID(cache.basis), BINARY JSON_OBJECT('version',JSON_EXTRACT(cache.basis,'$.version'),
+ 'cached_price',JSON_EXTRACT(cache.basis,'$.cached_price'),'long_cached_price',JSON_EXTRACT(cache.basis,'$.long_cached_price')),NULL) AS cache_prices ` +
+		groupRankingCostsSQL + scope + ` AND r.status='success' AND fees.standard_amount IS NOT NULL AND BINARY fees.currency='USD'
+ AND fees.input_price_per_million IS NOT NULL AND fees.output_price_per_million IS NOT NULL
+ AND d.cached_tokens IS NOT NULL AND d.input_tokens IS NOT NULL AND d.output_tokens IS NOT NULL
+ AND COALESCE(u.input_status,'valid')='valid' AND COALESCE(u.cached_status,'valid')='valid')
+ SELECT group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
+ input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
+ FROM prices GROUP BY group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
+ input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices`
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
 	indexes := make(map[int64]int, len(groups))
-	type costTotals struct {
-		amount, standard big.Rat
-		pricing          rankingPricing
-	}
-	costs := make([]costTotals, len(groups))
+	costs := make([]rankingPricing, len(groups))
 	for index, group := range groups {
 		indexes[group.GroupID] = index
 	}
 	for rows.Next() {
-		var groupID int64
-		var status, reason, amount, currency, standardAmount, standardCurrency sql.NullString
-		var input, output sql.NullInt64
-		var eligible bool
-		var version string
+		var groupID, input, output, cached, count int64
+		var standard, version string
 		var basis []byte
-		var snap codexRequestCostSnapshot
-		if err := rows.Scan(&groupID, &status, &reason, &amount, &currency, &standardAmount, &standardCurrency, &input, &output,
-			&snap.Model, &eligible, &snap.CachedTokens, &version, &snap.InputPricePerMillion, &snap.OutputPricePerMillion,
-			&snap.LongContext, &snap.LongContextThreshold, &snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis); err != nil {
+		snap := codexRequestCostSnapshot{Currency: "USD", CachedTokens: &cached}
+		if err := rows.Scan(&groupID, &standard, &input, &output, &cached, &snap.Model, &version,
+			&snap.InputPricePerMillion, &snap.OutputPricePerMillion, &snap.LongContext, &snap.LongContextThreshold,
+			&snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis, &count); err != nil {
 			return err
 		}
 		index, exists := indexes[groupID]
-		if !exists {
+		if !exists || groups[index].DeclaredMultiplier == nil {
 			continue
 		}
-		group := &groups[index]
-		if status.Valid && status.String == "matched" && (!reason.Valid ||
-			reason.String != "ownership_conflict" && reason.String != "amount_conflict" && reason.String != "settlement_anomaly") {
-			group.Matched++
-		}
-		billAmount, billCurrency := nullableStringPointer(amount), nullableStringPointer(currency)
-		standard := &codexRequestMoney{Amount: nullableStringPointer(standardAmount), Currency: nullableStringPointer(standardCurrency)}
-		inputTokens, outputTokens := nullableInt64Pointer(input), nullableInt64Pointer(output)
-		totals := &costs[index]
-		if eligible && group.DeclaredMultiplier != nil && standardCurrency.String == "USD" {
-			snap.Currency, snap.GroupMultiplier = standardCurrency.String, group.quote
-			rate := prices[[2]string{priceModel(snap.Model), version}]
-			totals.pricing.record(snap, inputTokens, outputTokens, standard.Amount, basis, rate)
-		}
-		comparable, _ := codexRequestBillingComparison(status.String, billAmount, billCurrency, standard, inputTokens, outputTokens)
-		if !comparable {
-			continue
-		}
-		billValue, _ := requestBillingDecimal(billAmount)
-		standardValue, _ := requestBillingDecimal(standard.Amount)
-		totals.amount.Add(&totals.amount, billValue)
-		totals.standard.Add(&totals.standard, standardValue)
-		group.Comparable++
+		rate := prices[[2]string{priceModel(snap.Model), version}]
+		costs[index].recordN(snap, &input, &output, &standard, basis, rate, count)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	for index := range groups {
-		group, totals := &groups[index], &costs[index]
-		group.ActualMultiplier = rankingRatio(&totals.amount, &totals.standard)
-		totals.pricing.apply(group)
+		costs[index].apply(&groups[index])
 	}
 	return nil
 }
@@ -486,7 +496,11 @@ type rankingPricing struct {
 }
 
 func (p *rankingPricing) record(snap codexRequestCostSnapshot, input, output *int64, standard *string, raw []byte, rate priceRate) {
-	base, ok := requestBillingDecimal(standard)
+	p.recordN(snap, input, output, standard, raw, rate, 1)
+}
+
+func (p *rankingPricing) recordN(snap codexRequestCostSnapshot, input, output *int64, standard *string, raw []byte, rate priceRate, count int64) {
+	base, ok := requestDecimal(standard)
 	if !ok || base.Sign() <= 0 || snap.CachedTokens == nil || (snap.LongContext && snap.LongContextThreshold <= 0) {
 		return
 	}
@@ -516,21 +530,25 @@ func (p *rankingPricing) record(snap codexRequestCostSnapshot, input, output *in
 			return
 		}
 		v, _ := new(big.Rat).SetString(price)
-		sum.Add(sum, v.Mul(v, big.NewRat(tokens, 1)))
+		v.Mul(v, big.NewRat(tokens, 1))
+		if count > 1 {
+			v.Mul(v, big.NewRat(count, 1))
+		}
+		sum.Add(sum, v)
 	}
 	add(&p.FullInput, b.InputPrice, *input)
 	add(&p.CachedInput, b.CachePrice, *input)
 	add(&p.Output, b.OutputPrice, *output)
-	p.Count++
-	p.Input += *input
-	p.Hits += *snap.CachedTokens
+	p.Count += count
+	p.Input += *input * count
+	p.Hits += *snap.CachedTokens * count
 }
 
 func (p *rankingPricing) apply(g *groupRanking) {
 	if g.DeclaredMultiplier == nil || p.Count == 0 {
 		return
 	}
-	quote, ok := requestBillingDecimal(g.quote)
+	quote, ok := requestDecimal(g.quote)
 	if !ok {
 		return
 	}

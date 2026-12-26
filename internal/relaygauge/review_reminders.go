@@ -26,7 +26,7 @@ func (s *store) processReviewReminders(now time.Time) error {
 		clock = now.UnixMilli()
 	}
 	for range notificationPageSize {
-		var found bool
+		var found, notify bool
 		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			var runID, generatedMS, minutes int64
 			err := tx.QueryRowContext(ctx, `SELECT run_id,generated_ms,interval_minutes FROM review_reminders
@@ -64,11 +64,33 @@ func (s *store) processReviewReminders(now time.Time) error {
 			if changed, err := result.RowsAffected(); err != nil || changed == 0 || !active {
 				return err
 			}
+			notify = true
 			return notifyReviewReminder(ctx, tx, runID)
 		})
 		if err != nil || !found {
 			return err
 		}
+		if notify {
+			signalBackground(s.feishuWake)
+		}
 	}
 	return nil
+}
+
+func (s *store) reminderTick() (time.Time, error) {
+	start := time.Now()
+	var delay sql.NullInt64
+	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT IF(enabled,(SELECT MIN(generated_ms) FROM review_reminders)+interval_minutes*60000-CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),NULL) FROM review_reminder_settings WHERE id=1`).Scan(&delay)
+	})
+	if err != nil || !delay.Valid {
+		return time.Time{}, err
+	}
+	if delay.Int64 > 0 {
+		return start.Add(time.Duration(delay.Int64) * time.Millisecond), nil
+	}
+	if err := s.processReviewReminders(time.Time{}); err != nil {
+		return time.Time{}, err
+	}
+	return time.Now(), nil
 }

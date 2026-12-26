@@ -18,6 +18,7 @@ access-password
 database-password
 master-key
 node-id
+service-nodes.json
 
 # Downloaded bundles carry private workbench origins.
 relaygauge-browser-extension*.zip

@@ -79,6 +79,7 @@
   let keyRevoked = false;
   let keyViewVersion = 0;
   let detectionResume;
+  let relaySettingsRead;
   let groupViewOrigin;
 
   openWorkspaceRoute = (model, onReturn) => showWorkspacePage("models", { model, onReturn });
@@ -95,7 +96,7 @@
   }
 
   function showWorkspacePage(page, {
-    model = "", onReturn, step, preserveRoutes = false, refreshRankings = false, subpageParent = "overview",
+    model = "", onReturn, step, preserveRoutes = false, refreshRankings = false, deferRankings = false, subpageParent = "overview",
   } = {}) {
     if (writing) return;
     const previousPage = currentPage;
@@ -133,12 +134,12 @@
     }
     window.scrollTo(0, 0);
     overview.showPage(page);
-    if (page === "overview" || (page === "models" && (!preserveRoutes || qualitySettings))) void readRelaySettings();
+    if (page === "overview" || (page === "models" && (!preserveRoutes || qualitySettings))) relaySettingsRead = readRelaySettings();
     if (page === "official-prices") void officialPrices.open();
     else if (previousPage === "official-prices") officialPrices.leave();
     if (page === "proxies") void proxyUI.open();
     else if (previousPage === "proxies") proxyUI.leave();
-    if (groupsView && (refreshRankings || rankingGroups === null)) void loadGroupRankings();
+    if (groupsView && !deferRankings && (refreshRankings || rankingGroups === null)) void loadGroupRankings();
     if (step === "key") byId("codex-key-title").focus();
     else if (step === "route" || model) byId("codex-relay-models-title").focus();
     else if (previousPage) (groupsView ? byId("history-title") : section.querySelector("h1")).focus({ preventScroll: true });
@@ -148,22 +149,25 @@
     if (currentPage === "groups") return focusGroupDetectionTarget(target);
     const origin = { page: currentPage, model: targetModel, onReturn: returnToRequest, x: window.scrollX, y: window.scrollY };
     groupViewOrigin = captureGroupView();
-    detectionResume = () => {
+    detectionResume = async () => {
       restoreGroupView(groupViewOrigin);
       groupViewOrigin = undefined;
       if (!showWorkspacePage(origin.page, { model: origin.model, onReturn: origin.onReturn, preserveRoutes: true })) return;
+      const visit = pageVisit;
+      await relaySettingsRead;
+      if (visit !== pageVisit) return;
       window.scrollTo(origin.x, origin.y);
       onResume?.();
       if (trigger.isConnected && !trigger.closest("[hidden]") && !trigger.disabled) trigger.focus({ preventScroll: true });
     };
     const model = target.model || "";
-    showWorkspacePage("groups");
+    showWorkspacePage("groups", { deferRankings: true });
     byId("detection-back").textContent = `返回${sourceLabel}`;
     byId("detection-back").hidden = false;
     void setGroupDetectionScope({
       model, targets: [target],
       context: `正在查看 ${model} 在此分组的检测作品。`,
-    }).then(() => focusGroupDetectionTarget(target));
+    }).then(loaded => loaded && focusGroupDetectionTarget(target));
     return true;
   };
 
@@ -178,10 +182,10 @@
 
   function restoreGroupView(view) {
     if (!view) return;
-    byId("history-ranking-model").value = view.model;
+    selectRankingModel(view.model);
     byId("history-ranking-period").value = view.period;
     byId("history-passed-only").checked = view.excludeFailed;
-    void clearGroupDetectionScope();
+    clearGroupDetectionScope();
   }
 
   openWorkspaceGroupSelection = (model, trigger, sourceLabel, onResume) => {
@@ -189,15 +193,18 @@
     if (!groups.length) return goToStations();
     const origin = { page: currentPage, model: targetModel, onReturn: returnToRequest, x: window.scrollX, y: window.scrollY };
     groupViewOrigin = captureGroupView();
-    detectionResume = () => {
+    detectionResume = async () => {
       restoreGroupView(groupViewOrigin);
       groupViewOrigin = undefined;
       if (!showWorkspacePage(origin.page, { model: origin.model, onReturn: origin.onReturn, preserveRoutes: true })) return;
+      const visit = pageVisit;
+      await relaySettingsRead;
+      if (visit !== pageVisit) return;
       window.scrollTo(origin.x, origin.y);
       onResume?.();
       if (trigger?.isConnected && !trigger.closest("[hidden]") && !trigger.disabled) trigger.focus({ preventScroll: true });
     };
-    showWorkspacePage("groups");
+    showWorkspacePage("groups", { deferRankings: true });
     byId("detection-back").textContent = `返回${sourceLabel}`;
     byId("detection-back").hidden = false;
     const targets = groups.map(group => ({ station_id: group.station_id, group_id: group.id, model }));
@@ -632,7 +639,7 @@
       const testChannel = channels.find(channel => channel.group?.models.includes(model) && channel.status === "available") ||
         channels.find(channel => channel.group?.models.includes(model));
       const available = testChannel && route?.quality_status !== "unavailable";
-      const judgment = route?.quality_status || (group && detectionConclusions.get(historyRowKey(group.station_id, group.id, model))?.judgment);
+      const judgment = route?.quality_status;
       const [label, tone] = judgment === "paused" ? ["无过关渠道", "warn"] :
         judgment === "override" ? ["临时放行中", "warn"] :
         !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
@@ -1178,8 +1185,8 @@
     } else if (currentPage === "models") {
       void readEgress();
       if (qualitySettings && !routeDialog.open) void readRelaySettings();
-    } else if (currentPage === "requests") {
-      void overview.refreshRequests();
+    } else if (currentPage === "requests" || overviewSubpages.has(currentPage)) {
+      overview.pageVisibilityChanged(true);
     }
   });
   returnButton.addEventListener("click", () => returnToRequest?.());

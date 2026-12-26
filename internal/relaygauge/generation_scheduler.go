@@ -15,47 +15,55 @@ func lockGenerationScheduler(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (s *store) wakeScheduler() {
-	select {
-	case s.schedulerWake <- struct{}{}:
-	default:
-	}
+	signalBackground(s.schedulerWake)
+	signalBackground(s.autoWake)
 }
 
 func (s *store) scheduleGenerations() {
 	defer s.group.Done()
-	reap := time.NewTicker(5 * time.Second)
-	defer reap.Stop()
-	autoCheck := time.NewTicker(5 * time.Second)
-	defer autoCheck.Stop()
-	retry := time.NewTicker(2 * time.Second)
-	defer retry.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-reap.C:
-			// A failed query is not proof that a peer has stopped. Retry on the next tick.
-			_ = s.reapStoppedInstances()
-			continue
-		case <-autoCheck.C:
-			_ = s.processReviewReminders(time.Time{})
-			_ = s.processAutoPelican()
-		case <-retry.C:
-			_ = s.drainAutoPelican()
-		case <-s.schedulerWake:
-			_ = s.processAutoPelican()
+	runBackground(s.ctx, s.schedulerWake, func() (time.Time, error) {
+		start := time.Now()
+		var err error
+		for {
+			more, e := s.dispatchNextGeneration()
+			if !more {
+				err = e
+				break
+			}
 		}
-		for s.dispatchNextGeneration() {
+		err = errors.Join(err, s.dispatchNextFingerprint())
+		s.queueMu.Lock()
+		defer s.queueMu.Unlock()
+		switch {
+		case len(s.pendingTasks)+len(s.fingerprintPending) > 0:
+			// Another owner may release a global slot without a local event.
+			return start.Add(900 * time.Millisecond), err
+		case len(s.fingerprintCancels) > 0:
+			return start.Add(1900 * time.Millisecond), err
 		}
-		s.dispatchNextFingerprint()
-	}
+		return time.Time{}, err
+	})
 }
 
-func (s *store) dispatchNextGeneration() bool {
+// A peer can accept and die between two ordinary discovery rounds. Only the
+// indexed existence check is unconditional; never infer death from a timeout.
+func (s *store) instanceTick() (time.Time, error) {
+	next := time.Now().Add(5 * time.Second)
+	var active bool
+	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('running','queued')) OR EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE status IN ('running','queued'))`).Scan(&active)
+	})
+	if err == nil && active {
+		err = s.reapStoppedInstances()
+	}
+	return next, err
+}
+
+func (s *store) dispatchNextGeneration() (bool, error) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	if s.closed || s.ctx.Err() != nil || len(s.pendingTasks) == 0 {
-		return false
+		return false, nil
 	}
 	var task runTask
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
@@ -113,11 +121,12 @@ func (s *store) dispatchNextGeneration() bool {
 		return startPelicanRun(ctx, tx, id)
 	})
 	if err != nil || task.id == 0 {
-		return false
+		return false, err
 	}
+	s.signalWorkbench()
 	delete(s.pendingTasks, task.id)
 	s.group.Go(func() { s.completeRun(task) })
-	return true
+	return true, nil
 }
 
 func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
@@ -147,13 +156,21 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 	if err := notifyInterruptedRuns(ctx, tx, instance); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE generation_jobs SET phase = 'finished'
+	result, err := tx.ExecContext(ctx, `UPDATE generation_jobs SET phase = 'finished'
 		WHERE instance_id = ? AND phase IN ('queued', 'running')`, instance)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n > 0 {
+		_, err = tx.ExecContext(ctx, worksChanged)
+	}
 	return err
 }
 
 func (s *store) reapStoppedInstances() error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	var changed bool
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT instance_id FROM (SELECT instance_id FROM generation_jobs WHERE phase IN ('queued', 'running')
 			UNION SELECT accepted_instance FROM model_fingerprint_runs WHERE status IN ('queued','running')) owners
             WHERE IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), instance_id)) = 1`, instanceLockPrefix)
@@ -183,6 +200,13 @@ func (s *store) reapStoppedInstances() error {
 				return err
 			}
 		}
+		changed = true
 		return nil
 	})
+	if err == nil && changed {
+		s.signalWorkbench()
+		s.wakeScheduler()
+		signalBackground(s.feishuWake)
+	}
+	return err
 }

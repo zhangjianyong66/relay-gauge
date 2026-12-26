@@ -19,7 +19,7 @@
   const fingerprintHistory = byId("preview-fingerprint-history");
   const fingerprintResult = byId("preview-fingerprint-result");
   const savingReviews = new Set();
-  let fingerprintReadNumber = 0;
+  let fingerprintRequest;
   let fingerprintTimer;
   let currentReview;
 
@@ -200,17 +200,19 @@
 
   async function loadFingerprintRuns() {
     const review = currentReview;
-    if (!review) return;
+    if (!review || document.visibilityState === "hidden") return;
     const workID = review.run.id;
-    const readNumber = ++fingerprintReadNumber;
+    fingerprintRequest?.abort();
+    fingerprintRequest = new AbortController();
+    const { signal } = fingerprintRequest;
     window.clearTimeout(fingerprintTimer);
     try {
       const query = "?work_id=" + encodeURIComponent(workID);
       const [history, status] = await Promise.all([
-        request("/api/model-fingerprint/runs" + query, undefined, { method: "GET" }),
-        request("/api/model-fingerprint/status" + query, undefined, { method: "GET" }).catch(() => null),
+        request("/api/model-fingerprint/runs" + query, undefined, { signal }),
+        request("/api/model-fingerprint/status" + query, undefined, { signal }).catch(() => null),
       ]);
-      if (readNumber !== fingerprintReadNumber || currentReview !== review) return;
+      if (signal.aborted || currentReview !== review) return;
       review.route = status?.current_route;
       review.enabled = Boolean(status?.enabled && review.route);
       review.history = (history || []).filter(item => item.work_id === workID);
@@ -222,7 +224,7 @@
         fingerprintTimer = window.setTimeout(loadFingerprintRuns, 2000);
       }
     } catch (error) {
-      if (currentReview === review && readNumber === fingerprintReadNumber) setFingerprintMessage(error.message, true);
+      if (currentReview === review && !signal.aborted) setFingerprintMessage(error.message, true);
     }
   }
 
@@ -253,24 +255,43 @@
     }
   }
 
-  function reviewSequence(run) {
-    return runs.filter((item) => item.station_id === run.station_id && item.group_id === run.group_id && item.status === "success");
+  async function readReview(review) {
+    if (document.visibilityState === "hidden") return;
+    review.controller?.abort();
+    review.controller = new AbortController();
+    const { signal } = review.controller;
+    let data;
+    try {
+      data = await request(`/api/workbench/review?id=${review.run.id}`, undefined, { signal });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      return;
+    }
+    if (currentReview !== review || signal.aborted) return;
+    review.navigation = data;
+    if (data.current) review.run = data.current;
+    renderReview();
+    return data;
+  }
+
+  function refreshReview() {
+    const review = currentReview;
+    if (!review || savingReviews.has(review.run.id)) return;
+    void readReview(review).catch(error => {
+      if (currentReview === review) setMessage(`读取相邻作品失败。${error.message}`, true);
+    });
   }
 
   function renderNavigation(run) {
-    const sequence = reviewSequence(run);
-    const index = sequence.findIndex((item) => item.id === run.id);
-    const saving = savingReviews.has(run.id);
-    navigationButtons.previous.disabled = saving || index <= 0;
-    navigationButtons.next.disabled = saving || index < 0 || index >= sequence.length - 1;
-    navigationButtons.previous.hidden = index < 0;
-    navigationButtons.next.hidden = index < 0;
+    for (const [direction, button] of Object.entries(navigationButtons)) {
+      button.hidden = false;
+      button.disabled = savingReviews.has(run.id) || !currentReview.navigation?.[direction];
+    }
   }
 
   function renderReview() {
     if (!currentReview) return;
-    const run = runs.find((item) => item.id === currentReview.run.id) || currentReview.run;
-    currentReview.run = run;
+    const run = currentReview.run;
     const judgment = run.judgment;
     reviewLabel.textContent = `本作品的判断 · ${judgmentNames[judgment] || "待判断"}`;
     for (const [value, button] of Object.entries(reviewButtons)) {
@@ -280,7 +301,22 @@
     renderNavigation(run);
   }
 
+  function stopPreviewReads() {
+    window.clearTimeout(fingerprintTimer);
+    fingerprintRequest?.abort();
+    currentReview?.controller?.abort();
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") stopPreviewReads();
+    else if (currentReview) {
+      refreshReview();
+      void loadFingerprintRuns();
+    }
+  });
+
   function showReview(run, nextReview) {
+    stopPreviewReads();
     reviewPanel.hidden = run.status !== "success" || run.group_id == null;
     currentReview = reviewPanel.hidden ? null : { run, nextReview };
     fingerprintHistory.replaceChildren();
@@ -291,6 +327,7 @@
     setMessage();
     if (currentReview) {
       renderReview();
+      refreshReview();
       renderFingerprint();
       void loadFingerprintRuns();
     }
@@ -302,25 +339,15 @@
 
   function navigateReview(direction) {
     if (!currentReview) return;
-    const sequence = reviewSequence(currentReview.run);
-    const index = sequence.findIndex((item) => item.id === currentReview.run.id);
-    const target = sequence[index + direction];
+    const target = currentReview.navigation?.[direction < 0 ? "previous" : "next"];
     if (target) openPreview(target, currentReview.nextReview);
-  }
-
-  function nextUnjudgedReview(runID) {
-    const currentIndex = runs.findIndex((item) => item.id === runID);
-    if (currentIndex < 0) return null;
-    const current = runs[currentIndex];
-    return runs.slice(currentIndex + 1).find((item) =>
-      item.station_id === current.station_id && item.group_id === current.group_id &&
-      item.status === "success" && !item.judgment) || null;
   }
 
   async function saveReview(judgment) {
     const review = currentReview;
     if (!review || reviewButtons[judgment].disabled) return;
     const runId = review.run.id;
+    review.controller?.abort();
     savingReviews.add(runId);
     setMessage("正在保存判断…");
     renderReview();
@@ -328,7 +355,11 @@
       const result = await request(`/api/runs/${runId}/judgment`, { judgment });
       review.run = { ...review.run, judgment: result.judgment };
       runs = runs.map((run) => run.id === runId ? { ...run, judgment: result.judgment } : run);
-      renderHistory();
+      for (const { row } of historyGroups.values()) {
+        if (row?.history) row.history = row.history.map(run => run.id === runId ? { ...run, judgment: result.judgment } : run);
+      }
+      if (watchingGroups()) renderHistory();
+      const refresh = watchingGroups() && loadState({ changed: true });
       if (currentReview === review && previewDialog.open) {
         if (review.nextReview) {
           try {
@@ -341,12 +372,18 @@
             if (currentReview === review) setMessage("已保存判断，下一份作品读取失败，请从铃铛继续。", true);
           }
         } else {
-          const next = nextUnjudgedReview(runId);
-          if (next) openPreview(next);
-          else setMessage("已保存判断，当前历史中没有更多待判断作品。");
+          try {
+            const nav = await readReview(review);
+            if (nav && currentReview === review && previewDialog.open) {
+              if (nav.pending) openPreview(nav.pending);
+              else setMessage("已保存判断，当前历史中没有更多待判断作品。");
+            }
+          } catch {
+            if (currentReview === review) setMessage("已保存判断，读取下一张作品失败，请重新打开预览。", true);
+          }
         }
       }
-      await loadState();
+      await refresh;
     } catch (error) {
       if (currentReview?.run.id === runId) setMessage(error.message, true);
     } finally {
@@ -366,7 +403,7 @@
   detectionView = {
     render: renderReview,
     showReview,
-    refresh() { if (currentReview) void loadFingerprintRuns(); },
-    closeReview() { currentReview = null; window.clearTimeout(fingerprintTimer); },
+    refresh: refreshReview,
+    closeReview() { stopPreviewReads(); currentReview = null; },
   };
 }

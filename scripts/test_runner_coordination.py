@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 
+from db_traffic import VIEW_SOURCE
 from test_mysql_repeat import synthetic_storage
 
 
@@ -340,14 +341,33 @@ elif "--initialize-insecure" not in sys.argv:
     signal.signal(signal.SIGTERM, stop)
     server = socket.socket(socket.AF_UNIX)
     (events / "runtime").symlink_to(Path(os.environ["PELICAN_TEST_MYSQL_SOCKET"]).parent)
-    server.bind(os.environ["PELICAN_TEST_MYSQL_SOCKET"])
+    # 入口以 socket 文件出现为就绪事件，监听成功后再原子发布。
+    path = Path(os.environ["PELICAN_TEST_MYSQL_SOCKET"])
+    pending = path.with_name("pending")
+    server.bind(str(pending))
     server.listen()
+    pending.rename(path)
     while True: server.accept()[0].close()
 ''')
         tree = self.trees[0]
         package = tree / "internal/relaygauge"
         package.mkdir(parents=True)
         (package / "fixture_test.go").write_text("func TestSynthetic(t *testing.T) {}\n")
+        # race 在启动 Go 替身前构建页面 overlay；合成仓库也要提供完整的读取契约。
+        (package / "db_traffic_test.go").write_text("package relaygauge\n")
+        (package / "db_traffic_workload_test.go").write_text('trafficWork{Contract: "workbench"}')
+        views = tree / VIEW_SOURCE
+        views.parent.mkdir()
+        views.write_text("package relaygauge\n")
+        app = "/api/state /api/group-rankings"
+        overview = ("/api/codex/overview/period /api/codex/requests /api/codex/channel-stats "
+                    "/api/codex/overview/live /api/codex/overview/trend")
+        (tree / "web").mkdir()
+        (tree / "web/app.js").write_text(app)
+        (tree / "web/relay-overview.js").write_text(overview)
+        (package / "http.go").write_text(app + " " + overview)
+        (package / "codex_channel_stats_http.go").touch()
+        (package / "group_rankings.go").touch()
         (tree / "scripts/test_run_tests.py").write_text('''import json
 from check_mysql_faults import REQUIRED_SELF_TESTS
 print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
@@ -356,12 +376,19 @@ print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
         self.git(tree, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
         return tree
 
+    def wait_for_race_event(self, process, event):
+        expected = process.events / event
+        stopping = process.events / "stopping"
+        self.until(lambda: expected.exists() or stopping.exists() or process.poll() is not None)
+        self.assertIsNone(process.poll(), f"等待 {event} 时任务已退出")
+        self.assertTrue(expected.exists(), f"尚未进入 {event} 就开始停机")
+
     def test_interrupted_holder_retains_lock_until_cleanup_then_reruns(self):
         tree = self.race_fixture()
         owner = self.start(tree, "race", "--formal")
-        self.until(lambda: (owner.events / "testing").exists())
+        self.wait_for_race_event(owner, "testing")
         owner.terminate()
-        self.until(lambda: (owner.events / "stopping").exists())
+        self.wait_for_race_event(owner, "stopping")
         self.assertEqual(self.run_once(self.trees[1], "full")["coordination"]["status"], "busy")
         self.release(owner)
         self.assertEqual(owner.returncode, 130)
@@ -370,7 +397,7 @@ print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
         self.assertTrue((owner.events / "runtime").is_symlink())
         self.assertFalse((owner.events / "runtime").exists())
         passed = self.start(tree, "race", "--formal")
-        self.until(lambda: (passed.events / "testing").exists())
+        self.wait_for_race_event(passed, "testing")
         waiting = self.waiting(tree, "race", "--formal")
         self.release(passed)
         self.release(waiting)

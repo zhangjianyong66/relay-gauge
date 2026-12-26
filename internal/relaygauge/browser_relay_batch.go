@@ -176,7 +176,7 @@ func (s *relayService) reconcileBrowserRelayGroups(ctx context.Context, connecti
 func (s *store) reconcileBrowserRelayGroups(parent context.Context, connection relayConnection, input browserRelayRequest, isMissing func(relayBinding) bool) (browserRelayResponse, error) {
 	response := browserRelayResponse{ConnectionID: connection.ID, StationID: connection.StationID,
 		Results: []browserRelayGroupResult{}, Create: []browserRelayCreate{}}
-	err := s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		current, err := requireRelayConnectionMode(ctx, tx, connection.ID, connection.Revision, true)
 		if err != nil {
 			return err
@@ -220,10 +220,17 @@ func (s *store) reconcileBrowserRelayGroups(parent context.Context, connection r
 				LocalGroupID: binding.LocalGroupID, Kind: "group", Status: "unavailable", Message: "远端已下掉此分组。",
 			})
 		}
+		if len(missing) > 0 {
+			return invalidateProbeInputs(ctx, tx, current.StationID)
+		}
 		return nil
 	})
 	if err != nil {
 		return browserRelayResponse{}, err
+	}
+	if len(response.Results) > 0 {
+		s.probes.invalidate(false)
+		signalBackground(s.autoWake)
 	}
 	for _, blocked := range input.BlockedGroups {
 		response.Results = append(response.Results, blocked.result(connection.Provider))

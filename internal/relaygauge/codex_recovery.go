@@ -41,7 +41,7 @@ func (s *store) recoverCodexRequests() {
 }
 
 func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.Time) (map[string]time.Time, int64, error) {
-	conn, err := s.db.Conn(ctx)
+	conn, _, err := s.borrow(ctx, s.db, false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -49,12 +49,7 @@ func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.
 	if err = s.target.checkConnection(ctx, conn); err != nil {
 		return nil, 0, err
 	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return nil, 0, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM codex_relay_requests WHERE `+unlockedRunning+`
+	rows, err := conn.QueryContext(ctx, `SELECT id FROM codex_relay_requests WHERE `+unlockedRunning+`
  ORDER BY started_at,id LIMIT 500`, codexRequestLockPrefix)
 	if err != nil {
 		return nil, 0, err
@@ -84,6 +79,11 @@ func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.
 	if len(ids) == 0 {
 		return next, 0, nil
 	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
 	in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
 	result, err := tx.ExecContext(ctx, `UPDATE codex_relay_requests SET status='disconnected',
  error='请求锁已释放，未能保存最终状态，实际结束时间未知。' WHERE `+unlockedRunning+" AND id IN "+in, append([]any{codexRequestLockPrefix}, ids...)...)
@@ -105,11 +105,12 @@ func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.
  SELECT id FROM codex_relay_requests WHERE id IN `+in, ids...); err != nil {
 		return nil, 0, err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM codex_relay_request_live_metrics WHERE request_id IN "+in, ids...); err != nil {
+	if err = s.queueRanking(ctx, tx, ids...); err != nil {
 		return nil, 0, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, 0, err
 	}
+	signalBackground(s.rankingWake)
 	return next, n, nil
 }

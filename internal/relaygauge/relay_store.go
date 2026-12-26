@@ -200,6 +200,8 @@ func (s *store) createRelayTables(ctx context.Context) error {
 			key_ciphertext MEDIUMBLOB NULL,
 			UNIQUE KEY relay_active_key_operation (connection_id, active_group_hash)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		// An obsolete log-only permission failure must not block sync or quotes.
+		`UPDATE relay_newapi_access SET issue='' WHERE issue='用量 · 查看'`,
 		`CREATE TABLE IF NOT EXISTS codex_relay_billing_recheck_runs (
 			run_key VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
@@ -321,7 +323,7 @@ func (s *store) saveRelayConnection(input relayConnection) (relayConnection, err
 	}
 	identity := relayIdentity(input.Provider, input.PanelURL, input.AccountID)
 	var connection relayConnection
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var previousSession []byte
 		previous, err := scanRelayConnection(tx.QueryRowContext(ctx, `SELECT `+relayConnectionFields+`, session_ciphertext
 			FROM relay_connections WHERE identity_hash = ? FOR UPDATE`, identity[:]), &previousSession)
@@ -576,8 +578,10 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 	for _, id := range remoteIDs {
 		remoteGroups[id] = true
 	}
-	return s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser); err != nil {
+	var changed bool
+	err := s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
+		connection, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser)
+		if err != nil {
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT group_id, remote_id FROM relay_group_bindings WHERE connection_id = ? AND unavailable = 0`, connectionID)
@@ -607,8 +611,17 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 				return err
 			}
 		}
+		changed = len(missing) > 0
+		if changed {
+			return invalidateProbeInputs(ctx, tx, connection.StationID)
+		}
 		return nil
 	})
+	if err == nil && changed {
+		s.probes.invalidate(false)
+		signalBackground(s.autoWake)
+	}
+	return err
 }
 
 func (s *store) matchBrowserRelayGroup(connection relayConnection, input relayGroupInput) (relayBinding, error) {
@@ -745,7 +758,7 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 	if err := validateGroupText("分组名称", group.Name); err != nil {
 		return groupView{}, err
 	}
-	err = s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		connection, err := requireRelayConnectionMode(ctx, tx, input.ConnectionID, input.Revision, input.Browser)
 		if err != nil {
 			return err
@@ -970,6 +983,9 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			connection.StationID).Scan(&firstGroupID); err != nil {
 			return err
 		}
+		if err := invalidateProbeInputs(ctx, tx, connection.StationID); err != nil {
+			return err
+		}
 		if group.ID == firstGroupID {
 			if _, err := tx.ExecContext(ctx, `UPDATE stations SET model = ? WHERE id = ?`, group.Model, connection.StationID); err != nil {
 				return err
@@ -978,6 +994,10 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 		}
 		return nil
 	})
+	if err == nil {
+		s.probes.invalidate(false)
+		signalBackground(s.autoWake)
+	}
 	return group, err
 }
 

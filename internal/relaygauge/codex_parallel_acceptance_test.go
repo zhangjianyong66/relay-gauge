@@ -21,8 +21,7 @@ import (
 )
 
 func TestCodexParallelAcceptanceMySQL(t *testing.T) {
-	first, db := openRelayTestStore(t)
-	second := secondRelayTestStore(t, db)
+	first, second, db := testNodePair(t)
 	nodes := []string{"fixture-local", "fixture-cloud"}
 	first.node, second.node = nodes[0], nodes[1]
 	const (
@@ -162,6 +161,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		handler.responses = responses.NewProxy(s.authorizeCodexKey, s.responsesUpstream, transport)
 		handler.responses.SetTransportOverride(transport)
 		handler.responses.SetRecorder(s.recordCodexRequest)
+		handler.responses.SetLiveObserver(handler.activeRequests.update)
 		handler.relay.factory = func(_, panel string) (relayprotocol.Protocol, error) {
 			protocol, ok := panels[panel]
 			if !ok {
@@ -195,10 +195,10 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		}
 		return data.Key
 	}
-	listRecords := func(t *testing.T, bench int) []codexRelayRequestView {
+	listRecords := func(t *testing.T, bench int, path string) []codexRelayRequestView {
 		t.Helper()
 		var data struct{ Requests []codexRelayRequestView }
-		if err := json.Unmarshal(benches[bench].call(t, http.MethodGet, "/api/codex/requests", nil, http.StatusOK), &data); err != nil {
+		if err := json.Unmarshal(benches[bench].call(t, http.MethodGet, path, nil, http.StatusOK), &data); err != nil {
 			t.Fatal(err)
 		}
 		return data.Requests
@@ -311,15 +311,22 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 			t.Fatalf("%s: captured upstream calls = %v, want %v", attempt.label, captured, want)
 		}
 		// Requests start one at a time, so the new workbench ID belongs to this labeled request.
-		for _, row := range listRecords(t, 1-attempt.entry) {
-			if _, known := knownRequests[row.ID]; known {
-				continue
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			rows := listRecords(t, attempt.entry, "/api/codex/active-requests")
+			rows = append(rows, listRecords(t, 1-attempt.entry, "/api/codex/requests")...)
+			for _, row := range rows {
+				if _, known := knownRequests[row.ID]; known {
+					continue
+				}
+				if result.id != "" || row.ID == "" || row.StartedAt == "" || !matchesRoute(row, attempt) ||
+					row.Protocol == nil || *row.Protocol != "responses" || row.Node == nil || *row.Node != nodes[attempt.entry] {
+					t.Fatalf("%s: unexpected workbench record %+v", attempt.label, row)
+				}
+				knownRequests[row.ID], result.id = attempt, row.ID
 			}
-			if result.id != "" || row.ID == "" || row.StartedAt == "" || !matchesRoute(row, attempt) ||
-				row.Protocol == nil || *row.Protocol != "responses" || row.Node == nil || *row.Node != nodes[attempt.entry] {
-				t.Fatalf("%s: unexpected workbench record %+v", attempt.label, row)
+			if result.id != "" || attempt.status == http.StatusUnauthorized || time.Now().After(deadline) {
+				break
 			}
-			knownRequests[row.ID], result.id = attempt, row.ID
 		}
 		if (result.id == "") != (attempt.status == http.StatusUnauthorized) {
 			t.Fatalf("%s: workbench request ID %q for group %q", attempt.label, result.id, attempt.group)
@@ -333,7 +340,11 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 	assertRecord := func(t *testing.T, id, status, reason string) {
 		t.Helper()
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			for _, row := range listRecords(t, 0) {
+			bench, path := 0, "/api/codex/requests"
+			if status == "running" {
+				bench, path = knownRequests[id].entry, "/api/codex/active-requests"
+			}
+			for _, row := range listRecords(t, bench, path) {
 				if row.ID != id || row.Status == "running" && status != "running" {
 					continue
 				}
@@ -345,7 +356,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				if row.Status != status || (row.FinishedAt == nil) != (status == "running") || !reasonMatches {
 					t.Fatalf("workbench request %s: status %q, error %q, finished %t", id, row.Status, row.Error, row.FinishedAt != nil)
 				}
-				wantFirstByte := status != "running" && attempt.group != "" && !attempt.unavailable && attempt.outcome != "server error" && attempt.outcome != "timeout"
+				wantFirstByte := attempt.group != "" && !attempt.unavailable && attempt.outcome != "server error" && attempt.outcome != "timeout"
 				if (row.FirstByteAt != nil) != wantFirstByte || (row.FirstByteMS != nil) != wantFirstByte {
 					t.Fatalf("%s: unexpected first-byte data in %+v", attempt.label, row)
 				}
@@ -443,7 +454,6 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				active = append(active, start(t, clientKey, relayRequest{entry: entry, model: modelM, label: label, outcome: "tool", group: "A", keyID: currentAKeyID, status: http.StatusOK, held: true}))
 				assertRecord(t, active[entry].id, "running", "")
 			}
-			assertActive(t, 0, "all", 2)
 			assertActive(t, 0, "current", 1)
 			assertActive(t, 1, "current", 1)
 			old := clientKey
@@ -470,7 +480,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				if body := finish(t, relay, callID); !strings.Contains(body, `"call_id":"`+callID+`"`) {
 					t.Fatalf("%s did not receive its tool call ID", callID)
 				}
-				assertActive(t, 1, "all", int64(len(active)-entry-1))
+				assertActive(t, 1, "current", int64(len(active)-entry-1))
 				attempt := relayRequest{entry: entry, model: modelM, label: fmt.Sprintf("%s-tool-output-%d", operation, entry), status: http.StatusUnauthorized, toolCallID: callID}
 				if body := readBody(t, start(t, old, attempt)); !strings.Contains(body, `"invalid_api_key"`) {
 					t.Fatalf("%s did not report invalid client key", attempt.label)
@@ -503,7 +513,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 					t.Fatalf("%s: unexpected client response", attempt.label)
 				}
 				assertRecord(t, relay.id, "error", tc.reason)
-				assertActive(t, 0, "all", 0)
+				assertActive(t, 0, "current", 0)
 			})
 		}
 		const unmatched = "gpt-5-codex-no-route"
@@ -517,7 +527,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		relay.cancel()
 		relay.body.Close()
 		assertRecord(t, relay.id, "disconnected", "客户端")
-		assertActive(t, 1, "all", 0)
+		assertActive(t, 1, "current", 0)
 	})
 	t.Run("failed request keeps the station and group after rebinding", func(t *testing.T) {
 		choose(t, modelM, "A")

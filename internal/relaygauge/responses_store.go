@@ -337,7 +337,7 @@ func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int
 }
 
 func (s *store) saveCodexRelayGroup(groupID int64) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := lockCodexModelRoutes(ctx, tx); err != nil {
 			return err
 		}
@@ -358,6 +358,10 @@ func (s *store) saveCodexRelayGroup(groupID int64) error {
 		}
 		return writeCodexModelRoutes(ctx, tx, routes)
 	})
+	if err == nil {
+		signalBackground(s.autoWake)
+	}
+	return err
 }
 
 func (s *store) saveCodexModelRoute(model string, groupID int64) error {
@@ -381,7 +385,7 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 		}
 		seen[groupID] = true
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		data, err := lockCodexModelRoutes(ctx, tx)
 		if err != nil {
 			return err
@@ -419,6 +423,10 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 		}
 		return nil
 	})
+	if err == nil {
+		signalBackground(s.autoWake)
+	}
+	return err
 }
 
 func codexKeyID(digest []byte) string {
@@ -822,6 +830,9 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			return notifyQualityPaused(ctx, tx, pausedRunID)
 		})
+		if upstream.NotificationErr == nil {
+			signalBackground(s.feishuWake)
+		}
 	}
 	return upstream, outcome
 }

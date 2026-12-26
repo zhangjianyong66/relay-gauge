@@ -3,14 +3,13 @@ package relaygauge
 import (
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
 func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Request, minuteDetail bool) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(query["scope"]) > 1 ||
-		(query.Has("scope") && query.Get("scope") != "all" && query.Get("scope") != "current") {
-		writeError(w, http.StatusBadRequest, "请求范围必须是 all 或 current。")
+	if !validRealtimeScope(w, query, err) {
 		return
 	}
 	if !minuteDetail && (len(query["status"]) > 1 || (query.Has("status") && query.Get("status") != "error")) {
@@ -44,10 +43,7 @@ func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
 		return
 	}
-	var node string
-	if query.Get("scope") == "current" {
-		node = h.workspace.node
-	}
+	node := h.workspace.nodeID
 	if minuteDetail {
 		page, pageSize, offset, err := parseListPage(query)
 		if err != nil {
@@ -59,5 +55,30 @@ func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	result, err := h.workspace.codexOverviewWithRecent(r.Context(), node, time.Now(), 10, query.Get("status") == "error")
+	result.Active = h.activeRequests.count()
+	writeStoreResult(w, http.StatusOK, result, err)
+}
+
+func (h *benchmarkHandler) getCodexLive(w http.ResponseWriter, r *http.Request, trend bool) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if !validRealtimeScope(w, query, err) {
+		return
+	}
+	minutes, err := strconv.Atoi(query.Get("minutes"))
+	if !trend && (len(query["minutes"]) != 1 || err != nil || minutes != 5 && minutes != 15 && minutes != 30 && minutes != 60) {
+		writeError(w, http.StatusBadRequest, "指标统计参数无效。")
+		return
+	}
+	if h.workspace == nil {
+		writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
+		return
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if trend {
+		result, err := h.workspace.codexLiveTrend(r.Context(), now)
+		writeStoreResult(w, http.StatusOK, result, err)
+		return
+	}
+	result, err := h.workspace.codexLiveSummary(r.Context(), minutes, now)
 	writeStoreResult(w, http.StatusOK, result, err)
 }

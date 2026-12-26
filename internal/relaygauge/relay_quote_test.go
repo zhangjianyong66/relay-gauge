@@ -2,12 +2,15 @@ package relaygauge
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
 	"time"
+
+	"relaygauge/internal/responses"
 )
 
 func TestSaveRelayQuoteRefreshesTimeAndKeepsZero(t *testing.T) {
@@ -44,124 +47,11 @@ func TestSaveRelayQuoteRefreshesTimeAndKeepsZero(t *testing.T) {
 	}
 }
 
-func TestQuoteDeviationQueryRunsWithNoComparableBillingMySQL(t *testing.T) {
-	parallelDatabaseTest(t)
-	_, db := openRelayTestStore(t)
-	tx, err := db.BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	deviated, err := quoteDeviation(context.Background(), tx, 0, time.Now().UnixMilli())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if deviated {
-		t.Fatal("empty billing history triggered quote recheck")
-	}
-}
-
-func TestQuoteDeviationUsesNewestThreeConsecutiveComparableBillsMySQL(t *testing.T) {
-	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
-	groupID := saveCodexFixtureGroup(t, s, "quote-deviation", "gpt-5.4")
-	var connectionID int64
-	var remoteID string
-	if err := db.QueryRow(`SELECT connection_id,remote_id FROM relay_group_bindings WHERE group_id=?`, groupID).
-		Scan(&connectionID, &remoteID); err != nil {
-		t.Fatal(err)
-	}
-	var identity []byte
-	if err := db.QueryRow(`SELECT identity_hash FROM relay_connections WHERE id=?`, connectionID).Scan(&identity); err != nil {
-		t.Fatal(err)
-	}
-	accountHash := hex.EncodeToString(identity)
-	if _, err := db.Exec(`UPDATE relay_group_quotes SET multiplier=.035 WHERE group_id=?`, groupID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE relay_quote_times SET multiplier=.035 WHERE group_id=?`, groupID); err != nil {
-		t.Fatal(err)
-	}
-	basis, err := json.Marshal(estimateBasis{Version: 2, Quote: strPointer("0.035"),
-		InputPrice: "1", OutputPrice: "1", Amount: strPointer("0.001")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var quoteAt time.Time
-	if err := db.QueryRow(`SELECT updated_at FROM relay_quote_times WHERE group_id=?`, groupID).Scan(&quoteAt); err != nil {
-		t.Fatal(err)
-	}
-	for i := 1; i <= 4; i++ {
-		id := fmt.Sprintf("quote-deviation-%d", i)
-		started := quoteAt.Add(time.Duration(i) * time.Second)
-		if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,finished_at,status)
- VALUES(?,?,?, ?,?,?,'success')`, id, "gpt-5.4", groupID, "quote-deviation", started, started.Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`INSERT INTO codex_relay_request_costs(request_id,connection_id,account_id_hash,remote_group_id,
- group_multiplier,quote_captured_at,currency) VALUES(?,?,?,?,.035,?,'USD')`, id, connectionID, accountHash, remoteID, started); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES(?,?,?)`, id, string(basis), started); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`INSERT INTO codex_relay_request_details(request_id,protocol,node,input_tokens,output_tokens,total_tokens,cached_tokens)
- VALUES(?,'responses','test',1000,0,1000,0)`, id); err != nil {
-			t.Fatal(err)
-		}
-		billingID := []byte(id)
-		if _, err := db.Exec(`INSERT INTO codex_relay_billing(request_id,status,next_at,billing_id,connection_id,account_id_hash,amount,currency)
- VALUES(?,'matched',?, ?,?,?,?,'USD')`, id, started, billingID, connectionID, accountHash, "0.0009"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	check := func(want bool) {
-		t.Helper()
-		tx, err := db.BeginTx(context.Background(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
-		got, err := quoteDeviation(context.Background(), tx, connectionID, 0)
-		if err != nil || got != want {
-			t.Fatalf("quoteDeviation=%v err=%v, want %v", got, err, want)
-		}
-	}
-	check(true)
-	// The newest sample changes direction, so the previous same-direction
-	// rows must not combine with older billing history.
-	if _, err := db.Exec(`UPDATE codex_relay_billing SET amount='0.0012' WHERE request_id='quote-deviation-4'`); err != nil {
-		t.Fatal(err)
-	}
-	check(false)
-	// A zero invoice amount is non-comparable and also breaks the streak.
-	if _, err := db.Exec(`UPDATE codex_relay_billing SET amount='0' WHERE request_id='quote-deviation-4'`); err != nil {
-		t.Fatal(err)
-	}
-	check(false)
-	if _, err := db.Exec(`UPDATE codex_relay_billing SET amount='0.00098' WHERE request_id='quote-deviation-4'`); err != nil {
-		t.Fatal(err)
-	}
-	check(false)
-	if _, err := db.Exec(`UPDATE codex_relay_billing SET amount='0.0009' WHERE request_id='quote-deviation-4'`); err != nil {
-		t.Fatal(err)
-	}
-	check(true)
-}
-
-func strPointer(value string) *string { return &value }
-
 func TestQuoteCheckTransportsAndPausedSyncMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
 	store, db := openRelayTestStore(t)
 	s := newRelayService(store)
-	f := seedNewAPIBrowserBillingFixture(t, store, db, "quote-check", "expired", time.Now().UTC())
-	c := f.connection
-	c.AccountID = browserAccountID("newapi", "42")
-	identity := relayIdentity(c.Provider, c.PanelURL, c.AccountID)
-	if _, err := db.Exec("UPDATE relay_connections SET account_id=?,identity_hash=? WHERE id=?", c.AccountID, identity[:], c.ID); err != nil {
-		t.Fatal(err)
-	}
+	c := seedQuoteConnection(t, store, db)
 	setJob := func(status string) {
 		t.Helper()
 		state, err := json.Marshal(storedRelaySyncJob{ID: "batch", Status: status, Active: []relaySyncStation{{ConnectionID: c.ID}}})
@@ -275,4 +165,149 @@ func TestQuoteCheckTransportsAndPausedSyncMySQL(t *testing.T) {
 		t.Fatalf("server result %+v", out)
 	}
 	assertGroup(.035)
+}
+
+func seedQuoteConnection(t *testing.T, store *store, db *sql.DB) relayConnection {
+	t.Helper()
+	const provider = browserNewAPIProvider
+	const panelURL = "https://newapi-billing-fixture.example"
+	const baseURL = panelURL + "/v1"
+	accountID := browserAccountID("newapi", "42")
+	const remoteGroupID = "remote-group-7"
+	const remoteKeyID = "remote-key-9"
+	const apiKey = "sk-browser-fixture-key"
+	identity := relayIdentity(provider, panelURL, accountID)
+	stationResult, err := db.Exec(`INSERT INTO stations (name, base_url, model, api_key) VALUES ('billing fixture', ?, 'gpt-5.4', '')`, baseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stationID, err := stationResult.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO relay_connections (station_id, identity_hash, name, provider, panel_url, base_url, account_id)
+		VALUES (?, ?, 'billing fixture', ?, ?, ?, ?)`, stationID, identity[:], provider, panelURL, baseURL, accountID); err != nil {
+		t.Fatal(err)
+	}
+	var connectionID int64
+	if err := db.QueryRow(`SELECT id FROM relay_connections WHERE identity_hash = ?`, identity[:]).Scan(&connectionID); err != nil {
+		t.Fatal(err)
+	}
+	groupResult, err := db.Exec(`INSERT INTO station_groups (station_id, position, name, model, multiplier) VALUES (?, 0, 'billing group', 'gpt-5.4', 1)`, stationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupID, err := groupResult.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteHash := relayIdentity(remoteGroupID)
+	if _, err := db.Exec(`INSERT INTO relay_group_bindings (group_id, connection_id, remote_id, remote_hash, remote_key_id, stable_id)
+		VALUES (?, ?, ?, ?, ?, 1)`, groupID, connectionID, remoteGroupID, remoteHash[:], remoteKeyID); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := store.encryptGroupKey(groupID, apiKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO station_group_secrets (group_id, ciphertext) VALUES (?, ?)`, groupID, sealed); err != nil {
+		t.Fatal(err)
+	}
+	connection := relayConnection{ID: connectionID, StationID: stationID, Provider: provider, PanelURL: panelURL, BaseURL: baseURL, AccountID: accountID}
+	return connection
+}
+
+func TestQuoteResponseEvidenceMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	store, db := openRelayTestStore(t)
+	service := newRelayService(store)
+	c := seedQuoteConnection(t, store, db)
+	identity := relayIdentity(c.Provider, c.PanelURL, c.AccountID)
+	var group int64
+	if err := db.QueryRow("SELECT id FROM station_groups WHERE station_id=?", c.StationID).Scan(&group); err != nil {
+		t.Fatal(err)
+	}
+	quote, amount := "1", "99"
+	now := time.Now().UTC().Add(-time.Minute)
+	if _, err := db.Exec(`INSERT INTO relay_quote_checks(connection_id,revision,checked_ms,due_ms,reason) VALUES(?,1,?,?,'sync')`, c.ID, now.Add(-time.Hour).UnixMilli(), now.UnixMilli()+quoteInterval); err != nil {
+		t.Fatal(err)
+	}
+	snap := responses.CostSnapshot{Provider: c.Provider, StationID: c.StationID, ConnectionID: c.ID,
+		RemoteGroupID: "remote-group-7", AccountIDHash: hex.EncodeToString(identity[:]), QuoteCapturedAt: now, GroupMultiplier: &quote}
+	evidence := responses.QuoteEvidence{Verified: true, StationID: c.StationID, ConnectionID: c.ID, Provider: c.Provider,
+		RemoteGroupID: snap.RemoteGroupID, AccountIDHash: snap.AccountIDHash, Basis: responses.AccountGroupRate, Multiplier: "0"}
+	check := func() *quoteTask {
+		t.Helper()
+		out, err := service.startQuote(t.Context(), quoteRequest{ConnectionID: c.ID}, "workspace", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Task
+	}
+	count := 0
+	send := func(e *responses.QuoteEvidence) {
+		t.Helper()
+		count++
+		if err := store.recordCodexRequest(responses.RequestRecord{ID: fmt.Sprintf("evidence-%d", count), Model: "gpt-5", Protocol: "responses",
+			StationID: c.StationID, GroupID: group, StartedAt: now, FinishedAt: now.Add(time.Second), Status: "success",
+			CostSnapshot: snap, CostAmount: &amount, CostUnit: "USD", QuoteEvidence: e}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(nil)
+	for _, change := range []func(*responses.QuoteEvidence){
+		func(e *responses.QuoteEvidence) { e.Verified = false },
+		func(e *responses.QuoteEvidence) { e.StationID++ },
+		func(e *responses.QuoteEvidence) { e.ConnectionID++ },
+		func(e *responses.QuoteEvidence) { e.Provider = "other" },
+		func(e *responses.QuoteEvidence) { e.RemoteGroupID = "other" },
+		func(e *responses.QuoteEvidence) { e.AccountIDHash = "other" },
+		func(e *responses.QuoteEvidence) { e.Basis = "dynamic" },
+		func(e *responses.QuoteEvidence) { e.Basis = "base" },
+		func(e *responses.QuoteEvidence) { e.Multiplier = "1.000" },
+		func(e *responses.QuoteEvidence) { e.Multiplier = "-1" },
+		func(e *responses.QuoteEvidence) { e.Multiplier = "?" },
+	} {
+		e := evidence
+		change(&e)
+		send(&e)
+	}
+	if check() != nil {
+		t.Fatal("unrelated or untrusted evidence triggered a check")
+	}
+	send(&evidence)
+	send(&evidence)
+	task := check()
+	if task == nil || task.Reason != "deviation" || check() != nil {
+		t.Fatal("expected one independent check")
+	}
+	var value float64
+	if err := db.QueryRow("SELECT multiplier FROM station_groups WHERE id=?", group).Scan(&value); err != nil || value != 1 {
+		t.Fatal("response overwrote quote", err)
+	}
+	price := 0.5
+	out, err := service.finishQuote(t.Context(), quoteResult{ConnectionID: c.ID, TaskID: task.TaskID, AccountID: c.AccountID, OfficialAccountID: "42",
+		Groups: []browserRelayGroup{{ID: snap.RemoteGroupID, OfficialID: snap.RemoteGroupID, Name: "group", Multiplier: &price}}}, "workspace")
+	if err != nil || out.Changed != 1 {
+		t.Fatal("official confirmation failed", err)
+	}
+	if err := db.QueryRow("SELECT group_multiplier FROM codex_relay_request_costs WHERE request_id=?", fmt.Sprintf("evidence-%d", count)).Scan(&value); err != nil || value != 1 {
+		t.Fatal("changed history", err)
+	}
+	states, err := store.quoteStatuses()
+	if err != nil || len(states) != 1 || states[0].Deviation || states[0].Ready || states[0].Cooldown-states[0].Checked != quoteCooldown || states[0].Due-states[0].Checked != quoteInterval {
+		t.Fatal("invalid check schedule", err)
+	}
+	snap.QuoteCapturedAt = time.UnixMilli(states[0].Checked + 1)
+	quote = "0.5"
+	send(&evidence)
+	if check() != nil {
+		t.Fatal("cooldown bypassed")
+	}
+	if _, err := db.Exec("UPDATE relay_quote_checks SET cooldown_ms=0 WHERE connection_id=?", c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if task := check(); task == nil || task.Reason != "deviation" {
+		t.Fatal("new hint lost during cooldown")
+	}
 }

@@ -73,9 +73,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   let settings;
   let currentStations;
   let failuresOnly = false;
-  let scope = "all";
+  const scope = "current";
+  let periodScope = "all";
   let metric = "rpm";
   let overviewData;
+  let trendData;
+  let trendRead;
   let overviewRead;
   let overviewTimer;
   let overviewCountdown;
@@ -90,6 +93,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   let detailOrigin;
   let minuteView;
   let cacheData;
+  let cacheInRound;
+  let trendInRound = false;
   let cacheRead;
   let cacheMinutes = 15;
   let cacheModel = "";
@@ -224,40 +229,71 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const routeContent = element("div");
   routePanel.append(routeContent);
 
-  const scopeControl = element("label", "relay-overview-scope", "统计范围");
-  const scopeSelect = element("select");
-  for (const [value, label] of [["all", "所有节点"], ["current", "当前节点"]]) {
-    const option = element("option", "", label);
-    option.value = value;
-    scopeSelect.append(option);
+  function historyScope(label, onChange) {
+    const select = element("select");
+    select.setAttribute("aria-label", label);
+    for (const [value, name] of nodeNames) {
+      const option = element("option", "", name);
+      option.value = value || "all";
+      select.append(option);
+    }
+    select.value = "all";
+    select.addEventListener("change", () => onChange(select.value));
+    return select;
   }
-  scopeSelect.value = scope;
-  scopeSelect.addEventListener("change", () => {
-    if (scope === scopeSelect.value) return;
-    latencyRead?.abort();
-    latencyRead = undefined;
-    scope = scopeSelect.value;
-    clearPeriodDisplay();
-    cancelActiveRequestRead();
-    stopOverviewRefresh();
-    overviewData = undefined;
-    overviewRequests.records = undefined;
-    overviewRequests.partial = false;
-    overviewRequests.error = null;
-    renderRequests(overviewRequests);
-    focusedMinute = undefined;
-    void refreshOverview();
-    void refreshPeriod();
-    startActiveRequestStream();
-  });
-  scopeControl.append(scopeSelect);
+
+  function addServiceSelector(actions) {
+    const config = document.querySelector?.('meta[name="service-nodes"]')?.content;
+    if (!config) return;
+    const { current, nodes } = JSON.parse(config);
+    if (nodes.length < 2) return;
+    const label = element("label", "relay-overview-scope", "服务节点");
+    const select = element("select");
+    select.setAttribute("aria-label", "服务节点");
+    for (const node of nodes) {
+      const option = element("option", "", node.name);
+      option.value = node.id;
+      select.append(option);
+    }
+    select.value = current;
+    select.addEventListener("change", () => {
+      const target = nodes.find(node => node.id === select.value);
+      if (!target || target.id === current) return;
+      currentPage = null;
+      stopOverviewRefresh();
+      for (const view of [minuteView, periodView, cacheView]) view?.read?.abort();
+      latencyDialogRead?.abort();
+      overviewData = cacheData = trendData = focusedMinute = undefined;
+      renderTrend();
+      activeClockOffset = 0;
+      overviewRequests.records = undefined;
+      overviewRequests.error = null;
+      clearPeriodDisplay();
+      renderCachePanel();
+      renderRequests(overviewRequests);
+      renderMetrics();
+      select.disabled = true;
+      overviewStatus.hidden = false;
+      overviewStatus.textContent = "正在切换服务节点，若无法连接请返回或刷新重试。";
+      window.addEventListener?.("pageshow", event => { if (event.persisted) window.location.reload(); });
+      try {
+        window.location.assign(`${target.url}/service-node/${target.id}`);
+      } catch {
+        overviewStatus.textContent = "无法打开目标服务节点，请刷新后重试。";
+      }
+    });
+    label.append(select);
+    actions.append(label);
+  }
+
   const overviewRefresh = button("立即刷新", () => {
-    void refreshOverview();
+    refreshHome(true);
     cancelActiveRequestRead();
     void refreshActiveRequests();
   });
   const metricActions = element("div", "relay-actions");
-  metricActions.append(scopeControl, overviewRefresh);
+  addServiceSelector(metricActions);
+  metricActions.append(overviewRefresh);
   const metricsPanel = element("section", "relay-overview-live relay-overview-panel");
   const metricsHeading = element("div", "relay-overview-heading");
   metricsHeading.append(element("h2", "", "实时状态"), metricActions);
@@ -276,23 +312,24 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   latencyWindowLabel.append(latencyMinutes);
   latencyMinutes.addEventListener("change", () => {
     latencyWindow = Number(latencyMinutes.value);
-    latencyRead?.abort();
-    latencyRead = undefined;
-    void refreshLatency();
+    overviewRead?.abort();
+    overviewRead = undefined;
+    overviewData = undefined;
+    void refreshOverview();
   });
   metricActions.insertBefore(latencyWindowLabel, overviewRefresh);
   for (const [key, label, description] of [
     ["active", "当前并发", "正在处理的中转请求"],
     ["rpm", "RPM", "最近 60 秒内成功结束的请求"],
     ["tpm", "TPM", "最近 60 秒内成功请求的 Token"],
-    ["cache", "缓存命中率", "查看完整缓存分析"],
+    ["cache", "缓存命中率", "最近 15 分钟 · 查看完整缓存分析"],
     ["output_tps", "平均输出速度", "按有效输出 Token 与完整耗时统计"],
     ["duration", "平均完整耗时", "按成功完成时间统计"],
   ]) {
     const card = button(label, () => {
       if (key === "cache") {
-        void refreshCache();
         openLiveAnalysis("cache", metricCardsByKey.get(key));
+        void refreshCache();
         return;
       }
       if (key === "output_tps" || key === "duration") void openLatencySamples(key, metricCardsByKey.get(key));
@@ -300,6 +337,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         metric = key;
         renderTrend();
         openLiveAnalysis("trend", metricCardsByKey.get(key));
+        void refreshTrend();
       }
     }, "quiet");
     card.classList.add("relay-overview-metric");
@@ -312,10 +350,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     metricCardsByKey.set(key, card);
   }
   const overviewStatus = note("");
-  const latencyStatus = note("");
-  latencyStatus.hidden = true;
   const overviewUpdated = element("p", "field-note");
-  metricsPanel.append(metricsHeading, metricCards, latencyStatus, overviewStatus, overviewUpdated);
+  metricsPanel.append(metricsHeading, metricCards, overviewStatus, overviewUpdated);
 
   const cachePeriods = element("div", "relay-overview-filters relay-cache-periods");
   cachePeriods.setAttribute("role", "group");
@@ -610,14 +646,13 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   function resetActiveRequestRateSample(item) {
-    if (item.progress_unavailable) { activeRequestRateSamples.delete(item.id); return; }
     activeRequestRateSamples.set(item.id, { receivedBytes: Number(item.received_bytes), samples: [] });
   }
 
   function recordActiveRequestRate(item, at = Date.now()) {
     const receivedBytes = Number(item.received_bytes);
     let state = activeRequestRateSamples.get(item.id);
-    if (!state || item.progress_unavailable) {
+    if (!state) {
       resetActiveRequestRateSample(item);
       return;
     }
@@ -669,6 +704,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const actions = element("div", "relay-actions");
     let all = null;
     let failures = null;
+    let nodeScope;
     if (page === "requests") {
       const filters = element("div", "relay-overview-filters");
       filters.setAttribute("role", "group");
@@ -676,11 +712,15 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       all = button("全部", () => filterRequests(false), "quiet");
       failures = button("只看失败", () => filterRequests(true), "quiet");
       filters.append(all, failures);
-      actions.append(filters);
+      nodeScope = historyScope("历史节点范围", () => {
+        requestRecords.pageNumber = 1;
+        void refreshRequests();
+      });
+      actions.append(nodeScope, filters);
     }
     const refresh = page === "requests" ? button("刷新", () => {
       requestRecords.pageNumber = 1;
-      void refreshRequests();
+      void refreshRequests({ refresh: true });
     }) : null;
     if (refresh) actions.append(refresh);
     const node = panel(page === "overview" ? "正在请求" : "中转请求", actions);
@@ -688,7 +728,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const paging = element("div");
     const footer = element("div", "relay-overview-footer");
     footer.append(page === "overview" ? activeCoverage
-      : element("p", "field-note", "查看中转请求的历史记录，可按状态筛选并打开单笔详情。"));
+      : element("p", "field-note", "查看已结束的中转请求，可按状态筛选并打开单笔详情。"));
     if (page === "overview") {
       const links = element("div", "relay-actions");
       links.append(button("查看全部请求", () => showPage("requests"), "text"),
@@ -699,7 +739,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       footer.append(links);
     }
     node.append(content, paging, footer);
-    return { page, limit, node, content, paging, all, failures, refresh, buttons: new Map(), table: null, pageNumber: 1, total: 0 };
+    return { page, limit, node, content, paging, all, failures, nodeScope, refresh, buttons: new Map(), table: null, pageNumber: 1, total: 0 };
   }
 
   const overviewRequests = requestView("overview", 0);
@@ -743,7 +783,13 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const customToLabel = element("label", "relay-period-time", "结束（北京时间）");
   customToLabel.append(customTo);
   customRange.append(customFromLabel, customToLabel, customApply);
-  periodControls.append(periodSelect, customRange);
+  periodControls.append(historyScope("时段节点范围", value => {
+    periodScope = value;
+    periodRead?.abort();
+    periodRead = undefined;
+    clearPeriodDisplay();
+    void refreshPeriod();
+  }), periodSelect, customRange);
   const periodResults = element("div", "relay-period-results");
   const periodTrend = element("section", "relay-period-trend");
   let periodGranularity = "auto";
@@ -844,7 +890,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         const node = `处理节点 · ${item.node || "—"}`;
         model.title = `${model.textContent} · ${node}`;
         model.append(element("small", "relay-request-effort", node));
-        const progress = (value) => element("td", "relay-overview-time", item.progress_unavailable ? "—" : value);
+        const progress = (value) => element("td", "relay-overview-time", value);
         cells = [model,
           element("td", "relay-overview-recent-location", requestRouteLabel(item)),
           element("td", "relay-overview-recent-location", reasoningEffortLabel(item)),
@@ -898,6 +944,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.failures.setAttribute("aria-pressed", String(failuresOnly));
     }
     if (view.refresh) {
+      view.nodeScope.disabled = Boolean(view.reading);
       view.refresh.setAttribute("aria-disabled", String(Boolean(view.reading)));
       view.refresh.textContent = view.reading ? "刷新中…" : "刷新";
     }
@@ -905,8 +952,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.records ? "" : view.reading ? (view.page === "overview" ? "正在读取在途请求…" : "正在读取中转请求…") : "";
     const rows = view.records;
     if (view.page === "overview") {
-      activeCoverage.textContent = `显示${scope === "all" && !view.partial ? "所有节点" : "当前节点"}仍在处理的 Responses 和 Chat Completions 请求。`;
-      if (rows?.some(item => item.progress_unavailable)) activeCoverage.textContent += " 部分节点的实时进度暂不可用，显示为「—」。";
+      activeCoverage.textContent = "显示当前节点仍在处理的 Responses 和 Chat Completions 请求。";
+      if (rows) metricValues.get("active").textContent = countFormat.format(rows.length);
     }
     const active = document.activeElement;
     const focusedId = active?.dataset?.requestId;
@@ -915,24 +962,24 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     view.buttons.clear();
     view.table = null;
     const content = status ? [note(status, Boolean(view.error))] : [];
-    if (view.partial) content.push(note("跨节点同步暂不可用，当前仅显示本机请求。", true));
     if (rows?.length) {
       appendRequestRows(view, requestListTable(view, view.page === "overview" ? "正在处理的请求列表" : "中转请求列表"), rows);
       content.push(view.table);
-    } else if (rows && !view.error && !view.partial) {
+    } else if (rows && !view.error) {
       content.push(note(view.page === "overview" ? "当前没有正在处理的请求。" : failuresOnly ? "最近记录中没有失败请求。" : "暂无中转请求。"));
     }
     view.content.replaceChildren(...content);
     view.paging.replaceChildren();
     if (view.page === "requests" && view.records) {
+      if (view.asOf) view.paging.append(element("span", "field-note", "更新于 "), requestTime(view.asOf));
       view.paging.append(listPager(view.total, view.pageNumber, view.limit, (page) => {
         view.pageNumber = page;
-        void refreshRequests();
+        void refreshRequests({ paging: true });
       }, (size) => {
         view.limit = size;
         view.pageNumber = 1;
         saveRelayPageSize("requests", size);
-        void refreshRequests();
+        void refreshRequests({ paging: true });
       }));
     }
     if (view.page === currentPage && !dialog.open) {
@@ -949,26 +996,53 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     renderRequests(requestRecords);
   }
 
-  async function refreshRequests() {
-    if (currentPage === "overview") return refreshOverview();
+  // Share only the rendered result for this event-loop turn, never a later refresh.
+  function rememberHistoryRead(view, read) {
+    view.completed = read;
+    setTimeout(() => { if (view.completed === read) view.completed = null; }, 0);
+  }
+
+  async function refreshRequests({ paging = false, refresh = false } = {}) {
+    if (currentPage === "overview") return refreshHome(refresh);
     const view = requestRecords;
-    if (currentPage !== "requests" || view.reading) return;
+    if (currentPage !== "requests") return;
+    const params = new URLSearchParams({ page: String(view.pageNumber), page_size: String(view.limit), summary: "1" });
+    if (view.nodeScope.value === "current") params.set("scope", "current");
+    if (failuresOnly) params.set("status", "error");
+    if (paging && view.snapshot) params.set("snapshot", view.snapshot);
+    const key = params.toString();
+    if (!refresh && view.completed?.key === key) return;
+    if (view.read?.key === key && !view.read.signal.aborted && (!refresh || view.read.refresh)) return view.read.done;
+    view.completed = null;
+    view.read?.abort();
+    const read = Object.assign(new AbortController(), { key, paging, refresh });
+    view.read = read;
+    read.done = readRequestPage(view, read, params);
+    return read.done;
+  }
+
+  async function readRequestPage(view, read, params) {
     view.reading = true;
     view.error = null;
     view.records = null;
     renderRequests(view);
     try {
-      const params = new URLSearchParams({ page: String(view.pageNumber), page_size: String(view.limit) });
-      if (failuresOnly) params.set("status", "error");
-      const result = await request(`/api/codex/requests?${params}`);
+      const result = await request(`/api/codex/requests?${params}`, undefined, { signal: read.signal, refresh: read.refresh });
+      if (read.signal.aborted) return;
       if (!Array.isArray(result?.requests)) throw new Error("工作台返回的中转请求无法识别。");
       view.records = result.requests;
       view.total = Number(result.total) || 0;
+      view.snapshot = result.snapshot;
+      view.asOf = result.as_of;
+      rememberHistoryRead(view, read);
     } catch (error) {
-      view.error = error.message;
+      if (!read.signal.aborted) view.error = error.message;
     } finally {
-      view.reading = false;
-      renderRequests(view);
+      if (view.read === read && !read.signal.aborted) {
+        view.read = null;
+        view.reading = false;
+        renderRequests(view);
+      }
     }
   }
 
@@ -984,8 +1058,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     cancelActiveRequestStream();
     cacheRead?.abort();
     cacheRead = undefined;
-    latencyRead?.abort();
-    latencyRead = undefined;
+    trendRead?.abort();
+    trendRead = undefined;
+    cacheView?.read?.abort();
     periodRead?.abort();
     periodRead = undefined;
   }
@@ -1006,17 +1081,18 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   function applyActiveRequestSnapshot(result, fromStream = false) {
-    if (!Array.isArray(result?.requests) || typeof result.as_of !== "string" || !Number.isFinite(Date.parse(result.as_of))) {
+    if (!Array.isArray(result?.requests) || result.partial || typeof result.as_of !== "string" || !Number.isFinite(Date.parse(result.as_of))) {
       throw new Error("工作台返回的在途请求无法识别。");
     }
-    if (result.requests.some((item) => item.status !== "running" ||
-        !Number.isFinite(Date.parse(item.started_at)) || !Number.isFinite(Number(item.received_bytes)) ||
+    if (new Set(result.requests.map(item => item?.id)).size !== result.requests.length ||
+        result.requests.some((item) => typeof item?.id !== "string" || !item.id || item.status !== "running" ||
+        !Number.isFinite(Date.parse(item.started_at)) || !Number.isFinite(item.received_bytes) ||
         Number(item.received_bytes) < 0)) {
       throw new Error("工作台返回的在途请求字段无法识别。");
     }
     activeClockOffset = Date.parse(result.as_of) - Date.now();
-    if (fromStream) activeRequestRevision += 1;
     if (fromStream) {
+      activeRequestRevision += 1;
       activeRequestRateSamples.clear();
       result.requests.forEach(resetActiveRequestRateSample);
     } else {
@@ -1026,7 +1102,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         if (!activeIDs.has(id)) activeRequestRateSamples.delete(id);
       }
     }
-    overviewRequests.partial = Boolean(result.partial);
     overviewRequests.records = [...result.requests].sort(compareActiveRequests);
     overviewRequests.error = null;
     renderRequests(overviewRequests);
@@ -1038,12 +1113,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       data = JSON.parse(event.data);
       if (event.type === "snapshot") {
         applyActiveRequestSnapshot(data, true);
+        cancelActiveRequestRead();
+        clearInterval(activeRequestFallback);
+        activeRequestFallback = undefined;
         return;
       }
-      if (event.type === "sync") {
-        overviewRequests.partial = Boolean(data.partial);
-        activeRequestRevision += 1;
-      } else if (event.type === "upsert") {
+      if (event.type === "upsert") {
         if (!data || data.status !== "running" || typeof data.id !== "string" ||
             !Number.isFinite(Date.parse(data.started_at)) || !Number.isFinite(Number(data.received_bytes)) ||
             Number(data.received_bytes) < 0) throw new Error("工作台返回的在途请求字段无法识别。");
@@ -1084,17 +1159,11 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     activeRequestStream = stream;
     const isCurrent = () => activeRequestStream === stream && currentPage === "overview" && !document.hidden;
     const onEvent = event => {
-      if (isCurrent()) applyActiveRequestEvent(event);
+      if (isCurrent() && (!activeRequestFallback || event.type === "snapshot")) applyActiveRequestEvent(event);
     };
     stream.addEventListener("snapshot", onEvent);
     stream.addEventListener("upsert", onEvent);
     stream.addEventListener("remove", onEvent);
-    stream.addEventListener("sync", onEvent);
-    stream.onopen = () => {
-      if (!isCurrent()) return;
-      clearInterval(activeRequestFallback);
-      activeRequestFallback = undefined;
-    };
     stream.onerror = () => {
       if (!isCurrent()) return;
       if (!activeRequestFallback) {
@@ -1144,9 +1213,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     overviewUpdated.hidden = false;
     updateOverviewCountdown();
     overviewTimer = setTimeout(() => {
-      void refreshOverview();
-      void refreshLatency();
-      void refreshPeriod();
+      overviewTimer = undefined;
+      refreshHome();
     }, refreshInterval);
     const tick = () => {
       updateOverviewCountdown();
@@ -1159,7 +1227,26 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     overviewCountdown = setTimeout(tick, 1000);
   }
 
-  async function refreshOverview() {
+  // A round lasts until its next timer, not just until the first fetch resolves.
+  // Neither SSE updates nor a faster component completing starts another read.
+  function refreshHome(refresh = false) {
+    if (currentPage !== "overview" || document.hidden) return;
+    if (!refresh && (overviewTimer !== undefined || overviewRead)) return;
+    if (refresh) {
+      overviewRead?.abort();
+      periodRead?.abort();
+      overviewRead = periodRead = undefined;
+    }
+    trendInRound = false;
+    cacheInRound = undefined;
+    const live = refreshOverview(refresh);
+    void refreshPeriod(refresh);
+    if (dialog.open && liveAnalysis?.panel === trendPanel) void refreshTrend(refresh);
+    if (dialog.open && liveAnalysis?.panel === cachePanel) void refreshCache({ refresh });
+    return live;
+  }
+
+  async function refreshOverview(refresh = false) {
     if (currentPage !== "overview" || document.hidden || overviewRead) return;
     clearTimeout(overviewTimer);
     clearTimeout(overviewCountdown);
@@ -1180,12 +1267,11 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       renderMetrics();
     }
     try {
-      const data = await request(`/api/codex/overview?scope=${scope}`, undefined, { signal: read.signal });
+      const data = await request(`/api/codex/overview/live?scope=${scope}&minutes=${latencyWindow}`, undefined, { signal: read.signal, refresh });
       if (overviewRead !== read) return;
-      if (!Array.isArray(data?.requests) || !Array.isArray(data.trend) ||
-          typeof data.as_of !== "string" || !Number.isFinite(Date.parse(data.as_of)) ||
-          ["active", "rpm", "tpm"].some((key) => !validCount(data[key])) ||
-          data.trend.some((point) => !Number.isFinite(Date.parse(point?.minute)) || !validCount(point.rpm) || !validCount(point.tpm))) {
+      if (!Number.isFinite(Date.parse(data?.as_of)) || !validCount(data.rpm) || !validCount(data.tpm) ||
+          !(data.cache_rate === null || validCount(data.cache_rate)) ||
+          !validAverage(data.output_tps, "average_tps") || !validAverage(data.duration, "average_ms")) {
         throw new Error("工作台返回的实时指标无法识别。");
       }
       overviewData = data;
@@ -1193,17 +1279,15 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       overviewStatus.className = "relay-overview-note";
       overviewUpdated.hidden = false;
       renderMetrics();
-      void refreshLatency();
-      void refreshPeriod();
-      void refreshCache();
+      if (cacheView && dialog.open && !detailOrigin?.cache) {
+        cacheView.params.set("as_of", data.as_of);
+        void readCacheDialog(cacheView, refresh);
+      }
     } catch (error) {
       if (overviewRead !== read) return;
       overviewStatus.hidden = false;
       overviewStatus.className = "relay-overview-note is-error";
       overviewStatus.textContent = `更新实时指标失败。 ${error.message || error}`;
-      if (!overviewData) {
-        renderTrend();
-      }
     } finally {
       if (overviewRead === read) {
         overviewRead = undefined;
@@ -1213,12 +1297,18 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     }
   }
 
+  function validAverage(data, field) {
+    return validCount(data?.samples) && (data.samples ? validCount(data[field]) : data[field] === null);
+  }
+
   function validCount(value) {
     return Number.isFinite(value) && value >= 0;
   }
 
   function clearPeriodDisplay() {
     periodData = undefined;
+    periodStatus.hidden = true;
+    periodStatus.textContent = "";
     for (const item of periodSummary.values()) {
       item.value.textContent = "—";
       item.detail.textContent = "";
@@ -1237,9 +1327,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     }
   }
 
-  async function refreshPeriod() {
+  async function refreshPeriod(refresh = false) {
     if (currentPage !== "overview" || document.hidden || periodRead) return;
-    const params = new URLSearchParams({ scope, period, granularity: periodGranularity });
+    const params = new URLSearchParams({ scope: periodScope, period, granularity: periodGranularity });
     if (period === "custom") {
       if (!customFrom.value || !customTo.value || customTo.value <= customFrom.value) {
         customStatus.hidden = false;
@@ -1256,20 +1346,21 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     periodStatus.className = "relay-overview-note";
     periodStatus.textContent = periodData ? "正在更新时段统计…" : "正在读取时段统计…";
     try {
-      const data = await request(`/api/codex/overview/period?${params}`, undefined, { signal: read.signal });
+      const data = await request(`/api/codex/overview/period?${params}`, undefined, { signal: read.signal, refresh });
       if (periodRead !== read || read.signal.aborted) return;
-      if (!data || data.period !== period || !validCount(data.requests?.total) ||
+      if (!Number.isFinite(Date.parse(data?.as_of)) || data.period !== period || !validCount(data.requests?.total) ||
           !["total", "success", "error", "disconnected", "interrupted", "running"].every(key => validCount(data.requests?.[key])) ||
           !["input_tokens", "output_tokens", "total_tokens"].every(key => data[key] &&
             validCount(data[key].known_count) && validCount(data[key].missing_count))) {
         throw new Error("时段统计数据无法识别。");
       }
       periodData = data;
-      periodStatus.hidden = true;
+      periodStatus.hidden = false;
+      periodStatus.textContent = `时段更新 ${requestDateFormat.format(Date.parse(data.as_of))}`;
       periodStatus.className = "relay-overview-note";
       const requestCard = periodSummary.get("requests");
       requestCard.value.textContent = countFormat.format(data.requests.total);
-      requestCard.detail.textContent = `成功 ${countFormat.format(data.requests.success)} · 失败 ${countFormat.format(data.requests.error)} · 客户端断开 ${countFormat.format(data.requests.disconnected)} · 服务中断 ${countFormat.format(data.requests.interrupted)} · 处理中 ${countFormat.format(data.requests.running)}`;
+      requestCard.detail.textContent = `成功 ${countFormat.format(data.requests.success)} · 失败 ${countFormat.format(data.requests.error)} · 客户端断开 ${countFormat.format(data.requests.disconnected)} · 服务中断 ${countFormat.format(data.requests.interrupted)}`;
       for (const key of ["input_tokens", "output_tokens", "total_tokens"]) {
         const stats = data[key];
         const card = periodSummary.get(key);
@@ -1285,17 +1376,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     } finally {
       if (periodRead === read) periodRead = undefined;
     }
-  }
-
-  function periodParams({ from, to, reason = "" } = {}) {
-    const params = new URLSearchParams({ scope, period: from && to ? "bucket" : period, page: "1", page_size: "10" });
-    if (from && to) { params.set("from", from); params.set("to", to); }
-    else if (period === "custom") {
-      params.set("from", `${customFrom.value}:00+08:00`);
-      params.set("to", `${customTo.value}:00+08:00`);
-    }
-    if (reason) params.set("reason", reason);
-    return params;
   }
 
   function renderPeriodDashboard(data) {
@@ -1322,8 +1402,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       cache_usage_invalid: "缓存用量异常",
     };
     for (const item of data.estimate_reasons ?? []) {
-      const action = button(`${reasonLabels[item.code] || item.code} · ${countFormat.format(item.requests)} 笔 · ${formatRelayPercent(item.ratio)}`, async () => {
-        await openPeriodRequests({ reason: item.code });
+      const action = button(`${reasonLabels[item.code] || item.code} · ${countFormat.format(item.requests)} 笔 · ${formatRelayPercent(item.ratio)}`, () => {
+        openPeriodRequests(data, item);
       }, "quiet");
       action.classList.add("relay-period-reason");
       action.disabled = item.requests === 0;
@@ -1345,7 +1425,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       buttonNode.setAttribute("aria-label", `${label}，${countFormat.format(point.requests)} 笔请求`);
       buttonNode.title = `${label} · ${countFormat.format(point.requests)} 笔`;
       buttonNode.append(element("span", "relay-period-bar-value", countFormat.format(point.requests)));
-      buttonNode.addEventListener("click", () => void openPeriodRequests({ from: point.from, to: point.to }));
+      buttonNode.addEventListener("click", () => openPeriodRequests(point));
       graph.append(buttonNode);
     }
     const hasTrendData = points.some(point => point.requests > 0);
@@ -1360,33 +1440,55 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     periodTrendContent.append(guide);
   }
 
-  async function openPeriodRequests({ from, to, reason = "" } = {}) {
+  function openPeriodRequests(range, selection = range) {
+    const { from, to } = range;
+    const { requests: expected, snapshot, code: reason } = selection;
     periodView?.read?.abort();
-    const params = periodParams({ from, to, reason });
-    periodView = { params, pageNumber: 1, pageSize: 10, total: 0, records: null, buttons: new Map(), reason, trigger: document.activeElement };
+    if (!snapshot) {
+      periodView = null;
+      displayDetails("时段请求明细", [note("缺少时段快照，请刷新页面或升级服务节点。", true)], [], "period-requests");
+      return;
+    }
+    const params = new URLSearchParams({ scope: periodScope, period: "bucket", from, to, snapshot });
+    if (reason) params.set("reason", reason);
+    periodView = { params, expected, pageNumber: 1, pageSize: 10, buttons: new Map(), trigger: document.activeElement };
     dialog.dataset.view = "period-requests";
     dialogTitle.textContent = reason ? "费用原因请求明细" : "趋势请求明细";
     void readPeriodRequests(periodView);
+  }
+
+  function periodChanged() {
+    dialogBody.replaceChildren(note("记录已变化，正在刷新时段统计。请关闭后重新选择。", true));
+    periodRead?.abort();
+    periodRead = undefined;
+    clearPeriodDisplay();
+    void refreshPeriod(true);
   }
 
   async function readPeriodRequests(view) {
     view.read?.abort();
     const read = new AbortController();
     view.read = read;
+    const current = () => periodView === view && view.read === read && !read.signal.aborted &&
+      currentPage === "overview" && dialog.open && dialog.dataset.view === "period-requests";
     const params = new URLSearchParams(view.params);
     params.set("page", String(view.pageNumber));
     params.set("page_size", String(view.pageSize));
+    view.records = null;
+    view.buttons.clear();
     dialogBody.replaceChildren(note("正在读取请求明细…"));
     if (!dialog.open) dialog.showModal();
     try {
       const data = await request(`/api/codex/overview/period/requests?${params}`, undefined, { signal: read.signal });
-      if (view.read !== read || read.signal.aborted || periodView !== view) return;
+      if (!current()) return;
       if (!Array.isArray(data.requests) || !validCount(data.total)) throw new Error("时段请求明细无法识别。");
+      if (!data.snapshot || data.snapshot !== params.get("snapshot") || data.total !== view.expected) return periodChanged();
       view.records = data.requests;
       view.total = data.total;
       renderPeriodRequests(view);
     } catch (error) {
-      if (view.read !== read || read.signal.aborted || periodView !== view) return;
+      if (!current()) return;
+      if (error.status === 409) return periodChanged();
       dialogBody.replaceChildren(note(`读取请求明细失败。 ${error.message || error}`, true), button("重试", () => void readPeriodRequests(view)));
     }
   }
@@ -1484,16 +1586,20 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     cacheProtocol = cacheProtocolSelect.value;
   }
 
-  async function refreshCache({ page = 1, pageSize = 3, asOf } = {}) {
+  async function refreshCache({ refresh = false } = {}) {
+    if (currentPage !== "overview" || document.hidden) return;
+    const params = cacheQuery().toString();
+    if (!refresh && cacheData && cacheInRound === params) return;
     cacheRead?.abort();
     const read = new AbortController();
     cacheRead = read;
+    if (cacheData && cacheData.params !== params) cacheData = undefined;
     cacheStatus.hidden = false;
     cacheStatus.className = "relay-overview-note";
     cacheStatus.textContent = cacheData ? "正在更新缓存指标…" : "正在读取缓存指标…";
+    if (!cacheData) renderCachePanel();
     try {
-      const params = cacheQuery({ page, pageSize, asOf });
-      const data = await request(`/api/codex/overview/cache?${params}`, undefined, { signal: read.signal });
+      const data = await request(`/api/codex/overview/cache?${params}`, undefined, { signal: read.signal, refresh });
       if (cacheRead !== read || read.signal.aborted) return;
       if (typeof data?.as_of !== "string" || !Number.isFinite(Date.parse(data.as_of)) ||
           !validCacheMetrics(data.summary) || !Array.isArray(data.trend) || !Array.isArray(data.combinations) ||
@@ -1501,17 +1607,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
           !data.combinations.every((item) => typeof item.model === "string" && validCacheMetrics(item))) {
         throw new Error("工作台返回的缓存指标无法识别。");
       }
-      cacheData = data;
-      cachePage = data.page || page;
+      cacheData = { ...data, params };
+      cacheInRound = params;
+      cachePage = data.page || 1;
       updateCacheFilterOptions(data);
-      cacheStatus.hidden = true;
-      cacheStatus.className = "relay-overview-note";
+      cacheStatus.textContent = `最近更新 ${requestDateFormat.format(Date.parse(data.as_of))}`;
       renderCachePanel();
-      renderMetrics();
-      if (cacheView && dialog.open) {
-        cacheView.params.set("as_of", data.as_of);
-        void readCacheDialog(cacheView);
-      }
     } catch (error) {
       if (cacheRead !== read || read.signal.aborted) return;
       cacheStatus.hidden = false;
@@ -1689,20 +1790,19 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     cacheCombinations.replaceChildren(wrap);
   }
 
-  let latencyData = new Map();
-  let latencyRead;
-
   function renderMetrics() {
     for (const [key, value] of metricValues) {
-      if (key === "active" || key === "rpm" || key === "tpm") {
+      if (key === "active") {
+        value.textContent = overviewRequests.records ? countFormat.format(overviewRequests.records.length) : "—";
+      } else if (key === "rpm" || key === "tpm") {
         value.textContent = overviewData ? countFormat.format(overviewData[key]) : "—";
       } else if (key === "output_tps") {
-        const data = latencyData.get(key);
+        const data = overviewData?.[key];
         value.textContent = data?.average_tps == null ? "—" : formatRelayOutputSpeed(data.average_tps, "t/s");
         const sampleCount = data ? `有效 ${countFormat.format(data.samples)} 笔` : "等待统计";
         metricCardsByKey.get(key)?.querySelector(".field-note")?.replaceChildren(document.createTextNode(sampleCount));
       } else if (key === "duration") {
-        const data = latencyData.get(key);
+        const data = overviewData?.[key];
         value.textContent = data?.average_ms == null ? "—" : `${requestDurationFormat.format(data.average_ms / 1000)} 秒`;
         const sampleCount = data ? `有效 ${countFormat.format(data.samples)} 笔` : "等待统计";
         metricCardsByKey.get(key)?.querySelector(".field-note")?.replaceChildren(document.createTextNode(sampleCount));
@@ -1713,37 +1813,33 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         card?.toggleAttribute("data-latency-warning", seconds != null && seconds >= warning && seconds < critical);
         card?.toggleAttribute("data-latency-critical", seconds != null && seconds >= critical);
       } else if (key === "cache") {
-        const rate = cacheData?.summary?.cache_rate;
+        const rate = overviewData?.cache_rate;
         value.textContent = Number.isFinite(rate) ? formatRelayPercent(rate) : "—";
       }
     }
-    renderTrend();
   }
 
-  async function refreshLatency() {
-    if (currentPage !== "overview" || document.hidden || latencyRead) return;
+  async function refreshTrend(refresh = false) {
+    if (currentPage !== "overview" || document.hidden) return;
+    if (!refresh && trendInRound) return;
+    trendRead?.abort();
     const read = new AbortController();
-    latencyRead = read;
+    trendRead = read;
     try {
-      const entries = await Promise.all(["output_tps", "duration"].map(async kind => {
-        const result = await request(`/api/codex/overview/latency?scope=${scope}&kind=${kind}&minutes=${latencyWindow}`, undefined, { signal: read.signal });
-        if (!result || result.kind !== kind || !validCount(result.samples) || !Array.isArray(result.requests)) {
-          throw new Error("平均指标数据无法识别。");
-        }
-        return [kind, result];
-      }));
-      if (latencyRead !== read) return;
-      latencyData = new Map(entries);
-      latencyStatus.hidden = true;
-      latencyStatus.className = "relay-overview-note";
-      renderMetrics();
+      const data = await request(`/api/codex/overview/trend?scope=${scope}`, undefined, { signal: read.signal, refresh });
+      if (trendRead !== read || read.signal.aborted) return;
+      if (!Number.isFinite(Date.parse(data?.as_of)) || !Array.isArray(data.trend) ||
+          data.trend.some(point => !Number.isFinite(Date.parse(point?.minute)) || !validCount(point.rpm) || !validCount(point.tpm))) {
+        throw new Error("趋势数据无法识别。");
+      }
+      trendData = data;
+      trendInRound = true;
+      renderTrend();
     } catch (error) {
-      if (latencyRead !== read || read.signal.aborted) return;
-      latencyStatus.hidden = false;
-      latencyStatus.className = "relay-overview-note is-error";
-      latencyStatus.textContent = `更新平均指标失败。 ${error.message || error}`;
+      if (trendRead !== read || read.signal.aborted) return;
+      trendContent.replaceChildren(note(`读取趋势失败。 ${error.message || error}`, true));
     } finally {
-      if (latencyRead === read) latencyRead = undefined;
+      if (trendRead === read) trendRead = undefined;
     }
   }
 
@@ -1759,12 +1855,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     // Keep the displayed minutes and their focus targets while a minute is open.
     if (minuteView) return;
     for (const [key, control] of trendButtons) control.setAttribute("aria-pressed", String(key === metric));
-    const series = overviewData?.trend;
+    const series = trendData?.trend;
     const plottedScope = scope;
     const plottedMetric = metric;
-    const asOf = overviewData?.as_of;
+    const asOf = trendData?.as_of;
     const description = metric === "rpm" ? "每分钟成功结束的请求数" : "每分钟成功请求的总 Token，缺报按 0 汇总";
-    trendLegend.textContent = series?.length ? `最近 ${series.length} 分钟 · ${description}` : description;
+    trendLegend.textContent = series?.length ? `最近 ${series.length} 分钟 · ${description} · 更新 ${requestDateFormat.format(Date.parse(asOf))}` : description;
     trendGuide.hidden = !series?.length;
     const restoreFocus = document.activeElement === minuteButtons.get(focusedMinute) && Boolean(focusedMinute);
     const scrollLeft = trendScroller?.scrollLeft;
@@ -1861,17 +1957,20 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const channelContent = element("div");
   const channelPaging = element("div");
   const statsActions = element("div", "relay-actions");
-  const updateStats = button("刷新", () => void readChannelStats(!statsError));
+  const updateStats = button("刷新", () => void readChannelStats(true, false, true));
   statsActions.append(button("返回中转概览", () => showPage("overview"), "quiet"), updateStats);
   const channelStatsPanel = panel("实际站点与分组", statsActions);
   const channelCoverage = element("p", "field-note relay-channel-scope",
-    "统计范围包括已进入记录流程的 Responses 和 Chat Completions 请求。");
+    "仅统计已结束的 Responses 和 Chat Completions 请求。");
   channelStatsPanel.append(filterBar, channelPeriod, channelCoverage, channelContent, channelPaging);
   channels.append(channelStatsPanel);
   let channelWindow;
-  let statsRead;
+  const channelReads = {};
   let statsError;
   let channelRows = [];
+  let channelOptions = [];
+  let channelSnapshot;
+  let channelTotal = 0;
   let channelPage = 1;
   let channelPageSize = readRelayPageSize("channels");
   let channelTable;
@@ -1903,21 +2002,21 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const channelNode = channelFilter("node", "节点", nodeNames, () => void readChannelStats());
   const channelStation = channelFilter("station_id", "站点", new Map([["", "全部站点"]]), () => {
     channelPage = 1;
-    if (!channelRows.some((row) => matchesStation(row) && String(row.group_id) === channelGroup.value)) channelGroup.value = "";
+    if (!channelOptions.some((row) => matchesStation(row) && String(row.group_id) === channelGroup.value)) channelGroup.value = "";
     updateGroupOptions();
-    renderChannelStats();
+    void readChannelStats();
   });
   const channelGroup = channelFilter("group_id", "分组", new Map([["", "全部分组"]]), () => {
     channelPage = 1;
-    renderChannelStats();
+    void readChannelStats();
   });
   const channelModel = channelFilter("model", "模型", new Map([["", "全部模型"]]), () => void readChannelStats());
   const channelProtocol = channelFilter("protocol", "协议", new Map([["", "全部协议"], ...protocolNames]), () => void readChannelStats());
   const channelMinutes = channelFilter("minutes", "时段", periodNames, () => void readChannelStats(true));
   channelMinutes.value = "30";
 
-  function channelQuery() {
-    const params = new URLSearchParams(channelWindow);
+  function channelQuery(renew = false) {
+    const params = new URLSearchParams(renew ? {} : channelWindow ?? {});
     for (const [name, select] of [["node", channelNode], ["model", channelModel], ["protocol", channelProtocol]]) {
       if (select.value) params.set(name, select.value);
     }
@@ -1940,7 +2039,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   function updateGroupOptions() {
     const options = new Map([["", "全部分组"]]);
-    for (const row of channelRows.filter(matchesStation)) addChannelOption(options, row.group_id, channelGroupLabel(row), "未匹配或未记录分组");
+    for (const row of channelOptions.filter(matchesStation)) addChannelOption(options, row.group_id, channelGroupLabel(row), "未匹配或未记录分组");
     setOptions(channelGroup, options);
   }
 
@@ -1952,32 +2051,30 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   function updateChannelOptions(models) {
     setOptions(channelModel, new Map([["", "全部模型"], ...models.map((name) => [name, name])]));
     const stations = new Map([["", "全部站点"]]);
-    for (const row of channelRows) addChannelOption(stations, row.station_id, channelStationLabel(row), "未匹配或未记录站点");
+    for (const row of channelOptions) addChannelOption(stations, row.station_id, channelStationLabel(row), "未匹配或未记录站点");
     setOptions(channelStation, stations);
     updateGroupOptions();
   }
 
   function renderChannelStats() {
-    if (statsRead || statsError) return;
-    const rows = channelRows.filter((row) => matchesStation(row) && (!channelGroup.value || channelGroup.value === String(row.group_id)));
+    if (channelReads.pending || statsError) return;
+    const rows = channelRows;
     if (!rows.length) {
       channelTable = null;
       channelPaging.replaceChildren();
       channelContent.replaceChildren(note("此范围内暂无渠道请求。"));
       return;
     }
-    const labels = ["站点", "分组", "请求数", "成功", "失败", "用户取消", "服务中断", "处理中", "成功率",
+    const labels = ["站点", "分组", "请求数", "成功", "失败", "用户取消", "服务中断", "成功率",
       "成功请求平均耗时", "平均首字耗时", "平均输出速度", "缓存命中率", "操作"];
     const { wrap, body } = table(labels, "渠道统计列表");
     wrap.className += " relay-channel-table";
-    const pageCount = Math.ceil(rows.length / channelPageSize);
-    const pageRows = rows.slice((channelPage - 1) * channelPageSize, channelPage * channelPageSize);
-    for (const item of pageRows) {
+    for (const item of rows) {
       const station = channelStationLabel(item);
       const group = channelGroupLabel(item);
       const row = element("tr");
       const cells = [element("td", "relay-channel-name", station), element("td", "relay-channel-name", group)];
-      const metrics = [item.requests, item.success, item.failed, item.canceled, item.interrupted ?? 0, item.running].map((count) => countFormat.format(count));
+      const metrics = [item.requests, item.success, item.failed, item.canceled, item.interrupted ?? 0].map((count) => countFormat.format(count));
       metrics.push(formatRelayPercent(item.success_rate), requestDuration(item.avg_duration_ms),
         requestDuration(item.avg_first_byte_ms), formatRelayOutputSpeed(item.output_tps));
       cells.push(...metrics.map((metric) => element("td", "relay-channel-metric", metric)));
@@ -1988,6 +2085,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       const trigger = button("查看请求", () => openChannelRequests(item, trigger), "text");
       trigger.setAttribute("aria-label", `查看 ${station} ${group} 的请求`);
       action.append(trigger);
+      for (const fee of item.estimates ?? []) {
+        action.append(element("small", "relay-channel-coverage", `估算 ${fee.amount} ${fee.currency} · ${fee.requests} 笔`));
+      }
+      if (item.unestimated_requests) action.append(element("small", "relay-channel-coverage", `缺报 ${item.unestimated_requests} 笔`));
       cells.push(action);
       cells.forEach((cell, index) => cell.setAttribute("data-label", labels[index]));
       row.append(...cells);
@@ -1995,47 +2096,63 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     }
     channelTable = wrap;
     channelContent.replaceChildren(wrap);
-    channelPaging.replaceChildren(listPager(rows.length, channelPage, channelPageSize, (page) => {
+    channelPaging.replaceChildren(listPager(channelTotal, channelPage, channelPageSize, (page) => {
       channelPage = page;
-      renderChannelStats();
+      void readChannelStats(false, true);
     }, (size) => {
       channelPageSize = size;
       channelPage = 1;
       saveRelayPageSize("channels", size);
-      renderChannelStats();
+      void readChannelStats(false, true);
     }));
   }
 
-  async function readChannelStats(renew = false) {
-    channelPage = 1;
+  async function readChannelStats(renew = false, paging = false, refresh = false) {
+    if (!paging) channelPage = 1;
+    const params = channelQuery(renew);
+    if (renew || !channelWindow) params.set("minutes", channelMinutes.value);
+    if (channelStation.value) params.set("station_id", channelStation.value);
+    if (channelGroup.value) params.set("group_id", channelGroup.value);
+    params.set("page", String(channelPage));
+    params.set("page_size", String(channelPageSize));
+    if (paging) params.set("snapshot", channelSnapshot);
+    const key = params.toString();
+    if (!refresh && channelReads.completed?.key === key) return;
+    if (channelReads.pending?.key === key && !channelReads.pending.signal.aborted && (!refresh || channelReads.pending.refresh)) return;
+    channelReads.completed = null;
+    if (renew) channelWindow = null;
     channelPaging.replaceChildren();
-    if (renew || !channelWindow) {
-      const end = Date.now();
-      channelWindow = { from: new Date(end - Number(channelMinutes.value) * 60_000).toISOString(), to: new Date(end).toISOString() };
-    }
-    statsRead?.abort();
-    const read = new AbortController();
-    statsRead = read;
+    channelReads.pending?.abort();
+    const read = Object.assign(new AbortController(), { key, renew, paging, refresh });
+    channelReads.pending = read;
     statsError = false;
     updateStats.textContent = "刷新中…";
     updateStats.disabled = true;
-    channelPeriod.replaceChildren(element("span", "", "按开始时间统计 · "), requestTime(channelWindow.from),
-      element("span", "", " 至 "), requestTime(channelWindow.to));
+    channelPeriod.replaceChildren();
     channelContent.replaceChildren(note("正在读取渠道统计…"));
     try {
-      const result = await request(`/api/codex/channel-stats?${channelQuery()}`, undefined, { signal: read.signal });
-      if (statsRead !== read) return;
-      if (!Array.isArray(result?.channels) || !Array.isArray(result?.models)) throw new Error("工作台返回的渠道统计无法识别。");
+      const result = await request(`/api/codex/channel-stats?${params}`, undefined, { signal: read.signal, refresh });
+      if (read.signal.aborted) return;
+      if (!Array.isArray(result?.channels) || !Array.isArray(result?.models) || !result.from || !result.to || !result.snapshot) {
+        throw new Error("工作台返回的渠道统计无法识别，请刷新或升级。");
+      }
+      channelWindow = { from: result.from, to: result.to };
+      channelSnapshot = result.snapshot;
+      rememberHistoryRead(channelReads, read);
       channelRows = result.channels;
+      channelOptions = result.options ?? [];
+      channelTotal = result.total;
       updateChannelOptions(result.models);
+      channelPeriod.replaceChildren(element("span", "", "按开始时间统计 · "), requestTime(result.from),
+        element("span", "", " 至 "), requestTime(result.to), element("span", "", " · 更新于 "), requestTime(result.as_of || result.to));
       updateStats.textContent = "刷新";
     } catch (error) {
-      if (statsRead !== read) return;
+      if (read.signal.aborted) return;
       statsError = true;
-      updateStats.textContent = "重试";
+      updateStats.textContent = error.status === 409 ? "刷新" : "重试";
       channelContent.replaceChildren(note(`读取渠道统计失败。 ${error.message}`, true));
     }
-    statsRead = null;
+    channelReads.pending = null;
     updateStats.disabled = false;
     renderChannelStats();
   }
@@ -2074,6 +2191,11 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   function openScopedRequests(item, params, scopeLabel, origin) {
     activeChannelView?.read?.abort();
+    if (item.snapshot) {
+      params.set("snapshot", item.snapshot);
+      params.set("summary", "1");
+      if (item.to) params.set("to", item.to);
+    }
     params.set("station_id", String(item.station_id));
     params.set("group_id", String(item.group_id));
     const view = { page: "channel-requests", params, count: 0, buttons: new Map(), origin };
@@ -2093,7 +2215,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   async function readChannelRequests(view) {
-    if (view.read) return;
+    if (view.read && !view.read.signal.aborted) return;
     const params = new URLSearchParams(view.params);
     if (view.cursor) {
       params.set("before_time", view.cursor.started_at);
@@ -2109,11 +2231,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     view.more.hidden = view.count === 0;
     try {
       const result = await request(`${view.origin.endpoint}?${params}`, undefined, { signal: read.signal });
-      if (activeChannelView !== view) return;
+      if (activeChannelView !== view || read.signal.aborted) return;
       const rows = result?.requests;
       if (!Array.isArray(rows)) throw new Error("工作台返回的渠道请求无法识别。");
       const last = rows.at(-1);
       if (result.has_more && (!last?.started_at || !last.id)) throw new Error("工作台返回的渠道请求缺少翻页位置。");
+      if (result.snapshot) view.params.set("snapshot", result.snapshot);
       view.cursor = result.has_more ? last : null;
       appendRequestRows(view, view.body, rows);
       view.count += rows.length;
@@ -2123,13 +2246,23 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.more.hidden = !result.has_more;
       focusAfterRead = view.buttons.get(rows[0]?.id) ?? (view.count ? view.table : null);
     } catch (error) {
-      if (activeChannelView !== view) return;
+      if (activeChannelView !== view || read.signal.aborted) return;
+      if (error.status === 409) {
+        view.body.replaceChildren();
+        view.buttons.clear();
+        view.table.hidden = true;
+        view.more.hidden = true;
+        view.status.textContent = `${error.message} 请返回刷新。`;
+        view.status.className = "relay-overview-note is-error";
+        return;
+      }
       view.status.textContent = `读取渠道请求失败。 ${error.message}`;
       view.status.className = "relay-overview-note is-error";
       view.more.textContent = "重试";
       view.more.hidden = false;
       focusAfterRead = view.more;
     } finally {
+      if (read.signal.aborted) return;
       view.read = null;
       view.more.disabled = false;
       if (activeChannelView === view && currentPage === view.page && pagingFocused &&
@@ -2170,13 +2303,14 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       pageNumber: cachePage, pageSize: cachePageSize, total: cacheData.total ?? 0,
       records: undefined, buttons: new Map(), trigger, position: { x: window.scrollX, y: window.scrollY },
     };
+    cacheView.params.set("view", "combinations");
     void readCacheDialog(cacheView);
   }
 
   function openCacheRequests(item, trigger, minute) {
     if (!cacheData) return;
     releaseLiveAnalysis();
-    const params = cacheQuery({ asOf: cacheData.as_of, pageSize: cacheRequestPageSize });
+    const params = cacheQuery({ asOf: cacheView?.params.get("as_of") ?? cacheData.as_of, pageSize: cacheRequestPageSize });
     if (item) {
       params.set("model", item.model);
       params.set("station_id", String(item.station_id));
@@ -2193,7 +2327,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     void readCacheDialog(cacheView);
   }
 
-  async function readCacheDialog(view) {
+  async function readCacheDialog(view, refresh = false) {
     view.read?.abort();
     const read = new AbortController();
     view.read = read;
@@ -2205,7 +2339,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     params.set("page_size", String(view.pageSize));
     const endpoint = view.kind === "combinations" ? "/api/codex/overview/cache" : "/api/codex/overview/cache/requests";
     try {
-      const data = await request(`${endpoint}?${params}`, undefined, { signal: read.signal });
+      const data = await request(`${endpoint}?${params}`, undefined, { signal: read.signal, refresh });
       if (view.read !== read || read.signal.aborted) return;
       const records = view.kind === "combinations" ? data?.combinations : data?.requests;
       if (!Array.isArray(records)) throw new Error("工作台返回的缓存明细无法识别。");
@@ -2248,7 +2382,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const title = view.kind === "combinations" ? "模型与渠道缓存表现" :
       view.minute ? `${requestDateFormat.format(Date.parse(view.minute))} · 缓存请求` : "缓存请求明细";
     dialogTitle.textContent = title;
-    const parts = [];
+    const parts = [element("p", "field-note", `统计截止 ${requestDateFormat.format(Date.parse(view.params.get("as_of")))}`)];
     view.table = null;
     view.buttons.clear();
     if (view.kind === "combinations") {
@@ -2433,6 +2567,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     if (!liveAnalysis) return;
     const { panel, anchor } = liveAnalysis;
     liveAnalysis = null;
+    cacheRead?.abort();
+    trendRead?.abort();
     panel.hidden = true;
     anchor.after(panel);
   }
@@ -2460,8 +2596,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     try {
       const data = await request(`/api/codex/overview/latency?scope=${scope}&kind=${kind}&minutes=${latencyWindow}`, undefined, { signal: read.signal });
       if (latencyDialogRead !== read || read.signal.aborted || !dialog.open) return;
-      if (!Array.isArray(data.requests) || !validCount(data.samples)) throw new Error("平均指标样本数据无法识别。");
-      const summary = element("p", "field-note", `最近 ${data.minutes} 分钟 · ${countFormat.format(data.samples)} 笔有效样本${data.samples > data.requests.length ? " · 最多展示指标最高的 200 笔" : ""}`);
+      if (!Number.isFinite(Date.parse(data?.as_of)) || !Array.isArray(data.requests) || !validCount(data.samples)) throw new Error("平均指标样本数据无法识别。");
+      const summary = element("p", "field-note", `更新 ${requestDateFormat.format(Date.parse(data.as_of))} · 最近 ${data.minutes} 分钟 · ${countFormat.format(data.samples)} 笔有效样本${data.samples > data.requests.length ? " · 最多展示指标最高的 200 笔" : ""}`);
       if (!data.requests.length) {
         displayDetails(title, [summary, note("此窗口没有有效样本。")], [], "latency");
         return;
@@ -2519,7 +2655,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         restorePosition(origin.position, origin.view.table);
       }
       detailOrigin = origin;
-      renderDetails(origin.period?.records?.find((record) => record.id === item.id) ?? origin.view?.records?.find((record) => record.id === item.id) ?? item);
+      renderDetails(origin.period?.records?.find((record) => record.id === item.id) ?? origin.view?.records?.find((record) => !record.summary && record.id === item.id) ?? item);
     });
   }
 
@@ -2574,7 +2710,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const calc = item.estimate_basis;
     if (calc) {
       if (window.relaygaugeQuoteStatus?.(item.station_id)?.deviation) costs.push(["偏差提示", "报价可能已变化，请核查站点报价。", true]);
-      else if (calc.check_quote) costs.push(["偏差提示", "请核查分组报价和站点计费规则。核价仅影响后续请求。", true]);
       const warnings = {
         cache_usage_missing: "未取得缓存用量，全部输入按普通输入价估算。",
         cache_price_missing: "缺少对应档位缓存价，未计缓存优惠。",
@@ -2701,9 +2836,27 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     displayDetails("请求当时的分组", [detailsList(fields)], actions, "historical-group");
   }
 
-  function openDetails(item, view) {
-    detailOrigin = { id: item.id, view, position: capturePosition(view.table) };
-    renderDetails(item);
+  async function openDetails(item, view) {
+    const origin = { id: item.id, view, position: capturePosition(view.table) };
+    detailOrigin = origin;
+    if (!item.summary) return renderDetails(item);
+    const params = new URLSearchParams({ id: item.id });
+    if (view.nodeScope?.value === "current" || view.params?.get("node") === "current") params.set("scope", "current");
+    const read = new AbortController();
+    origin.read = read;
+    displayDetails("请求详情", [note("正在读取请求详情…")], []);
+    try {
+      const detail = await request(`/api/codex/requests?${params}`, undefined, { signal: read.signal });
+      if (detailOrigin !== origin || read.signal.aborted || !dialog.open) return;
+      if (detail?.id !== item.id) throw new Error("请求详情无法识别，请刷新。");
+      if (detail.status !== item.status || detail.estimate?.amount !== item.estimate?.amount ||
+          detail.estimate?.currency !== item.estimate?.currency) throw new Error("历史数据已变化，请刷新后重新查看。");
+      renderDetails(detail);
+    } catch (error) {
+      if (detailOrigin === origin && dialog.open && !read.signal.aborted) {
+        displayDetails("请求详情", [note(error.message, true)], [button("重试", () => openDetails(item, view))]);
+      }
+    }
   }
 
   function openMinute({ point, asOf, scope, metric }) {
@@ -2745,7 +2898,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     dialog.dataset.view = "minute";
     dialogTitle.textContent = `${requestDateFormat.format(Date.parse(view.point.minute))} · ${view.metric.toUpperCase()} 请求明细`;
     const scopeLabel = view.scope === "all" ? "所有节点" : "当前节点";
-    const parts = [];
+    const parts = [element("p", "field-note", `统计截止 ${requestDateFormat.format(Date.parse(view.asOf))}`)];
     view.table = null;
     view.buttons = new Map();
     if (view.records) {
@@ -2756,7 +2909,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         else totalTokens += item.total_tokens;
       }
       parts.push(element("p", "field-note relay-minute-summary", `${scopeLabel} · 共 ${countFormat.format(view.total)} 笔成功请求 · 本页已知 ${countFormat.format(totalTokens)} Token${unknown ? ` · ${countFormat.format(unknown)} 笔用量未知` : ""}`));
-      if (view.pageNumber === 1 && view.point.rpm !== view.total) {
+      if (view.point.rpm !== view.total) {
         parts.push(note(`图中为 ${countFormat.format(view.point.rpm)} 笔成功请求，当前明细共 ${countFormat.format(view.total)} 笔。部分记录可能在图表取数后才写入，请以当前明细核对。`));
       }
       if (view.records.length) {
@@ -2845,10 +2998,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       return;
     }
     if (liveAnalysis) {
-      const { panel, anchor, trigger } = liveAnalysis;
-      liveAnalysis = null;
-      panel.hidden = true;
-      anchor.after(panel);
+      const { trigger } = liveAnalysis;
+      releaseLiveAnalysis();
       trigger?.focus({ preventScroll: true });
       return;
     }
@@ -2885,6 +3036,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.trigger?.focus({ preventScroll: true });
       return;
     }
+    detailOrigin.read?.abort();
     const { id, view, position } = detailOrigin;
     detailOrigin = null;
     if (view.page === currentPage) {
@@ -2904,11 +3056,21 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     showPage(page) {
       if (currentPage === page) return;
       if (currentPage === "overview") stopOverviewRefresh();
+      if (currentPage === "requests") {
+        requestRecords.read?.abort();
+        requestRecords.read = null;
+        requestRecords.completed = null;
+      }
+      if (currentPage === "channel-requests") activeChannelView?.read?.abort();
+      if (currentPage === "channels") {
+        channelReads.pending?.abort();
+        channelReads.pending = null;
+        channelReads.completed = null;
+      }
+      detailOrigin?.read?.abort();
       currentPage = page;
       if (page === "overview" && !document.hidden) {
-        void refreshOverview();
-        void refreshLatency();
-        void refreshPeriod();
+        refreshHome();
         startActiveRequestStream();
       }
       if (page === "requests") void refreshRequests();
@@ -2916,12 +3078,25 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     pageVisibilityChanged(visible) {
       if (!visible) {
         if (currentPage === "overview") stopOverviewRefresh();
+        if (currentPage === "channel-requests") activeChannelView?.read?.abort();
+        if (currentPage === "channels") channelReads.pending?.abort();
+        if (currentPage === "requests") {
+          requestRecords.read?.abort();
+          requestRecords.completed = null;
+        }
         return;
       }
+      // Interrupted reads keep their paging flags, window and cursor until resumed.
+      if (currentPage === "requests") void refreshRequests(requestRecords.read ?? {});
+      if (currentPage === "channels" && channelReads.pending?.signal.aborted) {
+        const { renew, paging, refresh } = channelReads.pending;
+        void readChannelStats(renew, paging, refresh);
+      }
+      if (currentPage === "channel-requests" && activeChannelView?.read?.signal.aborted) {
+        void readChannelRequests(activeChannelView);
+      }
       if (currentPage === "overview") {
-        void refreshOverview();
-        void refreshLatency();
-        void refreshPeriod();
+        refreshHome();
         startActiveRequestStream();
       }
     },

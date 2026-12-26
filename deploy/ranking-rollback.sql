@@ -18,5 +18,4 @@ ALTER TABLE codex_relay_request_details DROP COLUMN ranking_changed, ALGORITHM=I
 ALTER TABLE codex_relay_request_usage DROP COLUMN ranking_changed, ALGORITHM=INSTANT;
 ALTER TABLE codex_relay_request_costs DROP COLUMN ranking_changed, ALGORITHM=INSTANT;
 ALTER TABLE codex_cache_estimates DROP COLUMN ranking_changed, ALGORITHM=INSTANT;
-ALTER TABLE codex_relay_billing DROP COLUMN ranking_changed, ALGORITHM=INSTANT;
 DROP TABLE IF EXISTS group_ranking_dirty, group_ranking_facts, group_ranking_hourly, group_ranking_meta;

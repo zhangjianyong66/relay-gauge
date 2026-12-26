@@ -3,6 +3,7 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"time"
 )
@@ -17,44 +18,45 @@ func prepareFeishuSubscription(ctx context.Context, tx *sql.Tx, enabled bool) er
 func (h *benchmarkHandler) dispatchFeishu() {
 	defer h.workspace.group.Done()
 	ctx := h.workspace.ctx
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for ctx.Err() == nil && h.nextFeishu(ctx) {
+	runBackground(ctx, h.workspace.feishuWake, func() (time.Time, error) {
+		for ctx.Err() == nil {
+			more, err := h.nextFeishu(ctx)
+			if !more || err != nil {
+				return time.Time{}, err
 			}
 		}
-	}
+		return time.Time{}, ctx.Err()
+	})
 }
 
-func (h *benchmarkHandler) nextFeishu(ctx context.Context) bool {
+func (h *benchmarkHandler) nextFeishu(ctx context.Context) (bool, error) {
 	store := h.workspace
 	var cursor, revision int64
 	err := store.db.QueryRowContext(ctx, `SELECT cursor_id,revision FROM feishu_robot
-		WHERE id=1 AND EXISTS(SELECT 1 FROM notification_subscriptions WHERE channel='feishu' AND enabled)
-		AND cursor_id < (SELECT MAX(id) FROM workspace_notifications)`).Scan(&cursor, &revision)
+  WHERE id=1 AND EXISTS(SELECT 1 FROM notification_subscriptions WHERE channel='feishu' AND enabled)
+  AND cursor_id < (SELECT MAX(id) FROM workspace_notifications)`).Scan(&cursor, &revision)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	page, err := store.notificationFeed(0, cursor, "all")
 	if err != nil || len(page.Items) == 0 {
-		return false
+		return false, err
 	}
 	return h.dispatchFeishuPage(ctx, page, cursor, revision)
 }
 
-func (h *benchmarkHandler) dispatchFeishuPage(ctx context.Context, page notificationPage, cursor, revision int64) bool {
+func (h *benchmarkHandler) dispatchFeishuPage(ctx context.Context, page notificationPage, cursor, revision int64) (bool, error) {
 	store := h.workspace
 	sub, err := store.notificationSubscription("feishu")
 	if err != nil || !sub.Enabled {
-		return false
+		return false, err
 	}
 	robot, status, err := store.feishuConfig("", nil)
 	if err != nil || !status.Configured {
-		return false
+		return false, err
 	}
 	for _, item := range page.Items {
 		completed := item.Created
@@ -63,27 +65,34 @@ func (h *benchmarkHandler) dispatchFeishuPage(ctx context.Context, page notifica
 			err := store.db.QueryRowContext(ctx, `SELECT CAST(UNIX_TIMESTAMP(created_at)*1000 AS SIGNED)
 				FROM workspace_notifications WHERE kind='detection' AND source_id=?`, item.Run.ID).Scan(&completed)
 			if err != nil && err != sql.ErrNoRows {
-				return false
+				return false, err
 			}
 			if err == sql.ErrNoRows {
 				created, _ := time.Parse(time.RFC3339, item.Run.CreatedAt)
 				completed = created.UnixMilli()
 			}
 		}
-		claimed, deliver := store.claimFeishu(cursor, revision, item, robot.sealed)
+		claimed, deliver, err := store.claimFeishu(cursor, revision, item, robot.sealed)
+		if err != nil {
+			return false, err
+		}
 		if !claimed {
-			return false
+			// A peer may have consumed just the head of our page. Re-read
+			// the shared cursor with backoff, also for a NOWAIT gap.
+			return false, errors.New("feishu notification cursor contested")
 		}
 		cursor = item.ID
 		if !deliver {
 			continue
 		}
-		return h.sendFeishu(ctx, robot, robot.text(item, completed), "通知") == nil
+		// Claim advances the shared cursor before delivery. Back off on a
+		// failure but never replay this item.
+		return true, h.sendFeishu(ctx, robot, robot.text(item, completed), "通知")
 	}
-	return page.More
+	return page.More, nil
 }
 
-func (s *store) claimFeishu(cursor, revision int64, item notification, sealed []byte) (bool, bool) {
+func (s *store) claimFeishu(cursor, revision int64, item notification, sealed []byte) (bool, bool, error) {
 	var changed int64
 	var deliver bool
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
@@ -100,7 +109,7 @@ func (s *store) claimFeishu(cursor, revision int64, item notification, sealed []
 		}
 		return err
 	})
-	return err == nil && changed == 1, deliver
+	return changed == 1, deliver, err
 }
 
 var feishuReasons = map[string]string{

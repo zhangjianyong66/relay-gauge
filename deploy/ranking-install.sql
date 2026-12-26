@@ -41,10 +41,6 @@ ALTER TABLE codex_cache_estimates ADD COLUMN ranking_changed DATETIME NULL DEFAU
 ALTER TABLE codex_cache_estimates MODIFY COLUMN ranking_changed DATETIME NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP INVISIBLE, ALGORITHM=INSTANT;
 CREATE TRIGGER ranking_codex_cache_estimates_delete AFTER DELETE ON codex_cache_estimates FOR EACH ROW
  INSERT INTO group_ranking_dirty(request_id) VALUES (OLD.request_id);
-ALTER TABLE codex_relay_billing ADD COLUMN ranking_changed DATETIME NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP INVISIBLE, ALGORITHM=INSTANT;
-ALTER TABLE codex_relay_billing MODIFY COLUMN ranking_changed DATETIME NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP INVISIBLE, ALGORITHM=INSTANT;
-CREATE TRIGGER ranking_codex_relay_billing_delete AFTER DELETE ON codex_relay_billing FOR EACH ROW
- INSERT INTO group_ranking_dirty(request_id) VALUES (OLD.request_id);
 CREATE TRIGGER ranking_official_model_prices_insert AFTER INSERT ON official_model_prices FOR EACH ROW
  UPDATE group_ranking_meta SET price_epoch=price_epoch+1 WHERE id=1;
 CREATE TRIGGER ranking_official_model_prices_update AFTER UPDATE ON official_model_prices FOR EACH ROW

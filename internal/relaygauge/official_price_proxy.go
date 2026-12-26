@@ -82,10 +82,7 @@ func (s *store) configurePrices(binding *string, manual bool) error {
 }
 
 func (s *store) wakePrices() {
-	select {
-	case s.priceWake <- struct{}{}:
-	default:
-	}
+	signalBackground(s.priceWake)
 }
 
 type priceCheck struct {

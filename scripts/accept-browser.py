@@ -58,6 +58,9 @@ def check_fingerprint(context, width):
     works = [dict(id=number, station_id=7, station_name="验收站", group_id=9, group_name=group["name"],
                   status="success", model=model, created_at=f"2026-01-01T00:00:0{number}Z")
              for number, model in [(8, group["model"]), (7, "gpt-5-nano")]]
+    works.extend(dict(works[0], id=i, judgment="pass", created_at=f"2026-01-01T00:00:0{i}Z")
+                 for i in range(6, 0, -1))
+    reads = Counter()
     history = []
     submitted = []
     judgments = []
@@ -77,9 +80,28 @@ def check_fingerprint(context, width):
     def fixture(route):
         request = route.request
         path = request.url[len(BASE):]
+        reads[path] += 1
         if path == "api/state":
-            return route.fulfill(json=dict(stations=[dict(id=7, name="验收站", groups=[group])], runs=works,
-                                           detection_conclusions=[], prompt="合成题"))
+            return route.abort()
+        if path == "api/workbench/config":
+            return route.fulfill(json=dict(config=1, stations=[dict(id=7, name="验收站", groups=[group])], prompt="合成题"))
+        if path == "api/workbench/changes":
+            return route.fulfill(json=dict(config=1, works=1, reviews=len(judgments), runs=[], revision=0))
+        if path == "api/workbench/events":
+            return route.fulfill(content_type="text/event-stream", body="event: ready\ndata: 0\n\n")
+        if path == "api/workbench/filter":
+            return route.fulfill(json=dict(models=[], failed=[], archived=[]))
+        if path.startswith("api/workbench/summary?"):
+            return route.fulfill(json=dict(runs=works[:1], groups=[], detection_conclusions=[]))
+        if path.startswith("api/workbench/history?"):
+            if "cursor=" in path:
+                return route.fulfill(json=dict(runs=works[4:], cursor=""))
+            return route.fulfill(json=dict(runs=works[:4], cursor="older"))
+        if path.startswith("api/workbench/review?id="):
+            index = next(i for i, work in enumerate(works) if work["id"] == int(path.split("=")[1]))
+            return route.fulfill(json=dict(current=works[index], previous=works[index-1] if index else None,
+                                           next=works[index+1] if index+1 < len(works) else None,
+                                           pending=next((w for w in works[index+1:] if not w.get("judgment")), None)))
         if path.startswith("api/group-rankings?"):
             return route.fulfill(json=dict(groups=[], models=[]))
         if path.endswith("/preview"):
@@ -128,6 +150,25 @@ def check_fingerprint(context, width):
     if width <= 760:
         find("#menu").click()
     find('[data-page="groups"]').click()
+    if width == 1366:
+        toggle = find(".history-toggle").first
+        cards = find(".history-card")
+        path = "api/workbench/history?group_id=9"
+        find(".history-latest-open").first.wait_for()
+        assert not reads[path]
+        toggle.click()
+        cards.nth(3).wait_for()
+        assert cards.count() == 4
+        toggle.click()
+        toggle.click()
+        cards.nth(3).wait_for()
+        assert reads[path] == 1
+        page.get_by_role("button", name="显示更早记录").click()
+        cards.nth(7).wait_for()
+        assert reads[path + "&cursor=older"] == 1
+        toggle.click()
+        with page.expect_request(BASE + "api/workbench/config"):
+            find("#history-refresh").click()
     find(".history-latest-open").first.click()
     opened(group["model"])
     summary.click()
@@ -194,6 +235,7 @@ def check_fingerprint(context, width):
     assert "40.00%" in result.inner_text() and "0.003 USD" in result.inner_text()
     assert find("#preview-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
     assert len(set(submitted)) == len(submitted) == 3 and judgments == [(8, "pass")]
+    assert not reads["api/state"]
     page.close()
     print(f"模型指纹旁证模拟 API 评审通过：{width}px")
 

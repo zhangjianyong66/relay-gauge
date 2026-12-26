@@ -23,7 +23,7 @@ func (h *benchmarkHandler) getCodexPeriod(w http.ResponseWriter, r *http.Request
 	}
 	var node string
 	if query.Get("scope") == "current" {
-		node = h.workspace.node
+		node = h.workspace.nodeID
 	}
 	result, err := h.workspace.codexPeriod(r.Context(), node, period, query.Get("granularity"), query.Get("from"), query.Get("to"), time.Now())
 	writeStoreResult(w, http.StatusOK, result, err)
@@ -34,7 +34,8 @@ func (h *benchmarkHandler) getCodexPeriodRequests(w http.ResponseWriter, r *http
 	period := query.Get("period")
 	if err != nil || len(query["scope"]) > 1 ||
 		(query.Has("scope") && query.Get("scope") != "all" && query.Get("scope") != "current") ||
-		len(query["period"]) != 1 ||
+		len(query["period"]) != 1 || len(query["reason"]) > 1 ||
+		(query.Has("snapshot") && (len(query["snapshot"]) != 1 || query.Get("snapshot") == "" || period != "bucket")) ||
 		((period == "custom" || period == "bucket") && (len(query["from"]) != 1 || len(query["to"]) != 1)) ||
 		(period != "custom" && period != "bucket" && (query.Has("from") || query.Has("to"))) {
 		writeError(w, http.StatusBadRequest, "请求明细范围参数无效。")
@@ -51,8 +52,11 @@ func (h *benchmarkHandler) getCodexPeriodRequests(w http.ResponseWriter, r *http
 	}
 	node := ""
 	if query.Get("scope") == "current" {
-		node = h.workspace.node
+		node = h.workspace.nodeID
 	}
-	result, err := h.workspace.codexPeriodRequestsPage(r.Context(), node, period, query.Get("from"), query.Get("to"), query.Get("reason"), page, pageSize, offset, time.Now())
-	writeStoreResult(w, http.StatusOK, result, err)
+	result, err := h.workspace.codexPeriodRequestsPage(r.Context(), node, period, query.Get("from"), query.Get("to"), query.Get("reason"), query.Get("snapshot"), page, pageSize, offset, time.Now())
+	writeStoreResult(w, http.StatusOK, struct {
+		codexRequestListResult
+		Snapshot string `json:"snapshot,omitempty"`
+	}{result, query.Get("snapshot")}, err)
 }

@@ -95,6 +95,20 @@ type CostSnapshot struct {
 	LongContextOutputMultiplier                  string
 }
 
+// QuoteEvidence is only for a protocol adapter that authenticated the billing
+// identity and the meaning of a response multiplier. Neither ordinary New API
+// nor Sub2API responses currently qualify. Never infer this from usage.cost.
+type QuoteEvidence struct {
+	Verified                               bool
+	StationID, ConnectionID                int64
+	Provider, AccountIDHash, RemoteGroupID string
+	Basis, Multiplier                      string
+}
+
+// AccountGroupRate is the account override (otherwise the base group rate),
+// excluding transient surcharges and model-specific price adjustments.
+const AccountGroupRate = "account_group_rate"
+
 type RequestRecord struct {
 	CodexCLI          bool
 	ID                string
@@ -136,6 +150,29 @@ type RequestRecord struct {
 	CostUnit          string
 	UpstreamRequest   UpstreamRequest
 	CostSnapshot      CostSnapshot
+	QuoteEvidence     *QuoteEvidence `json:"-"`
+
+	snapshotID string
+	writeStep  RequestWriteStep
+}
+
+// RequestWriteStep identifies proxy writes with a known starting state.
+// Only a successful, synchronous recorder call acknowledges a prior commit.
+// Standalone records (including copies with a new ID) must be self-contained.
+type RequestWriteStep uint8
+
+const (
+	StandaloneSnapshot RequestWriteStep = iota
+	AcceptRequest
+	RouteAfterAcceptance
+	FinishAfterRoute
+)
+
+func (record RequestRecord) WriteStep() RequestWriteStep {
+	if record.snapshotID == "" || record.snapshotID != record.ID {
+		return StandaloneSnapshot
+	}
+	return record.writeStep
 }
 
 type Proxy struct {
@@ -265,10 +302,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	result, reason := "error", "中转请求处理失败。"
 	healthKind, healthStatus := "", 0
 	track := p.record != nil
+	terminalStep := StandaloneSnapshot
 	if track {
 		entry.ID = rand.Text()
 		entry.UpstreamRequest = UpstreamRequest{Forwarding: "not_forwarded", IDStatus: "not_observed"}
-		if err := p.record(entry); err != nil {
+		if err := p.record(entry.forWrite(AcceptRequest)); err != nil {
 			logRequestRecordWriteFailure(entry, "accepted", err)
 			relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "无法记录中转请求。")
 			return
@@ -277,13 +315,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if entry.EgressMode == "pending" {
 				entry.EgressMode = "unselected"
+				terminalStep = StandaloneSnapshot // The egress snapshot is still changing.
 			}
 			if result == "disconnected" && errors.Is(context.Cause(r.Context()), ErrServiceStopping) {
 				result, reason = "interrupted", ErrServiceStopping.Error()
 			}
 			entry.Status, entry.Error, entry.FinishedAt = result, reason, time.Now().UTC()
 			entry.FailureKind = RequestFailureKind(result, healthKind, reason)
-			p.publishRecord(entry)
+			p.publishRecord(entry, terminalStep)
 			attrs := []any{"event", "codex.request_completed", "request_id", entry.ID,
 				"protocol", entry.Protocol, "model", entry.Model, "status", entry.Status,
 				"duration_ms", float64(entry.FinishedAt.Sub(entry.StartedAt)) / float64(time.Millisecond)}
@@ -381,8 +420,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upstream.Health(HealthResult{Outcome: result, Kind: healthKind, HTTPStatus: healthStatus, Reason: reason})
 		}()
 	}
-	if track {
-		p.publishRecord(entry)
+	if track && p.publishRecord(entry, RouteAfterAcceptance) == nil {
+		terminalStep = FinishAfterRoute
 	}
 	endpoint, err := openai.ChatEndpoint(upstream.BaseURL)
 	if err != nil {
@@ -768,11 +807,18 @@ func writeSSEFailure(w http.ResponseWriter, code, message string) {
 	}
 }
 
-func (p *Proxy) publishRecord(record RequestRecord) {
+func (record RequestRecord) forWrite(step RequestWriteStep) RequestRecord {
+	record.snapshotID, record.writeStep = record.ID, step
+	return record
+}
+
+func (p *Proxy) publishRecord(record RequestRecord, step RequestWriteStep) error {
 	p.publishLive(record)
-	if err := p.record(record); err != nil {
+	if err := p.record(record.forWrite(step)); err != nil {
 		logRequestRecordWriteFailure(record, codexRecordPhase(record), err)
+		return err
 	}
+	return nil
 }
 
 func (p *Proxy) publishLive(record RequestRecord) {

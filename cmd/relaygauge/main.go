@@ -14,6 +14,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-rollback-capability" {
+		fmt.Println("relaygauge:estimate-only:v1")
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "fingerprint-verify" {
 		if len(os.Args) != 2 || fingerprint.FingerprintVerifyCommand() != nil {
 			os.Exit(1)

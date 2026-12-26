@@ -113,7 +113,7 @@ RelayGauge 的部署服务名、程序名、默认配置目录、环境变量和
 ./deploy/deploy-local.sh --rollback
 ```
 
-`--deploy` 会构建当前工作区，包含尚未提交的改动，当前服务健康时保存该版本后再替换程序。本机服务已停止或失败时也可直接执行 `--deploy`，沿用已校验的健康回滚记录。若没有记录且部署失败，只恢复原文件并保持停机。`--rollback` 安装最近一次部署前保存的健康版本。程序版本只在健康检查通过后记为可回滚版本。具体步骤见[部署与回滚操作手册](billing-upgrade.md)。
+`--deploy` 会构建当前工作区，包含尚未提交的改动。首次替换仍会查账的版本或本机服务已停止时，必须先准备已演练的仅估算回滚版本；缺少安全回滚点拒绝替换。自动恢复和 `--rollback` 都不得恢复查账。配置 `RELAYGAUGE_SAFE_ROLLBACK_SHA256` 和留存文件见[部署与回滚操作手册](billing-upgrade.md)。
 
 共库模式下，应用启动可能执行数据库迁移。迁移保留旧版所需的字段和表，使程序回滚后仍可读写数据库。部署脚本不备份或恢复数据库。
 
@@ -129,7 +129,7 @@ RelayGauge 的部署服务名、程序名、默认配置目录、环境变量和
 ./deploy/deploy-ecs2.sh --rollback
 ```
 
-远端可独立部署。`--deploy` 会在一次操作中停用并归档旧服务、切换至 MC 服务，并在候选检查失败时恢复上一个健康 MC 版本。`--rollback` 回退 MC 程序，同时保持当前 MC 站点布局。
+远端可独立部署。`--deploy` 会在一次操作中停用并归档旧服务、切换至 MC 服务，并在候选检查失败时只恢复已核验的仅估算 MC 版本，不重启归档服务。`--rollback` 回退 MC 程序，同时保持当前 MC 站点布局。
 
 如需迁移旧站点，应先核实私有配置中的服务、站点与证书，再执行升级。
 
@@ -286,17 +286,26 @@ CREATE INDEX codex_relay_requests_finished ON codex_relay_requests (status, fini
 
 ## 共库升级与回退
 
-各部署环境可以独立部署。账单 schema 采用向后兼容迁移，回滚程序仍可读写共享库。操作步骤和失败恢复边界见[部署与回滚操作手册](billing-upgrade.md)。
+各部署环境可以独立部署。保留历史账单及表结构。旧节点混跑可能继续查账，全部升级后再验收；任何旧版回退说明均以[仅估算安全回滚](billing-upgrade.md)为前提。
 
 历史数据库备份恢复验证见[共库升级与回退演练](shared-database-rehearsal.md)。
 
-### 「正在请求」跨节点同步
+### 服务节点与请求恢复
 
-新版启动时使用现有库级权限创建 `codex_relay_active_progress`，无需手工迁移、额外服务或节点间直连。逐个升级共库入口，刷新浏览器后验证「所有节点」及「当前节点」。旧版入口的在途请求在新版列表中可见，缺少的进度显示「—」。回退旧版时可保留新表，旧版不会读取它。
+默认只显示本机活动。需要切换时，在各节点私有配置目录放置 `service-nodes.json`（普通文件，仅所有者可读，建议权限 `0600`）。填写本机和其他节点各自持久 `node-id`、显示名称及固定到该节点的 HTTPS 根地址。示例只含合成值：
 
-每个实例每 500 毫秒批量写入变化的进度、删除已结束的进度，每 5 秒刷新仍在处理的记录。其他节点的进度超过 15 秒未刷新即视为不可用。请求锁释放后该请求退出在途列表，后台每分钟清理过期且已无锁的残留记录。跨节点 SSE 订阅共用每 500 毫秒一次的查询。可在服务日志中查找 `codex.active_progress_sync_failed` 和 `codex.active_snapshot_failed` 排查写入和读取故障。
+```json
+[
+  {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"节点 A","url":"https://a.example"},
+  {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"节点 B","url":"https://b.example"}
+]
+```
 
-生成调度收到任务变更时立即唤醒，空闲重试每 2 秒一次，自动测试每 5 秒检查一次到期设置，跨实例任务回收每 5 秒一次。账单任务变更会立即唤醒 worker，到期任务空闲检查每 2 秒一次。排名汇总空闲每 30 秒检查一次，有积压时每批最多 500 笔，批次间隔 100 毫秒。官方价格和缓存估算空闲每分钟检查一次，历史补算有积压时每批最多 200 笔，间隔 250 毫秒。上述轮询只负责发现任务，网络请求和补算仅在任务到期或队列有数据时执行。
+入口必须使用不同主机名，不能只换端口或随机分流。systemd 的只读凭据目录须在私有服务覆盖配置中另用 `LoadCredential=service-nodes.json:__RELAYGAUGE_CONFIG_DIR__/service-nodes.json` 映射该文件（替换占位符）；未启用多节点时无需配置。更新后在空闲窗口重启。缺少文件时隐藏选择器，格式不合法、缺本机或标识重复则拒绝启动。保留节点 ID，不随主机名或展示名变化而重建。
+
+共库结构变更前先备份并排空全部写入。启动时新增 `codex_relay_request_nodes`，仅在新请求受理事务内记录归属；未知归属只参与全部历史。不回填旧请求。旧进度表保留，新版不读取、不发布、不清理；混跑时旧节点仍可能轮询或显示不完整进度，不作为验收环境。节点间不转发凭据、不探测。按[仅估算回退约束](billing-upgrade.md)准备安全版本。
+
+生成调度收到任务变更时立即唤醒，空闲重试每 2 秒一次，自动测试每 5 秒检查一次到期设置，跨实例任务回收每 5 秒一次。排名汇总空闲每 30 秒检查一次，有积压时每批最多 500 笔，批次间隔 100 毫秒。官方价格和缓存估算空闲每分钟检查一次，历史补算有积压时每批最多 200 笔，间隔 250 毫秒。上述轮询只负责发现任务，网络请求和补算仅在任务到期或队列有数据时执行。
 
 中转请求在最终状态事务提交或回滚后释放请求锁。服务启动后立即检查共享库，之后每分钟检查一次，每批最多 500 笔。仅当状态仍为 `running`、无结束时间、间隔至少 30 秒的连续两次检查均确认无锁，且更新时复核通过，才会[标记服务中断](codex-cli.md#查看渠道统计)。不按请求时长或进度过期判断。检查失败会在后续轮次重试。
 
@@ -332,11 +341,11 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
 
 ## 分组排名可选迁移
 
-服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `RELAYGAUGE_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。
+服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `RELAYGAUGE_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。单独回退插值、池参数、压缩、汇总读取或后台的开关和失效处理见[服务连接策略](db-connections.md)。[隔离对照](db-traffic-pools.md)未证明净收益前保留原默认值。
 
 1. 共享库迁移前核对授权、实例 UUID、库名、数据库身份、空间、已有对象和可恢复备份。先在独立临时 MySQL 演练安装及回滚，分别运行 `RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing` 和 `RELAYGAUGE_TEST_INTERPOLATE=1 RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing`，每种写入 P95 增幅均须 ≤10%。详见[性能报告](group-ranking-performance.md)。
 2. **安装和移除列都要安排所有写入节点空闲的窗口**，排空请求、后台写入和长事务。即时 DDL 仍会获取元数据锁、隐式提交，跨表事务可遇 MySQL 1412。新版请求记录在语句失败回滚后最多重试三次，旧节点无此保护。设置会话 lock_wait_timeout 和 innodb_lock_wait_timeout 为 3 秒。由持久迁移管理员在已初始化的目标库执行 [ranking-install.sql](../deploy/ranking-install.sql)，保持应用账号权限。先确认支持不可见列和 INSTANT 增删列、修改默认值，实测为 MySQL 8.4。失败时停止，逐项核对已建对象后处理，勿直接重跑。
-3. 既有 v1 排名安装按空闲窗口执行 [ranking-upgrade-v2.sql](../deploy/ranking-upgrade-v2.sql)，它停用服务并递增价格 epoch，触发 v2 全量重建；v1 窗口行格式不能提供 80% 缓存基准。首次安装 `ranking-install.sql` 已直接写入版本 2。核对四张辅助表、七列 ranking_changed 及 13 个触发器（七个删除和六个价格变更）。列无二级索引。旧行初值 NULL，新写入自动标记。触发器定义者失效或辅助表不可写可能导致业务事务失败。脚本最后打开 enabled，serving 初始关闭。此时启动本地新版，每批最多回填 500 笔或处理 500 个事件。后台断点续跑，完成时核对事实数和小时统计。
+3. 既有 v1 排名安装按空闲窗口执行 [ranking-upgrade-v2.sql](../deploy/ranking-upgrade-v2.sql)，它停用服务并递增价格 epoch，触发 v2 全量重建；v1 窗口行格式不能提供 80% 缓存基准。首次安装 `ranking-install.sql` 已直接写入版本 2。核对四张辅助表、六列 ranking_changed 及 12 个触发器（六个删除和六个价格变更）。列无二级索引。旧行初值 NULL，新写入自动标记。触发器定义者失效或辅助表不可写可能导致业务事务失败。脚本最后打开 enabled，serving 初始关闭。此时启动本地新版，每批最多回填 500 笔或处理 500 个事件。后台断点续跑，完成时核对事实数和小时统计。既有安装在全节点切换后，另选停写窗口备份、核对触发器归属，再执行 `DROP TRIGGER IF EXISTS ranking_codex_relay_billing_delete;`。保留旧账单列，不再读取其标记。已有 v2 汇总内的旧账单字段会被忽略，无需为此重建。
 
    ```sql
    SELECT version,enabled,ready,serving,last_id,price_epoch,built_epoch FROM group_ranking_meta;
@@ -354,5 +363,5 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
      WHERE id=1 AND enabled=1 AND ready=1 AND price_epoch=built_epoch AND version=2;
    ```
 
-5. 异常时先将 id=1 的 serving 和 enabled 设为 0，切回明细并暂停后台。变更采集仍生效。请求 ID 必须稳定。手改主键、TRUNCATE、级联删除或触发器缺失可能漏记，修复后执行 `UPDATE group_ranking_meta SET serving=0,price_epoch=price_epoch+1,enabled=1 WHERE id=1`。确保有启动时读到 enabled=1 的新节点，重建完成后重复对照。重建会清空并重新生成事实及小时数据。
-6. 完整撤销时先停用汇总并让新版节点以明细模式重启，确认无后台任务、无写入，核对对象归属后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)。脚本按完整安装编写，先禁用汇总，再删除触发器、七个不可见列和辅助表。部分安装只撤销已建对象。复核原始请求、明细排名和业务写入。仅回退应用会留下标记和变更队列。
+5. 异常时先将 id=1 的 serving 和 enabled 设为 0，切回明细并暂停后台。变更采集仍生效。请求 ID 必须稳定。手改主键、TRUNCATE、级联删除或触发器缺失可能漏记，修复后执行 `UPDATE group_ranking_meta SET serving=0,price_epoch=price_epoch+1,enabled=1 WHERE id=1`。确保有启动时读到 enabled=1 的新节点，重建完成后重复对照。新版工作器[分批清空旧汇总](ranking-marker-compatibility.md#价格变化后的分批重置)，再重新生成事实和小时数据。清空时价格代次仍不匹配，回填完成前按明细读取。
+6. 完整撤销时先停用汇总并让新版节点以明细模式重启，确认无后台任务、无写入，核对对象归属。若临时库做过[独立 marker 索引实验](ranking-marker-compatibility.md#可选索引安装和独立回退)，先单独撤销索引。之后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)。脚本按完整安装编写，先禁用汇总，再删除触发器、六个不可见列和辅助表。部分安装只撤销已建对象。复核原始请求、明细排名和业务写入。仅回退应用会留下标记和变更队列。

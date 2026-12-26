@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -40,7 +39,6 @@ type codexRelayRequestView struct {
 	FirstByteMS             *float64                   `json:"first_byte_ms"`
 	DurationMS              *float64                   `json:"duration_ms"`
 	OutputTPS               *float64                   `json:"output_tps"`
-	ProgressUnavailable     bool                       `json:"progress_unavailable,omitempty"`
 	ReceivedBytes           int64                      `json:"received_bytes"`
 	LastOutputAt            *string                    `json:"last_output_at"`
 	InputTokens             *int64                     `json:"input_tokens"`
@@ -110,6 +108,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		var acquired bool
 		err := requestSnapshotTransaction(ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
 			inserted, err := s.writeCodexRequest(ctx, tx, record)
+			if err == nil && record.Status != "running" {
+				err = s.queueRanking(ctx, tx, record.ID)
+			}
 			if err == nil && record.CodexCLI && record.Status == "success" && !record.FinishedAt.IsZero() {
 				result, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_cli_requests (request_id)
 					VALUES (?) ON DUPLICATE KEY UPDATE request_id = request_id`, record.ID)
@@ -132,6 +133,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 			acquired = err == nil
 			return err
 		})
+		if err == nil && record.Status != "running" && s.rankingSummary {
+			signalBackground(s.rankingWake)
+		}
 		if err != nil && record.Status != "running" {
 			err = fmt.Errorf("phase=write_terminal_snapshot: %w", err)
 		}
@@ -151,7 +155,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		}
 	}
 	if err == nil && !record.FinishedAt.IsZero() {
-		s.wakeCodexBilling()
+		if record.Status == "success" && record.QuoteEvidence != nil {
+			s.observeQuote(record)
+		}
 		if autoDue {
 			s.wakeScheduler()
 		}
@@ -159,39 +165,49 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 	return err
 }
 
-func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) (inserted bool, err error) {
-	var wasFinished bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM codex_relay_requests WHERE id = ? AND finished_at IS NOT NULL)`, record.ID).Scan(&wasFinished); err != nil {
-		return false, fmt.Errorf("phase=read_previous_terminal_state: %w", err)
+func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) (bool, error) {
+	inserted, err := s.writeRequestSnapshot(ctx, tx, record)
+	if err != nil {
+		return false, err
 	}
-	var finished, firstByte any
-	if !record.FinishedAt.IsZero() {
-		finished = record.FinishedAt
+	// Attach identity only to newly inserted requests. Missing rows are legacy,
+	// never inferred from the hostname or the process writing a later snapshot.
+	if inserted && s.nodeID != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_nodes (request_id,node_id) VALUES (?,?)`, record.ID, s.nodeID); err != nil {
+			return false, fmt.Errorf("phase=write_service_node: %w", err)
+		}
 	}
-	// Live progress is synced separately from request history.
-	// The terminal snapshot persists it with the rest of the historical record.
-	if record.Status != "running" && !record.FirstByteAt.IsZero() {
-		firstByte = record.FirstByteAt
+	return inserted, nil
+}
+
+func (s *store) writeRequestSnapshot(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) (inserted bool, err error) {
+	step := record.WriteStep()
+	if step == responses.AcceptRequest {
+		return s.acceptCodexRequest(ctx, tx, record)
 	}
 	status := record.Status
 	if status == "interrupted" {
 		// Older nodes understand disconnected and exclude it from success rates.
 		status = "disconnected"
 	}
-	// Keep the base row, station snapshot and details in the same transaction.
-	base, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_requests
-		(id, model, group_id, group_name, started_at, finished_at, status, error)
-		VALUES (?, ?, NULLIF(?, 0), ?, ?, ?, ?, NULLIF(?, ''))
-		ON DUPLICATE KEY UPDATE model = COALESCE(NULLIF(model, ''), VALUES(model)),
-		group_id = COALESCE(group_id, VALUES(group_id)),
-		group_name = COALESCE(NULLIF(group_name, ''), VALUES(group_name)),
-		finished_at = COALESCE(VALUES(finished_at), finished_at),
-		status = IF(VALUES(finished_at) IS NULL, status, VALUES(status)),
-		error = IF(VALUES(finished_at) IS NULL, error, VALUES(error))`,
-		record.ID, record.Model, record.GroupID, record.GroupName, record.StartedAt, finished, status, record.Error)
-	if err != nil {
-		return false, fmt.Errorf("phase=upsert_request: %w", err)
+	if step != responses.StandaloneSnapshot {
+		advanced, err := advanceCodexRequest(ctx, tx, record, step, status)
+		if err != nil {
+			return false, err
+		}
+		if !advanced {
+			// Missing row or replay: restore the full idempotent write path.
+			step = responses.StandaloneSnapshot
+		}
 	}
+	var wasFinished bool
+	if step == responses.StandaloneSnapshot {
+		inserted, wasFinished, err = upsertCodexRequest(ctx, tx, record, status)
+		if err != nil {
+			return false, err
+		}
+	}
+	routeCommitted := step == responses.FinishAfterRoute
 	if record.Status != "running" {
 		if record.Status == "interrupted" {
 			_, err = tx.ExecContext(ctx, "INSERT INTO codex_relay_interruptions (request_id) VALUES (?) ON DUPLICATE KEY UPDATE request_id=request_id", record.ID)
@@ -201,12 +217,8 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 		if err != nil {
 			return false, fmt.Errorf("phase=write_interruption: %w", err)
 		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM codex_relay_request_live_metrics WHERE request_id = ?", record.ID)
 	}
-	if err != nil {
-		return false, fmt.Errorf("phase=clear_legacy_live_metrics: %w", err)
-	}
-	if record.StationID != 0 {
+	if !routeCommitted && record.StationID != 0 {
 		_, err = tx.ExecContext(ctx, `INSERT INTO codex_relay_request_stations (request_id, station_id, station_name)
 			VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE request_id = request_id`,
 			record.ID, record.StationID, record.StationName)
@@ -214,7 +226,7 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 			return false, fmt.Errorf("phase=write_station_snapshot: %w", err)
 		}
 	}
-	if record.EgressMode != "" {
+	if !routeCommitted && record.EgressMode != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_egress
 			(request_id, mode, proxy_node_id, proxy_name) VALUES (?, ?, NULLIF(?, ''), NULLIF(?, ''))
 			ON DUPLICATE KEY UPDATE
@@ -225,7 +237,7 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 			return false, fmt.Errorf("phase=write_egress_snapshot: %w", err)
 		}
 	}
-	if record.ReasoningCaptured {
+	if !routeCommitted && record.ReasoningCaptured {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_reasoning (request_id, reasoning_effort)
 			VALUES (?, ?) ON DUPLICATE KEY UPDATE reasoning_effort = COALESCE(VALUES(reasoning_effort), reasoning_effort)`,
 			record.ID, record.ReasoningEffort); err != nil {
@@ -255,7 +267,7 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 			return false, fmt.Errorf("phase=write_request_attempt: %w", err)
 		}
 	}
-	if record.Model != "" {
+	if !routeCommitted && record.Model != "" {
 		var position any
 		if record.RoutePosition > 0 {
 			position = record.RoutePosition
@@ -268,37 +280,12 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 			return false, fmt.Errorf("phase=write_route_snapshot: %w", err)
 		}
 	}
-	if upstream := record.UpstreamRequest; upstream.Forwarding != "" {
-		// Keep the first response snapshot when progress or terminal updates are replayed.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_upstreams
-			(request_id, upstream_id, id_source, id_status, forwarding, http_status)
-			VALUES (?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, NULLIF(?, 0))
-			ON DUPLICATE KEY UPDATE upstream_id = IF(http_status IS NULL, COALESCE(VALUES(upstream_id), upstream_id), upstream_id),
-			id_source = IF(http_status IS NULL, COALESCE(VALUES(id_source), id_source), id_source),
-			id_status = IF(http_status IS NULL AND VALUES(http_status) IS NOT NULL, VALUES(id_status), id_status),
-			forwarding = CASE WHEN forwarding = 'forwarded' OR VALUES(forwarding) = 'forwarded' THEN 'forwarded'
-				WHEN forwarding = 'unknown' OR VALUES(forwarding) = 'unknown' THEN 'unknown' ELSE forwarding END,
-			http_status = COALESCE(http_status, VALUES(http_status))`,
-			record.ID, upstream.ID, upstream.Source, upstream.IDStatus, upstream.Forwarding, upstream.HTTPStatus); err != nil {
-			return false, fmt.Errorf("phase=write_upstream_snapshot: %w", err)
+	// Routing precedes forwarding: the accepted protocol, node and initial
+	// upstream observation are unchanged and already committed together.
+	if step != responses.RouteAfterAcceptance {
+		if err := s.writeRequestDetails(ctx, tx, record, wasFinished); err != nil {
+			return false, err
 		}
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO codex_relay_request_details
-		(request_id, protocol, node, first_byte_at,
-		input_tokens, output_tokens, total_tokens, cached_tokens, cost_amount, cost_unit)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))
-		ON DUPLICATE KEY UPDATE first_byte_at = COALESCE(first_byte_at, VALUES(first_byte_at)),
-		input_tokens = IF(?, COALESCE(VALUES(input_tokens), input_tokens), COALESCE(input_tokens, VALUES(input_tokens))),
-		output_tokens = IF(?, COALESCE(VALUES(output_tokens), output_tokens), COALESCE(output_tokens, VALUES(output_tokens))),
-		total_tokens = IF(?, COALESCE(VALUES(total_tokens), total_tokens), COALESCE(total_tokens, VALUES(total_tokens))),
-		cached_tokens = IF(?, COALESCE(VALUES(cached_tokens), cached_tokens), COALESCE(cached_tokens, VALUES(cached_tokens))),
-		cost_unit = IF(? AND VALUES(cost_amount) IS NOT NULL, NULLIF(VALUES(cost_unit), ''), IF(cost_amount IS NULL, COALESCE(cost_unit, VALUES(cost_unit)), cost_unit)),
-		cost_amount = IF(?, COALESCE(VALUES(cost_amount), cost_amount), COALESCE(cost_amount, VALUES(cost_amount)))`,
-		record.ID, record.Protocol, s.node, firstByte,
-		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CachedTokens, record.CostAmount, record.CostUnit,
-		!wasFinished, !wasFinished, !wasFinished, !wasFinished, !wasFinished, !wasFinished)
-	if err != nil {
-		return false, fmt.Errorf("phase=write_request_details: %w", err)
 	}
 	if record.InputUsageStatus != nil || record.CachedUsageStatus != nil {
 		inputStatus, cachedStatus := "missing", "missing"
@@ -318,13 +305,61 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 		}
 	}
 	if !wasFinished {
-		if err := writeCodexRequestCost(ctx, tx, record); err != nil {
+		if err := writeCodexRequestCost(ctx, tx, record, routeCommitted); err != nil {
 			return false, fmt.Errorf("phase=write_cost_snapshot: %w", err)
 		}
 	}
-	if err := enqueueCodexBilling(ctx, tx, record); err != nil {
-		return false, fmt.Errorf("phase=enqueue_billing: %w", err)
+	return inserted, nil
+}
+
+// Only advance an acknowledged predecessor. The conditional update checks the
+// previous state under the row lock; a replay cannot count another attempt.
+func advanceCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord, step responses.RequestWriteStep, status string) (bool, error) {
+	var result sql.Result
+	var err error
+	switch step {
+	case responses.RouteAfterAcceptance:
+		result, err = tx.ExecContext(ctx, `UPDATE codex_relay_requests SET model=?, group_id=NULLIF(?,0), group_name=?
+			WHERE id=? AND status='running' AND finished_at IS NULL AND model='' AND group_id IS NULL AND group_name=''`,
+			record.Model, record.GroupID, record.GroupName, record.ID)
+	case responses.FinishAfterRoute:
+		result, err = tx.ExecContext(ctx, `UPDATE codex_relay_requests SET finished_at=?, status=?, error=NULLIF(?, '')
+			WHERE id=? AND status='running' AND finished_at IS NULL`, record.FinishedAt, status, record.Error, record.ID)
+	default:
+		return false, nil
 	}
+	if err != nil {
+		return false, fmt.Errorf("phase=upsert_request: %w", err)
+	}
+	return oneRequestChanged(result)
+}
+
+func upsertCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord, status string) (inserted, wasFinished bool, err error) {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM codex_relay_requests WHERE id = ? AND finished_at IS NOT NULL)`, record.ID).Scan(&wasFinished); err != nil {
+		return false, false, fmt.Errorf("phase=read_previous_terminal_state: %w", err)
+	}
+	var finished any
+	if !record.FinishedAt.IsZero() {
+		finished = record.FinishedAt
+	}
+	base, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_requests
+		(id, model, group_id, group_name, started_at, finished_at, status, error)
+		VALUES (?, ?, NULLIF(?, 0), ?, ?, ?, ?, NULLIF(?, ''))
+		ON DUPLICATE KEY UPDATE model = COALESCE(NULLIF(model, ''), VALUES(model)),
+		group_id = COALESCE(group_id, VALUES(group_id)),
+		group_name = COALESCE(NULLIF(group_name, ''), VALUES(group_name)),
+		finished_at = COALESCE(VALUES(finished_at), finished_at),
+		status = IF(VALUES(finished_at) IS NULL, status, VALUES(status)),
+		error = IF(VALUES(finished_at) IS NULL, error, VALUES(error))`,
+		record.ID, record.Model, record.GroupID, record.GroupName, record.StartedAt, finished, status, record.Error)
+	if err != nil {
+		return false, false, fmt.Errorf("phase=upsert_request: %w", err)
+	}
+	inserted, err = oneRequestChanged(base)
+	return inserted, wasFinished, err
+}
+
+func oneRequestChanged(base sql.Result) (bool, error) {
 	affected, err := base.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("phase=read_request_write_result: %w", err)
@@ -332,7 +367,71 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 	return affected == 1, nil
 }
 
-func writeCodexRequestCost(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) error {
+// The proxy accepts before reading the body. Only the initial observations
+// exist here; duplicate delivery must not overwrite a later snapshot or relock.
+func (s *store) acceptCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) (bool, error) {
+	base, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_requests (id, model, group_name, started_at, status)
+		VALUES (?, '', '', ?, 'running') ON DUPLICATE KEY UPDATE id=id`, record.ID, record.StartedAt)
+	if err != nil {
+		return false, fmt.Errorf("phase=upsert_request: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_egress (request_id, mode)
+		VALUES (?, ?) ON DUPLICATE KEY UPDATE request_id=request_id`, record.ID, record.EgressMode); err != nil {
+		return false, fmt.Errorf("phase=write_egress_snapshot: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_upstreams (request_id, id_status, forwarding)
+		VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE request_id=request_id`, record.ID, record.UpstreamRequest.IDStatus, record.UpstreamRequest.Forwarding); err != nil {
+		return false, fmt.Errorf("phase=write_upstream_snapshot: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_details (request_id, protocol, node)
+		VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE request_id=request_id`, record.ID, record.Protocol, s.node); err != nil {
+		return false, fmt.Errorf("phase=write_request_details: %w", err)
+	}
+	return oneRequestChanged(base)
+}
+
+func (s *store) writeRequestDetails(ctx context.Context, tx *sql.Tx, record responses.RequestRecord, wasFinished bool) error {
+	if upstream := record.UpstreamRequest; upstream.Forwarding != "" {
+		// Keep the first response snapshot when progress or terminal updates are replayed.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_upstreams
+			(request_id, upstream_id, id_source, id_status, forwarding, http_status)
+			VALUES (?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, NULLIF(?, 0))
+			ON DUPLICATE KEY UPDATE upstream_id = IF(http_status IS NULL, COALESCE(VALUES(upstream_id), upstream_id), upstream_id),
+			id_source = IF(http_status IS NULL, COALESCE(VALUES(id_source), id_source), id_source),
+			id_status = IF(http_status IS NULL AND VALUES(http_status) IS NOT NULL, VALUES(id_status), id_status),
+			forwarding = CASE WHEN forwarding = 'forwarded' OR VALUES(forwarding) = 'forwarded' THEN 'forwarded'
+				WHEN forwarding = 'unknown' OR VALUES(forwarding) = 'unknown' THEN 'unknown' ELSE forwarding END,
+			http_status = COALESCE(http_status, VALUES(http_status))`,
+			record.ID, upstream.ID, upstream.Source, upstream.IDStatus, upstream.Forwarding, upstream.HTTPStatus); err != nil {
+			return fmt.Errorf("phase=write_upstream_snapshot: %w", err)
+		}
+	}
+	// Live progress stays separate from history until the terminal snapshot.
+	var firstByte any
+	if record.Status != "running" && !record.FirstByteAt.IsZero() {
+		firstByte = record.FirstByteAt
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_details
+		(request_id, protocol, node, first_byte_at,
+		input_tokens, output_tokens, total_tokens, cached_tokens, cost_amount, cost_unit)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))
+		ON DUPLICATE KEY UPDATE first_byte_at = COALESCE(first_byte_at, VALUES(first_byte_at)),
+		input_tokens = IF(?, COALESCE(VALUES(input_tokens), input_tokens), COALESCE(input_tokens, VALUES(input_tokens))),
+		output_tokens = IF(?, COALESCE(VALUES(output_tokens), output_tokens), COALESCE(output_tokens, VALUES(output_tokens))),
+		total_tokens = IF(?, COALESCE(VALUES(total_tokens), total_tokens), COALESCE(total_tokens, VALUES(total_tokens))),
+		cached_tokens = IF(?, COALESCE(VALUES(cached_tokens), cached_tokens), COALESCE(cached_tokens, VALUES(cached_tokens))),
+		cost_unit = IF(? AND VALUES(cost_amount) IS NOT NULL, NULLIF(VALUES(cost_unit), ''), IF(cost_amount IS NULL, COALESCE(cost_unit, VALUES(cost_unit)), cost_unit)),
+		cost_amount = IF(?, COALESCE(VALUES(cost_amount), cost_amount), COALESCE(cost_amount, VALUES(cost_amount)))`,
+		record.ID, record.Protocol, s.node, firstByte,
+		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CachedTokens, record.CostAmount, record.CostUnit,
+		!wasFinished, !wasFinished, !wasFinished, !wasFinished, !wasFinished, !wasFinished)
+	if err != nil {
+		return fmt.Errorf("phase=write_request_details: %w", err)
+	}
+	return nil
+}
+
+func writeCodexRequestCost(ctx context.Context, tx *sql.Tx, record responses.RequestRecord, routeCommitted bool) error {
 	snapshot := record.CostSnapshot
 	if snapshot.StationID == 0 && snapshot.ConnectionID == 0 && snapshot.Provider == "" && snapshot.RemoteGroupID == "" {
 		return nil
@@ -363,6 +462,23 @@ func writeCodexRequestCost(ctx context.Context, tx *sql.Tx, record responses.Req
 		standardAmount = optionalCostString(calculation.StandardAmount)
 		estimateAmount = optionalCostString(calculation.EstimateAmount)
 		estimateReason = nullableCostString(calculation.Reason)
+		if routeCommitted {
+			result, err := tx.ExecContext(ctx, `UPDATE codex_relay_request_costs SET
+				standard_amount=COALESCE(?, standard_amount), estimate_amount=COALESCE(?, estimate_amount),
+				estimate_reason=COALESCE(?, estimate_reason), estimate_recorded=1
+				WHERE request_id=? AND estimate_recorded=0`, standardAmount, estimateAmount, estimateReason, record.ID)
+			if err != nil {
+				return err
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if changed == 1 {
+				return batch.save(ctx, tx)
+			}
+			// A missing or already finalized row still needs the idempotent upsert.
+		}
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_costs
 		(request_id, connection_id, provider, panel_origin, gateway_base_url, account_id_hash,
@@ -411,19 +527,24 @@ type codexRequestListResult struct {
 	PageSize int                     `json:"page_size"`
 }
 
-func (s *store) listCodexRequestsPage(parent context.Context, page, pageSize, offset int, failuresOnly bool) (codexRequestListResult, error) {
+func (s *store) listCodexRequestsPage(parent context.Context, page, pageSize, offset int, failuresOnly, current bool) (codexRequestListResult, error) {
 	parent = dbtraffic.History.Context(parent)
 	result := codexRequestListResult{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
-		where := ""
-		if failuresOnly {
-			where = " WHERE r.status = 'error'"
+		where := " WHERE " + codexTerminalSQL
+		var args []any
+		if current {
+			where += " AND " + codexNodeScopeSQL
+			args = append(args, s.nodeID)
 		}
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM codex_relay_requests r"+where).Scan(&result.Total); err != nil {
+		if failuresOnly {
+			where += " AND r.status = 'error'"
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM codex_relay_requests r"+where, args...).Scan(&result.Total); err != nil {
 			return err
 		}
 		query := where + codexRequestOrder + " LIMIT ? OFFSET ?"
-		items, err := queryCodexRequests(ctx, tx, query, pageSize, offset)
+		items, err := queryCodexRequests(ctx, tx, query, append(args, pageSize, offset)...)
 		result.Requests = items
 		return err
 	})
@@ -441,16 +562,15 @@ func (s *store) listCodexRequests() ([]codexRelayRequestView, error) {
 }
 
 const (
+	codexTerminalSQL        = "r.status IN ('success','error','disconnected')" // Includes recovered interruptions, even without finished_at.
 	codexInterruptionJoin   = " LEFT JOIN codex_relay_interruptions interruption ON interruption.request_id=r.id"
 	codexRequestStatus      = "IF(r.status='disconnected' AND interruption.request_id IS NOT NULL, 'interrupted', r.status)"
 	codexRequestDetailsJoin = " LEFT JOIN codex_relay_request_details d ON d.request_id = r.id"
-	codexRequestBillingJoin = ` LEFT JOIN codex_relay_billing bill ON bill.request_id = r.id
-		LEFT JOIN codex_relay_billing_metadata billing_metadata ON billing_metadata.request_id = r.id`
-	codexRequestJoins = ` FROM codex_relay_requests r
+	codexRequestJoins       = ` FROM codex_relay_requests r
 		LEFT JOIN codex_relay_request_stations s ON s.request_id = r.id` + codexRequestDetailsJoin +
 		` LEFT JOIN codex_relay_request_routes route_snapshot ON route_snapshot.request_id = r.id` +
 		` LEFT JOIN codex_relay_request_attempts attempt ON attempt.request_id = r.id` +
-		` LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id` + codexRequestBillingJoin
+		` LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id`
 	codexRequestStationID   = "COALESCE(s.station_id, d.station_id)"
 	codexRequestStationName = "IF(s.request_id IS NULL, d.station_name, s.station_name)"
 	codexRequestGroupID     = "COALESCE(r.group_id, 0)"
@@ -482,11 +602,6 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			COALESCE(request_usage.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END),
 			d.cost_amount, d.cost_unit,
 			ce.basis,DATE_FORMAT(ce.calculated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),fees.standard_amount, fees.estimate_amount, fees.currency, fees.estimate_reason,
-			bill.request_id IS NOT NULL, bill.status, bill.reason, COALESCE(NULLIF(bill.provider, ''), fees.provider),
-			bill.raw_amount, bill.raw_unit, bill.amount, bill.currency, bill.billing_type,
-			billing_metadata.billing_request_id, billing_metadata.detail_id, billing_metadata.quota_per_unit,
-			DATE_FORMAT(billing_metadata.obtained_at, '%Y-%m-%dT%H:%i:%s.%fZ'),
-			fees.request_id IS NOT NULL,
 			price_fill.version, price_fill.kind, DATE_FORMAT(price_fill.at, '%Y-%m-%dT%H:%i:%s.%fZ'),
 			price_fill.observed_at, price_fill.input_price, price_fill.output_price,
 			`+codexRequestStatus+`, COALESCE(r.error, ''), upstreams.upstream_id, upstreams.id_source, upstreams.id_status, upstreams.forwarding, upstreams.http_status,
@@ -509,11 +624,7 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 		var upstreamHTTPStatus sql.NullInt16
 		var rawBasis, calculatedAt sql.NullString
 		var standardAmount, estimateAmount, costCurrency, estimateReason sql.NullString
-		var billingPresent, costSnapshotPresent bool
 		var fillVersion, fillKind, fillAt, fillObserved, fillInput, fillOutput sql.NullString
-		var billingStatus sql.NullString
-		var billingReasonValue, billingProvider, rawAmount, rawUnit, billingAmount, billingCurrency sql.NullString
-		var billingType, billingRequestID, billingDetailID, quotaPerUnit, billingObtainedAt sql.NullString
 		var routePosition sql.NullInt64
 		var routeSwitched sql.NullBool
 		var routeReason sql.NullString
@@ -527,9 +638,6 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			&item.InputTokens, &item.OutputTokens, &item.TotalTokens, &item.CachedTokens,
 			&item.InputTokensStatus, &item.CachedTokensStatus,
 			&item.CostAmount, &item.CostUnit, &rawBasis, &calculatedAt, &standardAmount, &estimateAmount, &costCurrency, &estimateReason,
-			&billingPresent, &billingStatus, &billingReasonValue, &billingProvider,
-			&rawAmount, &rawUnit, &billingAmount, &billingCurrency, &billingType,
-			&billingRequestID, &billingDetailID, &quotaPerUnit, &billingObtainedAt, &costSnapshotPresent,
 			&fillVersion, &fillKind, &fillAt, &fillObserved, &fillInput, &fillOutput,
 			&item.Status, &item.Error,
 			&upstreamID, &upstreamSource, &upstreamIDStatus, &upstreamForwarding, &upstreamHTTPStatus,
@@ -569,52 +677,19 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			item.Estimate = &codexRequestMoney{Amount: nullableStringPointer(estimateAmount), Currency: currency,
 				Reason: nullableStringPointer(estimateReason)}
 		}
-		item.Billing = codexRequestBilling{
-			Provider: nullableStringPointer(billingProvider), RawAmount: nullableStringPointer(rawAmount),
-			RawUnit: nullableStringPointer(rawUnit), Amount: nullableStringPointer(billingAmount),
-			Currency: nullableStringPointer(billingCurrency), BillingType: nullableStringPointer(billingType),
-			RequestID: nullableStringPointer(billingRequestID), DetailID: nullableStringPointer(billingDetailID),
-			QuotaPerUnit: nullableStringPointer(quotaPerUnit), ObtainedAt: nullableStringPointer(billingObtainedAt),
-		}
-		if billingPresent {
-			source := "station_bill"
-			item.Billing.Source = &source
-			item.Billing.Status = billingStatus.String
-			item.Billing.Reason = nullableStringPointer(billingReasonValue)
-			if rawUnit.Valid && strings.EqualFold(rawUnit.String, "quota") {
-				item.Billing.Quota = nullableStringPointer(rawAmount)
-			}
-		} else {
-			item.Billing.Status = "historical_uncollected"
-			switch {
-			case item.Status == "running":
-				item.Billing.Status = "in_progress"
-			case upstreamForwarding.Valid && upstreamForwarding.String == "not_forwarded":
-				item.Billing.Status = "not_forwarded"
-			case upstreamForwarding.Valid && upstreamForwarding.String == "forwarded" &&
-				(!upstreamIDStatus.Valid || upstreamIDStatus.String != "protocol"):
-				item.Billing.Status = "unavailable"
-				item.Billing.Reason = billingReason("request_id_missing")
-			case costSnapshotPresent || upstreamIDStatus.Valid && upstreamIDStatus.String == "protocol":
-				item.Billing.Status = "historical_uncollected"
-			}
-		}
+		// Keep the legacy wire shape without implying a settlement or pending work.
+		item.Billing.Status = "disabled"
+		item.ExcludedReason = billingReason("billing_disabled")
 		if rawBasis.Valid && item.Estimate != nil {
 			var basis estimateBasis
 			if err := json.Unmarshal([]byte(rawBasis.String), &basis); err != nil {
 				return nil, err
 			}
 			basis.CalculatedAt = calculatedAt.String
-			item.Estimate.Amount = basis.Amount
-			basis.compare(item.Billing, costCurrency.String)
+			if basis.Amount != nil {
+				item.Estimate.Amount = basis.Amount
+			}
 			item.EstimateBasis = &basis
-		}
-		item.Comparable, _ = codexRequestBillingComparison(item.Billing.Status, item.Billing.Amount, item.Billing.Currency,
-			item.StandardCost, item.InputTokens, item.OutputTokens)
-		if !item.Comparable {
-			_, reason := codexRequestBillingComparison(item.Billing.Status, item.Billing.Amount, item.Billing.Currency,
-				item.StandardCost, item.InputTokens, item.OutputTokens)
-			item.ExcludedReason = billingReason(reason)
 		}
 		if item.OutputTokens != nil && item.DurationMS != nil && *item.DurationMS > 0 {
 			speed := float64(*item.OutputTokens) * 1000 / *item.DurationMS
