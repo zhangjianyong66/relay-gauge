@@ -100,6 +100,35 @@ func TestHistorySummarySnapshotMySQL(t *testing.T) {
 	}
 }
 
+func TestHistoryInterruptionSnapshotMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_name,started_at,status) VALUES
+ ('a','m','g',UTC_TIMESTAMP(6),'disconnected'),('b','m','g',UTC_TIMESTAMP(6),'disconnected')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO codex_relay_interruptions(request_id) VALUES ('b')`); err != nil {
+		t.Fatal(err)
+	}
+	get := historyReader(t, s)
+	const path = "/api/codex/requests?summary=1&page_size=1"
+	var page struct {
+		Snapshot string
+		Requests []requestSummary
+	}
+	get(path, false, 200, &page)
+	if len(page.Requests) != 1 || page.Requests[0].Status != "interrupted" {
+		t.Fatal("missing interruption on first page")
+	}
+	next := path + "&page=2&snapshot=" + url.QueryEscape(page.Snapshot)
+	get(next, false, 200, nil)
+	// A late terminal can replace a recovery while another interruption
+	// becomes visible. Both status counts stay the same, but not the members.
+	if _, err := db.Exec(`UPDATE codex_relay_interruptions SET request_id='a' WHERE request_id='b'`); err != nil {
+		t.Fatal(err)
+	}
+	get(next, false, 409, nil)
+}
+
 func TestChannelPageSnapshotMySQL(t *testing.T) {
 	s, db := openRelayTestStore(t)
 	at := time.Now().UTC().Add(-time.Minute)

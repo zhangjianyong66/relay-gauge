@@ -155,19 +155,25 @@ func (s *store) readHistory(parent context.Context, q url.Values, page, size, of
 			HistoryPage
 			Requests []requestSummary `json:"requests"`
 		}{HistoryPage: HistoryPage{Page: page, PageSize: size, AsOf: to.Format(time.RFC3339Nano)}}
-		// Terminal membership is append-only, including recovery without a finish
-		// time. Count changes by status, not by largest id. Both backfill tables
-		// are insert-once; subtract newer requests via the start index so ordinary
-		// new traffic does not invalidate browsing or join every historical row.
+		// Terminal membership is append-only. Count by status in the covering
+		// index, but also bind the IDs behind the interruption markers: a late
+		// finish can replace a recovered interruption with a client disconnect
+		// without changing the underlying disconnected count.
+		// Both backfill tables are insert-once. Subtract newer requests via
+		// the start index so ordinary new traffic does not invalidate browsing.
 		var success, failed, filled, bases int64
+		var interrupted string
+		params := append([]any{to}, args...)
 		err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(IF(r.status='success',1,NULL)),COUNT(IF(r.status='error',1,NULL)),
  (SELECT COUNT(*) FROM official_price_backfills),
- (SELECT COUNT(*) FROM codex_cache_estimates)-(SELECT COUNT(*) FROM codex_relay_requests n JOIN codex_cache_estimates e ON e.request_id=n.id WHERE n.started_at>=?)
- FROM codex_relay_requests r`+where, append([]any{to}, args...)...).Scan(&result.Total, &success, &failed, &filled, &bases)
+ (SELECT COUNT(*) FROM codex_cache_estimates)-(SELECT COUNT(*) FROM codex_relay_requests n JOIN codex_cache_estimates e ON e.request_id=n.id WHERE n.started_at>=?),
+ (SELECT IF(COUNT(*)=0,'',HEX(BIT_XOR(UNHEX(SHA2(i.request_id,256)))))
+  FROM codex_relay_interruptions i JOIN codex_relay_requests r ON r.id=i.request_id`+where+` AND r.status='disconnected')
+ FROM codex_relay_requests r`+where, append(params, args...)...).Scan(&result.Total, &success, &failed, &filled, &bases, &interrupted)
 		if err != nil {
 			return err
 		}
-		result.Snapshot = historySnapshot(to, "requests", q.Get("scope"), node, q.Get("status"), result.Total, success, failed, filled, bases)
+		result.Snapshot = historySnapshot(to, "requests", q.Get("scope"), node, q.Get("status"), result.Total, success, failed, filled, bases, interrupted)
 		if token != "" && token != result.Snapshot {
 			return errHistoryChanged
 		}
