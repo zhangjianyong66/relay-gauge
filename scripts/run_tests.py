@@ -35,6 +35,7 @@ FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.
 OPTIONAL = frozenset(OPTIONAL_TESTS)
 ADMIN = "relaygauge_test_admin"
 WORKSPACE = evidence.WORKSPACE
+CLI_SMOKE_TIMEOUT = 180
 
 
 def timestamp():
@@ -844,12 +845,52 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
         raise RuntimeError("MySQL 未执行")
 
 
+def verify_cli_smoke(events):
+    expected = {"TestAstraCLI", "TestAstraCLI/offline_features", "TestAstraCLI/high"}
+    actions = defaultdict(list)
+    for line in events:
+        event = json.loads(line)
+        action = event["Action"]
+        if action in ("run", "pass", "fail", "skip", "build-fail"):
+            if event.get("Package") != evidence.GO_PREFIX.rstrip("/"):
+                raise RuntimeError("CLI 窄测包不符")
+            actions[event.get("Test", "")].append(action)
+    if actions.pop("", None) != ["pass"] or actions != dict.fromkeys(expected, ["run", "pass"]):
+        raise RuntimeError("CLI 窄测失败、跳过或覆盖不足")
+
+
+def cli_smoke(argv):
+    parser = evidence.SafeParser(prog="./scripts/test.sh cli-smoke", allow_abbrev=False,
+                                 description="使用 RELAYGAUGE_TEST_CODEX 窄测离线开关、模拟请求及进程回收，不作正式验收。")
+    parser.parse_args(argv)
+    binary = os.environ.get("RELAYGAUGE_TEST_CODEX", "")
+    if not os.path.isabs(binary) or not os.access(binary, os.X_OK) or not os.path.isfile(binary):
+        raise RuntimeError("请用 RELAYGAUGE_TEST_CODEX 指定已审核的 CLI 可执行文件绝对路径")
+    env = test_environment(os.environ, "quick")
+    env.update(RELAYGAUGE_TEST_CODEX=binary, GOPROXY="off", GOSUMDB="off", GOVCS="*:off")
+    command = ["go", "test", "-json", "-count=1", "-timeout=2m", "-run",
+               "^TestAstraCLI$/^(offline_features|high)$", TRAFFIC_PACKAGE]
+    try:
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile(mode="w+", dir=root) as events:
+            env.update(TMPDIR=root, GOTMPDIR=root)
+            with child_scope({}, independent=True):
+                subprocess.run(command, env=env, stdout=events, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                               timeout=CLI_SMOKE_TIMEOUT, start_new_session=True, check=True)
+            events.seek(0)
+            verify_cli_smoke(events)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("CLI 窄测超时") from None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise RuntimeError("无法运行 CLI 窄测，请核对本机 Go、依赖和 CLI") from None
+    print("CLI 离线开关、模拟请求与进程回收通过，不替代 full")
+
+
 def parse_args(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["mysql-repeat"]:
         return mysql_repeat.parse(argv[1:])
     parser = evidence.SafeParser(prog="./scripts/test.sh", allow_abbrev=False,
-                                     epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help")
+                                     epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help 或 cli-smoke --help")
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
@@ -931,6 +972,8 @@ def announce_selection(selection):
 
 
 def main():
+    if sys.argv[1:2] == ["cli-smoke"]:
+        return cli_smoke(sys.argv[2:])
     if sys.argv[1:2] == ["verify-report"]:
         sys.exit(evidence.review(sys.argv[2:], selected_files))
     args = parse_args()
