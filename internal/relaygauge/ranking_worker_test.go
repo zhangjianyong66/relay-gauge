@@ -103,6 +103,94 @@ func rankingMarkerIndex(t *testing.T, db *sql.DB, action string) error {
 	return nil
 }
 
+func rankingHandlerReads(t *testing.T, pool *sql.DB) (total, sequential int64) {
+	t.Helper()
+	rows, err := pool.Query("SHOW SESSION STATUS LIKE 'Handler_read_%'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var found bool
+	for rows.Next() {
+		var name string
+		var count int64
+		if err := rows.Scan(&name, &count); err != nil {
+			t.Fatal(err)
+		}
+		total += count
+		if name == "Handler_read_rnd_next" {
+			sequential, found = count, true
+		}
+	}
+	if err := rows.Err(); err != nil || !found {
+		t.Fatalf("missing session handler reads: %v", err)
+	}
+	return total, sequential
+}
+
+func TestGroupRankingsQueueDrainMySQL(t *testing.T) {
+	_, db := openRelayTestStore(t)
+	rankingMigration(t, db, "install")
+	drainRanking(t, db)
+	// Include -1 and 0 (UPDATE avoids AUTO_INCREMENT on zero). The last
+	// event sorts first by request, but must wait for the next FIFO page.
+	for _, q := range []string{
+		`INSERT INTO group_ranking_dirty(seq,request_id)
+		 WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<501)
+		 SELECT i,IF(i=501,'a','z') FROM n`,
+		`UPDATE group_ranking_dirty SET seq=seq-2 WHERE seq<=2`,
+		`UPDATE group_ranking_meta SET price_epoch=price_epoch+1 WHERE id=1`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.openPool(true, os.Getenv("RELAYGAUGE_TEST_INTERPOLATE") == "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	step := func(phase string, wantMore bool) (selects, reads int64) {
+		t.Helper()
+		before, _ := rankingHandlerReads(t, pool)
+		config.meter.Drain()
+		if more, err := consumeRankingBatch(t.Context(), pool); err != nil || more != wantMore {
+			t.Fatalf("%s: more=%t err=%v", phase, more, err)
+		}
+		sample := config.meter.Drain()
+		for _, row := range sample.Rows {
+			if row.Kind == "read" {
+				selects += row.SQL
+			}
+		}
+		got := sample.Total
+		after, _ := rankingHandlerReads(t, pool)
+		t.Logf("%s: SQL=%d bytes=%d Handler_read_*=%d", phase, got.SQL, got.Sent+got.Received, after-before)
+		if !wantMore && (got.SQL != 1 || selects != 1) {
+			t.Errorf("empty drain: got %d SQL (%d SELECTs), want one read", got.SQL, selects)
+		}
+		return selects, after - before
+	}
+	// One candidate read and one locked recheck. Backfill also reads
+	// the sources and validates both summary tables before publication.
+	if selects, reads := step("reset", true); selects != 2 || reads >= 256 {
+		t.Errorf("reset: expected two SELECTs without a queue scan, got %d SELECTs and %d reads", selects, reads)
+	}
+	if selects, reads := step("rebuild", true); selects != 5 || reads >= 256 {
+		t.Errorf("rebuild: expected five SELECTs without a queue scan, got %d SELECTs and %d reads", selects, reads)
+	}
+	step("full", true)
+	var remaining bool
+	if err := db.QueryRow(`SELECT COUNT(*)=1 AND MIN(seq)=501 FROM group_ranking_dirty`).Scan(&remaining); err != nil || !remaining {
+		t.Fatalf("expected only the last event to remain: %v", err)
+	}
+	step("single", true)
+	step("empty", false)
+}
+
 func TestGroupRankingsIdleMySQL(t *testing.T) {
 	s, db := openRelayTestStore(t)
 	group := saveCodexFixtureGroup(t, s, "fixture", "gpt-5")
@@ -135,40 +223,16 @@ func TestGroupRankingsIdleMySQL(t *testing.T) {
 	// Bracket each sample on the same warm connection. Count index scans
 	// too: a covering full scan would not show up in read_rnd_next.
 	pool.SetMaxOpenConns(1)
-	reads := func() (total, sequential int64) {
-		t.Helper()
-		rows, err := pool.Query("SHOW SESSION STATUS LIKE 'Handler_read_%'")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var found bool
-		for rows.Next() {
-			var name string
-			var count int64
-			if err := rows.Scan(&name, &count); err != nil {
-				t.Fatal(err)
-			}
-			total += count
-			if name == "Handler_read_rnd_next" {
-				sequential, found = count, true
-			}
-		}
-		if err := rows.Err(); err != nil || !found {
-			t.Fatalf("missing session handler reads: %v", err)
-		}
-		return total, sequential
-	}
 	measure := func(mode string) int64 {
 		t.Helper()
-		before, seqBefore := reads()
+		before, seqBefore := rankingHandlerReads(t, pool)
 		config.meter.Drain()
 		if more, err := advanceRanking(t.Context(), pool); err != nil || more {
 			t.Fatalf("unexpected idle work: more=%v err=%v", more, err)
 		}
 		sample := config.meter.Drain()
 		got := sample.Total
-		after, seqAfter := reads()
+		after, seqAfter := rankingHandlerReads(t, pool)
 		delta := after - before
 		t.Logf("idle ranking %s: SQL=%d bytes=%d Handler_read_rnd_next=%d Handler_read_*=%d",
 			mode, got.SQL, got.Sent+got.Received, seqAfter-seqBefore, delta)

@@ -96,31 +96,36 @@ func (s *store) queueRanking(ctx context.Context, tx *sql.Tx, ids ...any) error 
 func consumeRankingBatch(ctx context.Context, db *sql.DB) (bool, error) {
 	// Read candidate sequence numbers without taking a gap lock against
 	// incoming inserts. The worker rechecks these exact rows under the meta lock.
-	var events []int64
 	// Select FIFO, then lock requests in the same primary-key order as price backfill.
+	// The mutually exclusive rebuild hint shares the snapshot, not the queue
+	// page. Only NULL is outside the signed BIGINT primary key's domain.
 	rows, err := db.QueryContext(ctx, `SELECT seq FROM (
- SELECT seq,request_id FROM group_ranking_dirty WHERE `+rankingIncrementalSQL+` ORDER BY seq LIMIT ?
+ (SELECT seq,request_id FROM group_ranking_dirty WHERE `+rankingIncrementalSQL+` ORDER BY seq LIMIT ?)
+ UNION ALL SELECT NULL,NULL FROM group_ranking_meta
+ WHERE id=1 AND version=2 AND enabled AND (NOT ready OR price_epoch<>built_epoch)
  ) batch ORDER BY request_id,seq`, rankingBatchSize)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
+	var events []int64
+	var rebuild bool
+	var seq sql.NullInt64
 	for rows.Next() {
-		var seq int64
 		if err := rows.Scan(&seq); err != nil {
 			return false, err
 		}
-		events = append(events, seq)
+		if seq.Valid {
+			events = append(events, seq.Int64)
+		} else {
+			rebuild = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	if len(events) == 0 {
-		var rebuild bool
-		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM group_ranking_meta WHERE id=1 AND enabled AND version=2 AND (NOT ready OR price_epoch<>built_epoch))`).Scan(&rebuild)
-		if err != nil || !rebuild {
-			return false, err
-		}
+	if len(events) == 0 && !rebuild {
+		return false, nil
 	}
 
 	// Missing source rows (e.g. a not-yet-written cache estimate) must not
