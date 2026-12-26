@@ -2214,6 +2214,53 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(test_manifest.OPTIONAL_TESTS[test_manifest.TRAFFIC_WINDOW], 'benchmark')
         self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))
 
+    def test_traffic_scope_covers_cumulative_changes_and_comparison_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(PATH=os.environ['PATH'], HOME=directory, GIT_CONFIG_NOSYSTEM='1')
+
+            def command(*args):
+                return subprocess.check_output(args, cwd=root, env=env, text=True, stderr=subprocess.PIPE).strip()
+
+            def git(*args):
+                return command('git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', *args)
+
+            def scope(expected):
+                result = command(sys.executable, '-I', test_manifest.__file__, '--traffic-scope')
+                self.assertEqual(result, 'traffic=' + expected)
+
+            git('init', '-q')
+            git('commit', '-qm', 'base', '--allow-empty')
+            scope('true')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            (root / 'README.md').touch()
+            git('add', '.')
+            git('commit', '-qm', 'docs')
+            scope('false')
+            (root / 'scripts').mkdir()
+            (root / 'scripts/check_db_traffic.py').touch()
+            git('add', '.')
+            git('commit', '-qm', 'checker')
+            scope('true')
+            (root / 'README.md').write_text('docs')
+            git('commit', '-qam', 'later docs')
+            scope('true')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            (root / 'internal/dbtraffic').mkdir(parents=True)
+            (root / 'internal/dbtraffic/meter.go').touch()
+            git('add', '.')
+            git('commit', '-qm', 'meter')
+            scope('true')
+            package = root / 'internal/relaygauge'
+            package.mkdir()
+            for name in ('store.go', 'http.go', 'codex_billing.go'):
+                with self.subTest(path=name):
+                    git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+                    (package / name).touch()
+                    git('add', '.')
+                    git('commit', '-qm', name)
+                    scope('true')
+
     def test_runner_change_runs_full_suite(self):
         selected = self.select("scripts/run_tests.py")
         self.assertTrue(selected["full"])

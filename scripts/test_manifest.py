@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import subprocess
+import sys
 
 
 TEST_DOMAINS = (
@@ -114,6 +116,14 @@ FULL_RUNNER_PATHS = frozenset({
     "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py", "scripts/check_mysql_faults.py",
 })
 
+TRAFFIC_PATHS = (
+    '.github/workflows/ci.yml', 'go.mod', 'go.sum', 'internal/dbtraffic', 'internal/relaygauge/db_traffic*',
+    'internal/relaygauge/app_startup.go', 'internal/relaygauge/group_rankings.go',
+    'internal/relaygauge/store.go', 'internal/relaygauge/http.go', 'internal/relaygauge/codex_billing.go',
+    'internal/relaygauge/codex_active_sync.go', 'internal/relaygauge/codex_*_store.go',
+    'scripts/*db_traffic*.py', *sorted(FULL_RUNNER_PATHS),
+)
+
 GITHUB_INPUTS = {"scripts/issue_check.py", "scripts/gh_fixture.py"}
 NON_DELIVERY_SCRIPTS = {
     "scripts/codex-catalog.py", "scripts/seed-codex-overview-fixture.py",
@@ -167,3 +177,10 @@ def classify_go_path(path):
         if domain.get("patterns") and any(re.search(pattern, normalized, re.I) for pattern in domain["patterns"]):
             return domain
     return None
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] != ['--traffic-scope']:
+        sys.exit('usage: test_manifest.py --traffic-scope')
+    comparison = subprocess.run(['git', 'diff', '--quiet', 'refs/remotes/origin/main...HEAD', '--', *TRAFFIC_PATHS])
+    print('traffic=true' if comparison.returncode else 'traffic=false')
