@@ -12,10 +12,11 @@ import sys
 from types import SimpleNamespace
 
 import check_db_traffic
+import db_traffic
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
 from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
-                           TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_WINDOW, go_packages, heavy_run)
+                           TRAFFIC_PACKAGE, TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_VIEWS, TRAFFIC_WINDOW, go_packages, heavy_run)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -259,9 +260,12 @@ def expected_go(mode, selection, source):
     names = set()
     for line in definitions.splitlines():
         file, declaration = line.split("\0", 1)
-        directory = Path(file.split(":", 1)[1]).parent
-        # go test ./... skips testdata, including the --views overlay source.
-        if "testdata" in directory.parts:
+        path = file.split(":", 1)[1]
+        directory = Path(path).parent
+        # Only race mounts the page fixture in the regular package suite.
+        if mode == "race" and path == db_traffic.VIEW_SOURCE:
+            directory = Path(TRAFFIC_PACKAGE)
+        elif "testdata" in directory.parts:
             continue
         test = declaration[5:].split("(", 1)[0]
         if test == "TestMain" or ("./..." not in packages and "./" + str(directory) not in packages):
@@ -287,7 +291,9 @@ def expected_skip(name, mode, inputs):
                   "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_RETIREMENT",
                   "TestGroupRankingsScaleMySQL": "RELAYGAUGE_RANKING_ROWS",
                   "TestGroupRankingsWriteGateMySQL": "RELAYGAUGE_RANKING_WRITES"}
-    if test in (TRAFFIC_WINDOW, TRAFFIC_READS, TRAFFIC_POOLS):
+    if test == TRAFFIC_VIEWS:
+        enabled = mode != "race"
+    elif test in (TRAFFIC_WINDOW, TRAFFIC_READS, TRAFFIC_POOLS):
         enabled = mode == "db-traffic"
     elif test == "TestGroupRankingsIncrementalMySQL":
         enabled = mode != "quick"

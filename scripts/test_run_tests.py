@@ -607,12 +607,30 @@ class TrafficTests(unittest.TestCase):
 
     def test_views_overlay_is_not_an_ordinary_go_test_package(self):
         files = ((db_traffic.VIEW_SOURCE, test_manifest.TRAFFIC_VIEWS),
+                 (db_traffic.VIEW_SOURCE, 'TestTrafficPageSlowRankingMySQL'),
                  ('internal/relaygauge/db_traffic_reads_test.go', test_manifest.TRAFFIC_READS),
                  ('internal/relaygauge/db_traffic_workload_test.go', test_manifest.TRAFFIC_WINDOW))
         definitions = ''.join(f'HEAD:{path}\0func {name}(t *testing.T) {{}}\n' for path, name in files)
         with patch.object(run_tests.evidence, 'git', return_value=definitions):
             actual = run_tests.evidence.expected_go('full', None, SimpleNamespace(commit='HEAD'))
-        self.assertEqual(actual, {test_manifest.TRAFFIC_GO_PACKAGE + '/' + name for _, name in files[1:]})
+            race = run_tests.evidence.expected_go('race', None, SimpleNamespace(commit='HEAD'))
+        prefix = test_manifest.TRAFFIC_GO_PACKAGE + '/'
+        self.assertEqual(actual, {prefix + name for _, name in files[2:]})
+        self.assertEqual(race, {prefix + name for _, name in files})
+        self.assertIsNone(run_tests.evidence.expected_skip(prefix + 'TestTrafficPageSlowRankingMySQL', 'race', ()))
+        self.assertEqual(run_tests.evidence.expected_skip(prefix + test_manifest.TRAFFIC_VIEWS, 'race', ()), 'benchmark')
+        self.assertIsNone(run_tests.evidence.expected_skip(prefix + test_manifest.TRAFFIC_VIEWS, 'db-traffic', ()))
+
+    def test_race_mounts_page_regressions_without_filtering_the_package(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(None), patch.object(run_tests, 'execute_go') as go:
+            run_tests.run_go(run_tests.parse_args(['race']), {'TMPDIR': directory}, None, {})
+            command = go.call_args.args[0]
+            self.assertIn('-race', command)
+            self.assertFalse(any(arg.startswith(('-run', '-skip')) for arg in command))
+            overlay, = [Path(arg.split('=', 1)[1]) for arg in command if arg.startswith('-overlay=')]
+            files = json.loads(overlay.read_text())['Replace']
+            target = Path(test_manifest.TRAFFIC_PACKAGE).resolve() / 'db_traffic_views_test.go'
+            self.assertEqual(Path(files[str(target)]).read_bytes(), Path(db_traffic.VIEW_SOURCE).read_bytes())
 
     def test_pool_experiments_are_not_ordinary_or_formal_runs(self):
         self.assertTrue(run_tests.parse_args(['db-traffic', '--pools', '--preflight']).pools)

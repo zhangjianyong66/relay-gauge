@@ -677,7 +677,7 @@ def run_go(args, env, selection, report):
     if args.mode != "quick":
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
     if args.mode == "race":
-        command.append("-race")
+        command.extend(["-race", db_traffic.race_view_overlay(Path(env["TMPDIR"]).resolve())])
     if args.mode in ("serve", "accept"):
         command.extend(["-run", f"^{WORKSPACE}$"])
     elif args.mode in FILTERS:
@@ -687,7 +687,7 @@ def run_go(args, env, selection, report):
     if args.shuffle:
         command.append("-shuffle=on")
     command.extend(go_packages(args.mode, selection))
-    print(" ".join(command), flush=True)
+    print(" ".join("-overlay=<views>" if arg.startswith("-overlay=") else arg for arg in command), flush=True)
     execute_go(command, args, env, selection, report)
 
 

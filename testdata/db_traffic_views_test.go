@@ -1,4 +1,4 @@
-// Injected into both builds by db-traffic --views, never linked into the service.
+// Injected by db-traffic --views and race, never linked into the service.
 package relaygauge
 
 import (
@@ -214,6 +214,31 @@ type pageReplay struct {
 	delay, calls         atomic.Int64
 }
 
+func TestTrafficPageSlowRankingMySQL(t *testing.T) {
+	p := &pageReplay{trafficWorkload: newTrafficWorkload(t, [2]*dbtraffic.Meter{{}, {}})}
+	defer p.close()
+	p.seedPages()
+	var handlers [2]http.Handler
+	for i, node := range p.nodes {
+		handlers[i] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/group-rankings" {
+				// Return after the progress poll and the simulated stream have ended.
+				time.Sleep(1800 * time.Millisecond)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			node.ServeHTTP(w, r)
+		})
+	}
+	work := p.watchPage("group-generating", 2*time.Second, handlers)
+	if work.Page.Progress != 2 || work.Page.Visible != 2 || work.Page.Groups != 6 {
+		t.Errorf("ranking blocked generation: progress=%d visible=%d groups=%d", work.Page.Progress, work.Page.Visible, work.Page.Groups)
+	}
+	if work.Page.Rankings != 0 || work.Workspace.Started != 6 || work.Workspace.Completed != 4 || work.Workspace.Errors != 2 || work.Workspace.P95MS < 1800 {
+		t.Errorf("lost ranking failures or latency: %+v", work.Workspace)
+	}
+}
+
 func TestDBTrafficViewsMySQL(t *testing.T) {
 	scenario := os.Getenv("RELAYGAUGE_TEST_TRAFFIC")
 	switch scenario {
@@ -256,7 +281,8 @@ func TestDBTrafficViewsMySQL(t *testing.T) {
 		MainReady    [2]bool
 		Warmup, Work pageWork
 	}
-	window.Warmup = p.watchPage(scenario, warmup)
+	handlers := [2]http.Handler{p.nodes[0], p.nodes[1]}
+	window.Warmup = p.watchPage(scenario, warmup, handlers)
 	time.Sleep(50 * time.Millisecond)
 	wait()
 	p.checkMeter.Drain()
@@ -269,7 +295,7 @@ func TestDBTrafficViewsMySQL(t *testing.T) {
 		}
 	}
 	window.Start = time.Now()
-	window.Work = p.watchPage(scenario, duration)
+	window.Work = p.watchPage(scenario, duration, handlers)
 	wait()
 	window.Seconds = time.Since(window.Start).Seconds()
 	for index, meter := range meters {
@@ -799,7 +825,7 @@ func (p *pageReplay) submit() int64 {
 	return id
 }
 
-func (p *pageReplay) watchPage(scenario string, duration time.Duration) pageWork {
+func (p *pageReplay) watchPage(scenario string, duration time.Duration, handlers [2]http.Handler) pageWork {
 	mix := scenario == "view-mix"
 	home, groups := scenario == "home" || mix, scenario != "home"
 	generating := scenario == "group-generating"
@@ -837,7 +863,7 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration) pageWork
 	start := time.Now()
 	end := start.Add(duration)
 	for index := range viewers {
-		v := &pageViewer{pageReplay: p, index: index, handler: p.nodes[index], manual: smoke,
+		v := &pageViewer{pageReplay: p, index: index, handler: handlers[index], manual: smoke,
 			live: pageOverview == "live", paged: pageHistory == "paged"}
 		viewers[index] = v
 		if groups && pageClient == "workbench" {
@@ -880,6 +906,9 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration) pageWork
 		// even in the shortest phase. A mere running flag is not progress.
 		rounds = append(rounds, start.Add(1250*time.Millisecond), start.Add(1850*time.Millisecond))
 	}
+	var rankings sync.WaitGroup
+	defer rankings.Wait() // Also join before closing nodes on a failed submit or event refresh.
+	var mu sync.Mutex
 	for tick, at := range rounds {
 		waitUntil(at)
 		if generating && tick%5 == 0 {
@@ -894,7 +923,6 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration) pageWork
 			waitUntil(atCheck)
 		}
 		var round sync.WaitGroup
-		var mu sync.Mutex
 		for index, v := range viewers {
 			round.Go(func() {
 				began := reads.begin()
@@ -930,6 +958,14 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration) pageWork
 				if home {
 					ok = count(&page.Home, v.home()) && ok
 				}
+				if generating && tick == 0 {
+					// The browser does not block progress polls on the initial ranking.
+					// Its result and latency still belong to this first round.
+					rankings.Go(func() {
+						reads.record(began, count(&page.Rankings, v.ranking()) && ok)
+					})
+					return
+				}
 				if groups && (tick == 0 || mix) {
 					ok = count(&page.Rankings, v.ranking()) && ok
 				}
@@ -946,6 +982,7 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration) pageWork
 		p.latest = task
 	}
 	waitUntil(end)
+	rankings.Wait()
 	result.WatchMS = time.Since(start).Milliseconds()
 	stop := time.Now()
 	result.BacklogAtStop = p.backlog()

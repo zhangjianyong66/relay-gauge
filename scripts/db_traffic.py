@@ -157,6 +157,23 @@ def compile_test(path, env, source='.', *, flags=(), **options):
     subprocess.run(['go', 'test', *flags, '-c', '-o', path, TRAFFIC_PACKAGE], cwd=source, env=env, check=True, **options)
 
 
+def workload_digest(source):
+    return digest_files(source / TRAFFIC_PACKAGE / name for name in
+                        ('db_traffic_test.go', 'db_traffic_workload_test.go'))
+
+
+def prepare_views(root, source):
+    shared = root / 'views.go'
+    shared.write_bytes((source / VIEW_SOURCE).read_bytes())
+    return dict(page_fixture=digest_files([shared]), page_clients={})
+
+
+def race_view_overlay(root):
+    source = Path('.')
+    contract = build_contracts({'B': workload_digest(source)})['B']
+    return view_overlay(root, source, 'B', prepare_views(root, source), contract)
+
+
 def view_overlay(root, source, arm, frozen, contract):
     # 只添加测试文件，不覆盖版本自带的校准、夹具或业务代码。
     package = (source / TRAFFIC_PACKAGE).resolve()
@@ -217,12 +234,9 @@ def build(root, env, args, frozen):
     sources = {arm: Path('.') if args.smoke and arm == 'B' else extract(root, frozen['commits'][arm], arm)
                for arm in ('AB' if args.baseline else 'B')}
     if args.views:
-        shared = root / 'views.go'
-        shared.write_bytes((sources['B'] / VIEW_SOURCE).read_bytes())
-        frozen.update(page_fixture=digest_files([shared]), page_clients={})
+        frozen.update(prepare_views(root, sources['B']))
     for arm, source in sources.items():
-        fixtures[arm] = digest_files(source / TRAFFIC_PACKAGE / name for name in
-                                     ('db_traffic_test.go', 'db_traffic_workload_test.go'))
+        fixtures[arm] = workload_digest(source)
         binaries[arm] = root / arm
         flags = ['-trimpath', '-buildvcs=false']
         if args.views:

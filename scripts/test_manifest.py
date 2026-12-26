@@ -88,6 +88,7 @@ DATABASE_TESTS_WITHOUT_SUFFIX = frozenset({
 OPTIONAL_TESTS = {
     TRAFFIC_WINDOW: "benchmark",
     TRAFFIC_POOLS: "benchmark",
+    TRAFFIC_VIEWS: "benchmark",
     TRAFFIC_READS: "benchmark",
     "TestGroupRankingsWriteGateMySQL": "benchmark",
     "TestGroupRankingsScaleMySQL": "benchmark",
