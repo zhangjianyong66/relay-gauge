@@ -97,8 +97,29 @@ def build(run):
     diagnostic['stop_reason'] = 'mysql_startup'
 
 
+def assertion_sites():
+    direct = r't\.(Fatal|Error)f?'
+    helper = r'([a-zA-Z0-9_, ]+:?= )?[a-zA-Z_][a-zA-Z0-9_]*'
+    try:
+        matches = evidence.git('grep', '--no-color', '-n', '-o', '-E',
+                               rf'^[[:blank:]]*({direct}|{helper})\(', '--',
+                               ':(glob)internal/relaygauge/*_test.go')
+    except Deadline:
+        raise
+    except RuntimeError:
+        return set()
+    return set(re.findall(r'^internal/relaygauge/([A-Za-z0-9_]+_test\.go:[1-9][0-9]*):', matches, re.MULTILINE))
+
+
 def observe(events, event):
     output = event.get('Output', '').strip()
+    test = event.get('Test')
+    if test and event['Action'] == 'output':
+        location = re.match(r'^    (\S+): ', event['Output'])
+        if location and location[1] in events['sites']:
+            events['candidates'].setdefault(test, location[1])
+    if test and event['Action'] == 'fail' and test in events['candidates']:
+        events.setdefault('assertion_site', events['candidates'][test])
     if 'waiting for traffic connections to close: context deadline exceeded' in output:
         events['summary'] = '等待流量连接退出超时'
     elif 'server mismatch:' in output:
@@ -146,6 +167,8 @@ def sample(run, inventory, execute_go, timestamp):
     run.env['RELAYGAUGE_TEST_TIMINGS'] = '1'
     command = ['go', 'tool', 'test2json', '-t', '-p', evidence.GO_PREFIX.rstrip('/'), run.binary,
                '-test.v=test2json', '-test.run', f'^{args.test}$', f'-test.timeout={args.timeout}s', '-test.parallel=1']
+    with limit(run.deadline):
+        sites = assertion_sites()
     for number in range(1, args.count + 1):
         started = time.monotonic()
         if started >= run.deadline:
@@ -156,7 +179,7 @@ def sample(run, inventory, execute_go, timestamp):
         entry = dict(number=number, started_at=timestamp(), status='fail', executed=False, completed=False,
                      inventory={}, phase_counts={}, phases={}, failure='process_error', summary='无法核实测试进程')
         diagnostic['rounds'].append(entry)
-        events = dict(terminals=0, phase_counts=Counter())
+        events = dict(terminals=0, phase_counts=Counter(), sites=sites, candidates={})
         try:
             with child_scope(entry), limit(cutoff):
                 execute_go(command, args, run.env, None, events, compiled_test=args.test)
@@ -170,6 +193,8 @@ def sample(run, inventory, execute_go, timestamp):
             entry.update(failure='process_error', summary='测试进程异常或事件解析失败')
         finally:
             name = evidence.GO_PREFIX + args.test
+            if 'assertion_site' in events:
+                entry['assertion_site'] = events['assertion_site']
             entry.update(executed=name in events.get('go_started', []), completed=name in events.get('tests', {}),
                          test_status=events.get('tests', {}).get(name, {}).get('status'),
                          go_exit=events.get('go_exit'), phases=events.get('phases', {}), phase_counts=events['phase_counts'])
@@ -229,4 +254,5 @@ def summarize(report):
           f"未执行 {batch['not_run']}，停止原因 {batch['stop_reason']}")
     for entry in rounds:
         if entry['failure']:
-            print(f"第 {entry['number']} 轮：{entry['failure']}，{entry['summary']}")
+            site = f"，断言位置 {entry['assertion_site']}" if 'assertion_site' in entry else ''
+            print(f"第 {entry['number']} 轮：{entry['failure']}，{entry['summary']}{site}")

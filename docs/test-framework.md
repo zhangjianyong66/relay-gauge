@@ -56,6 +56,8 @@
 
 `mysql-repeat` 是独立诊断分支：共用预检、版本观察、MySQL 看护、编译命令、Go 事件解析和报告定稿；预检后直接进入 `go_build`，不重复运行编排器回归。`scripts/mysql_repeat.py` 和 `scripts/test_mysql_repeat.py` 都属于 `FULL_RUNNER_PATHS`，后者由编排器自测通过临时仓库和合成进程验证命令、逐轮证据、退出状态、超时与清理，不连接真实数据库。诊断不占重型名额（`coordination.status` 为 `not_required`），不接受 `--wait-seconds` 或 `--parallel-verification`。诊断报告的 `evidence.valid` 恒为假，不能用 `verify-report` 升格为正式验收。
 
+编排器必需自测包括[失败断言定位](mysql-test-environment.md#单用例隔离诊断)和[限时等待进度](test-environment.md#重型回归协调)：前者核对子用例归属、首个匹配位置和脱敏回退，后者以受控时钟和关联工作树核对周期提示、持有者切换与原始等待预算。
+
 ### 跨工作树协调与专项证据
 
 `scripts/test_manifest.py` 的 `heavy_run` 同时供调度和正式核验使用。`scripts/runner_coordination.py` 在 Git 公共目录使用 `relaygauge-heavy.slot` 的 POSIX 进程锁（普通独占、并行验证共享），不传给预检子进程。`relaygauge-heavy` 目录锁只串行化登记；每轮另锁 `<运行编号>.lock` 描述，区分活跃和遗留记录。只清除本轮可确认归属的描述。已解锁的旧描述触发警告，不证明资源已清理。显式等待用单调时钟计时，轮询提交；获准后复核版本、改动文件状态、基线和选测，执行环境只在获准后探测。不能保证捕捉两次检查之间已恢复的瞬时变化。
