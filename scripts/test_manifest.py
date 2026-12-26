@@ -131,7 +131,7 @@ GITLEAKS_SUITES = {
 }
 PYTHON_SUITES = {
     "scripts/test_issue_check.py": GITHUB_INPUTS,
-    "scripts/test_delivery_check.py": GITHUB_INPUTS | {"scripts/delivery_check.py"},
+    "scripts/test_delivery_check.py": GITHUB_INPUTS | {"scripts/delivery_check.py", "scripts/delivery_batch.py"},
     **GITLEAKS_SUITES,
 }
 

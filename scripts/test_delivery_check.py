@@ -1,13 +1,19 @@
 """通过隔离的 gh 和合成 REST 数据验证联合交付与独立 CI 报告。"""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gh_fixture import GitHubFixture
+import delivery_batch as batch
 
 SCRIPT = Path(__file__).resolve().with_name("delivery_check.py")
 ROOT = "repos/{owner}/{repo}"
@@ -37,6 +43,202 @@ def comment(number):
             "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
             "body_html": f'<p>改动：实现工单清单核对。</p><p>合并提交 <a href="https://github.com/{REPO}/commit/{MERGE}">链接</a></p>'
                          '<p>验证：隔离回归测试通过。</p>'}
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        capture = redirect_stdout(StringIO())
+        capture.__enter__()
+        self.addCleanup(capture.__exit__, None, None, None)
+        self.scope = SimpleNamespace(parent=1, pr=7, repository=REPO, actor='reviewer', merge=MERGE,
+                                     previous=None, history='', numbers=[1, 2], commits={MERGE},
+                                     order=[2, 1], graph={1: [], 2: []})
+        self.raw = {number: dict(issue(number), state='open', state_reason=None, comments=0,
+                                 assignees=[dict(login='reviewer')], body='- [ ] 验收',
+                                 body_html='<li><input type="checkbox">验收</li>',
+                                 issue_dependencies_summary=dict(total_blocked_by=0)) for number in (1, 2)}
+        self.notes = {1: [], 2: []}
+        self.events = []
+        self.write_api = batch.write
+        self.scope.rows = {key: (batch.parse_issue(raw), raw) for key, raw in self.raw.items()}
+        for target, method, behavior in (
+            (batch, 'read_api', lambda path: self.raw[int(path.split('/')[-1])]),
+            (batch, 'list_rows', lambda *args: []),
+            (batch, 'comments', lambda number: list(self.notes[number])),
+            (batch.audit, 'list_rows', lambda path, label: self.notes[int(path.split('/')[-2])]),
+            (batch, 'write', self.remote_write),
+            (batch.audit, 'audit', lambda args: self.events.append((args.phase, args.closing)) or 0),
+            (batch.subprocess, 'run', lambda *args, **kwargs: None),
+        ):
+            mock = patch.object(target, method, side_effect=behavior)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.plan = batch.template(self.scope)
+        for data in self.plan['tickets'].values():
+            data.update(summary='实现工单清单核对', verification='隔离回归测试通过', verified=[1])
+
+    def remote_write(self, scope, number, payload, **kwargs):
+        raw = self.raw[number]
+        if kwargs.get('comment'):
+            self.notes[number].append(dict(comment(number), **payload, user=dict(login='reviewer'), updated_at='time'))
+            raw['comments'] += 1
+            self.events.append(('comment', number))
+        else:
+            raw.update(payload)
+            if 'body' in payload:
+                raw['body_html'] = issue(number)['body_html']
+            self.events.append((next(iter(payload)), number))
+
+    def preview(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            batch.execute(self.scope, self.plan, None)
+        self.assertIn('1: - [x] 验收', output.getvalue())
+        return output.getvalue().strip().split('计划摘要：')[-1]
+
+    def test_preview_confirmation_resume_and_final_audit(self):
+        approval = self.preview()
+        self.assertFalse(self.events)
+        with self.assertRaises(batch.VerificationError):
+            batch.execute(self.scope, self.plan, 'wrong')
+        self.assertFalse(self.events)
+        with patch.object(batch.audit, 'audit', return_value=1), self.assertRaises(batch.VerificationError):
+            batch.execute(self.scope, self.plan, approval)
+        self.assertEqual(self.events, [('comment', 2), ('body', 2)])
+        self.assertEqual(approval, self.preview())
+        batch.execute(self.scope, self.plan, approval)
+        self.assertEqual(self.events[2:], [('before', 2), ('state', 2), ('comment', 1), ('body', 1),
+                                          ('before', 1), ('state', 1), ('after', None)])
+        self.events.clear()
+        batch.execute(self.scope, self.plan, approval)
+        self.assertEqual(self.events, [('after', None)])
+
+    def test_changed_body_comment_owner_or_missing_confirmation_blocks_all_writes(self):
+        approval = self.preview()
+        for change in [dict(body='新说明\n- [ ] 验收'), dict(assignees=[]), dict(comments=1),
+                       dict(issue_dependencies_summary=dict(total_blocked_by=1))]:
+            with patch.dict(self.raw[1], change), self.assertRaises(batch.VerificationError):
+                batch.execute(self.scope, self.plan, approval)
+        self.plan['tickets']['1']['verified'] = []
+        with self.assertRaises(batch.VerificationError):
+            self.preview()
+        self.assertFalse(self.events)
+
+    def test_scan_failure_and_changed_operator_block_before_post(self):
+        approval = self.preview()
+        with patch.object(batch.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'scan')), \
+                self.assertRaises(subprocess.CalledProcessError):
+            batch.execute(self.scope, self.plan, approval)
+        with patch.object(self.scope, 'actor', 'another'), self.assertRaises(batch.VerificationError):
+            batch.execute(self.scope, self.plan, approval)
+        self.assertFalse(self.events)
+
+    def test_writes_target_only_the_confirmed_account_and_repo(self):
+        with patch.object(batch, 'read_api', return_value={'login': 'reviewer'}) as actor, \
+                patch.object(batch.subprocess, 'run') as command:
+            payload = dict(body='交付记录')
+            self.write_api(self.scope, 2, payload, comment=True)
+            args, options = command.call_args
+            self.assertEqual(args[0], ['gh', 'api', '--method', 'POST', f'repos/{REPO}/issues/2/comments',
+                                       '--input', '-', '--silent'])
+            self.assertEqual(json.loads(options['input']), payload)
+            actor.return_value = {'login': 'another'}
+            with self.assertRaises(batch.VerificationError):
+                self.write_api(self.scope, 2, dict(state='closed'))
+            command.assert_called_once()
+
+    def test_existing_objections_or_untrusted_post_stop_delivery(self):
+        self.raw[2]['comments'] = 1
+        self.scope.rows[2] = (batch.parse_issue(self.raw[2]), self.raw[2])
+        self.notes[2].append(dict(comment(2), body_html='<p>撤回验收，仍需复核</p>'))
+        with self.assertRaisesRegex(batch.VerificationError, '否定或待办'):
+            batch.template(self.scope)
+        self.notes[2].clear()
+        self.raw[2]['comments'] = 0
+        approval = self.preview()
+        with patch.object(batch.audit, 'audit', return_value=1), self.assertRaises(batch.VerificationError):
+            batch.execute(self.scope, self.plan, approval)
+        self.notes[2][0]['author_association'] = 'NONE'
+        with self.assertRaisesRegex(batch.VerificationError, '本次账号'):
+            batch.execute(self.scope, self.plan, approval)
+        self.assertEqual(self.events, [('comment', 2), ('body', 2)])
+
+    def test_deleted_comment_after_checklist_write_stops_before_close(self):
+        approval = self.preview()
+
+        def disappear(scope, number, payload, **kwargs):
+            self.remote_write(scope, number, payload, **kwargs)
+            if not kwargs.get('comment'):
+                self.notes[number].clear()
+                self.raw[number]['comments'] = 0
+
+        with patch.object(batch, 'write', side_effect=disappear), self.assertRaises(batch.VerificationError):
+            batch.execute(self.scope, self.plan, approval)
+        self.assertEqual(self.events, [('comment', 2), ('body', 2)])
+
+    def test_repair_must_contain_prior_merge_and_show_its_red_run(self):
+        run = dict(id=81, run_attempt=2, path='.github/workflows/ci.yml', event='push', head_branch='reg',
+                   head_sha=HEAD, repository=dict(full_name=REPO), status='completed', conclusion='failure')
+        with patch.object(batch, 'pr_info', return_value=({}, HEAD)), patch.object(batch.audit, 'exact_run', return_value=run), \
+                patch.object(batch.audit, 'contains_merge', side_effect=[False, True]):
+            with self.assertRaises(batch.VerificationError):
+                batch.history_note(6, REPO, MERGE)
+            note = batch.history_note(6, REPO, MERGE)
+            self.assertIn('failure', note)
+            self.assertIn('/attempts/2', note)
+
+    def test_native_dependencies_precede_parent_and_cycles_block(self):
+        graph = {1: [], 2: [4], 3: [2], 4: []}
+        self.assertEqual(batch.order(1, graph), [4, 2, 3, 1])
+        self.assertEqual(graph[1], [])
+        for invalid in ({1: [], 2: [1]}, {1: [], 2: [3], 3: [2]}):
+            with self.assertRaises(batch.VerificationError):
+                batch.order(1, invalid)
+
+    def test_reopened_dependency_blocks_close_after_audit(self):
+        self.scope.graph[1] = [2]
+        self.plan['dependencies']['1'] = [2]
+        self.raw[1]['issue_dependencies_summary']['total_blocked_by'] = 1
+
+        def blockers(path, label):
+            return [self.raw[2]] if '/issues/1/' in path else []
+
+        def reopen_child(args):
+            if args.closing == 1:
+                self.raw[2].update(state='open', state_reason=None)
+            return 0
+
+        with patch.object(batch, 'list_rows', side_effect=blockers), patch.object(batch.audit, 'audit', side_effect=reopen_child):
+            approval = self.preview()
+            with self.assertRaisesRegex(batch.VerificationError, '依赖'):
+                batch.execute(self.scope, self.plan, approval)
+        self.assertIn(('state', 2), self.events)
+        self.assertNotIn(('state', 1), self.events)
+
+    def test_only_explicit_task_lines_can_change(self):
+        body = '说明\r\n- [x] 原项\r\n- [ ] 新项\r\n'
+        self.assertEqual(batch.checked_body(body, [3]), body.replace('[ ]', '[x]'))
+        for lines in ([], [1], [2], [3, 3], [4], [True]):
+            with self.assertRaises(batch.VerificationError):
+                batch.checked_body(body, lines)
+        with self.assertRaises(batch.VerificationError):
+            batch.checked_body('```\n- [ ] 样例\n```', [2])
+
+    def test_no_manual_decision_inferred_from_ci(self):
+        item = batch.parse_issue(dict(issue(2), body_html='<p>人工验收</p>'))
+        data = dict(summary='增加用例', verification='隔离测试通过', manual='', commits=[])
+        with self.assertRaises(batch.VerificationError):
+            batch.draft(item, data, MERGE, {MERGE}, '')
+        with self.assertRaises(batch.VerificationError):
+            batch.draft(item, dict(data, verification='隔离测试通过，人工验收已通过'), MERGE, {MERGE}, '')
+        data['manual'] = '通过：已按计划人工复核'
+        text = batch.draft(item, data, MERGE, {MERGE}, '')
+        self.assertIn('人工验收：已通过', text)
+        self.assertIn('/commit/' + MERGE, text)
+        self.assertIn('人工验收：不适用', batch.draft(item, dict(data, manual='不适用：纯脚本'), MERGE, {MERGE}, ''))
+        for change in (dict(verification='预计测试通过'), dict(verification='见附件'), dict(commits=[HEAD]), dict(manual='通过')):
+            with self.assertRaises(batch.VerificationError):
+                batch.draft(item, dict(data, **change), MERGE, {MERGE}, '')
 
 
 class DeliveryTests(GitHubFixture):

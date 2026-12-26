@@ -27,7 +27,7 @@
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
 - docs/billing-upgrade.md — 按各节点分阶段停机、顺序部署的步骤升级账单功能并处理失败。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
-- docs/issue-check.md — 核对父子工单清单、关单前后联合检查和独立合并后 CI 验收的等待、复查与退出码。
+- docs/issue-check.md — 核对父子工单清单、关单前后联合检查、独立合并后 CI 验收，以及批量交付的预览、授权与中断恢复。
 - docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
 - .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
 - .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。
