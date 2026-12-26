@@ -571,6 +571,11 @@ def has_unresolved(text):
                for passed, total in TEST_COUNTS.findall(line))
 
 
+def needs_manual_review(issue, text):
+    requirements = VisibleBody(issue.body_html, issue.repository).text
+    return bool(re.search(r"(?:人工|手动)验收", text + "\n" + requirements))
+
+
 def check_explanation(issue, text, result):
     number = issue.number
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -587,19 +592,17 @@ def check_explanation(issue, text, result):
         result.pending.append(f"#{number} 缺少改动摘要")
     if not verified or has_unresolved(text):
         result.pending.append(f"#{number} 验证说明缺失、未通过或存在待办")
-    requirements = VisibleBody(issue.body_html, issue.repository).text
-    if re.search(r"(?:人工|手动)验收", text + "\n" + requirements):
+    if needs_manual_review(issue, text):
         print(f"人工验收：#{number} 仅核对记录，不代替人工判断")
         if not re.search(r"(?:人工|手动)验收[：: ]*已?(?:通过|完成|不适用)", text):
             result.pending.append(f"#{number} 人工验收未确认")
 
 
-def check_record(issue, commits, result):
+def review_comments(issue, comments):
     repository, number = issue.repository, issue.number
-    endpoint = f"{ROOT}/issues/{number}/comments?per_page=100"
     seen = set()
     record = correction = None
-    for comment in list_rows(endpoint, f"#{number} 评论"):
+    for comment in comments:
         if (not isinstance(comment, dict) or not positive(comment.get("id")) or comment["id"] in seen
                 or comment.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{number}"):
             raise VerificationError(f"#{number} 评论来源或编号异常")
@@ -614,6 +617,13 @@ def check_record(issue, commits, result):
             correction = comment["id"]
     if type(issue.comment_count) is not int or issue.comment_count != len(seen):
         raise VerificationError(f"#{number} 评论数量不符")
+    return record, correction
+
+
+def check_record(issue, commits, result):
+    repository, number = issue.repository, issue.number
+    endpoint = f"{ROOT}/issues/{number}/comments?per_page=100"
+    record, correction = review_comments(issue, list_rows(endpoint, f"#{number} 评论"))
     if not record:
         result.pending.append(f"#{number} 缺少可信交付记录")
         return

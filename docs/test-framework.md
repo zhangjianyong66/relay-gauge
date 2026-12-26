@@ -106,6 +106,8 @@
 - 新增 `.github/workflows/ci.yml`，在 GitHub Actions 中并行运行快速检查和隔离 MySQL 全量回归，并上传 JSON 测试报告。
 - JSON 报告通过 `skip_category` 区分条件跳过原因。`status` 表示整轮结果，`cleanup` 记录临时数据库清理情况；已运行的浏览器验收单列 `accept`。例如手动中断 `serve` 可同时得到 `status: interrupted` 和 `cleanup: pass`，不算验收通过。
 
+数据库报告还记录[环境一致性](mysql-test-environment.md#环境一致性)字段 `mysql_environment`；真实故障注入子进程异常退出时，按[故障阶段和错误码](mysql-test-environment.md#真实实例故障回归)核对 `mysql_fault_failure`，不把重跑成功当作原轮次通过。
+
 ## 验证基线
 
 ### 2026-12-24 阶段耗时基线
@@ -186,6 +188,8 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 `Security checks` 调用 `python3 -I scripts/test_manifest.py --traffic-scope`，从 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`full` job 另跑[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
 
 `--baseline HEAD` 分别从同一提交的归档和检出目录构建，覆盖双构建路径。`check_db_traffic.py --smoke` 要求从头完成 10 个有效窗口，缺少执行、计量、业务或清理证据即失败。仅将核验通过的 Markdown 摘要写入任务汇总，不跑正式长窗或本机混合专项，不按降幅设门槛。
+
+[批量交付](issue-check.md#批量交付)与只读联合检查同属 `scripts/test_delivery_check.py` 专项，模拟回写、异常中止和续跑，不向真实工单写入。
 
 编排器自测不允许跳过。各入口和 CI 都核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
 

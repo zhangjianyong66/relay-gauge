@@ -805,6 +805,20 @@ run_tests.storage_root = lambda disk: (root, "磁盘")
         return subprocess.run([sys.executable, "-c", script, str(self.root)], env=self.env,
                               cwd=Path(__file__).parent, capture_output=True, text=True, timeout=15)
 
+    def test_fault_diagnostics_are_classified_and_redacted(self):
+        for fault, code in [('RuntimeError("private-marker")', 'UNEXPECTED'),
+                            ('ProcessLookupError()', 'PROCESS_EXITED_EARLY'),
+                            ('faults.Fault(faults.Code.STOP_TIMEOUT)', 'STOP_TIMEOUT')]:
+            result = self.run_checker(f'''
+def fail(*args):
+    raise {fault}
+faults.run_victim = fail
+''', phase="initialize")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(code, result.stderr)
+            self.assertNotIn('private-marker', result.stderr)
+        self.assertEqual(faults.fault_code(TimeoutError()), faults.Code.RECOVERY_TIMEOUT)
+
     def test_guard_recovery_deadline_starts_at_injection(self):
         result = self.run_checker('''
 parent = os.getpid()
@@ -813,6 +827,7 @@ time.monotonic = lambda: clock() - (6 if os.getpid() != parent else 0)
 ''')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("回收超时", result.stderr)
+        self.assertIn("RECOVERY_TIMEOUT", result.stderr)
         self.assertFalse(list(self.root.glob("rg-fault-*")))
 
     def test_faults_cannot_silently_change_storage(self):
@@ -1000,6 +1015,9 @@ class ExecutionPolicyTests(unittest.TestCase):
         self.assertEqual(report["cleanup"], "unverified")
         self.assertNotIn("private-fixture", str(failure.exception))
         self.assertIn("initialize", str(failure.exception))
+        self.assertEqual(report['mysql_fault_failure']['code'], 'RUNNER_EXIT')
+        self.assertEqual(report['mysql_fault_failure']['phase'], 'initialize')
+        self.assertGreaterEqual(report['mysql_fault_failure']['elapsed_ms'], 0)
 
     def test_interrupted_orchestrator_waits_for_checker_cleanup(self):
         previous = signal.signal(signal.SIGTERM, run_tests.interrupt)
@@ -1373,20 +1391,24 @@ ok 1 - $name
 
     def test_effective_options_and_cli_are_bound_to_actual_execution(self):
         self.mysql_tools()
+        self.env['TZ'] = 'private-marker'
         self.env.update(RELAYGAUGE_TEST_INTERPOLATE="0", RELAYGAUGE_RANKING_WRITES="0", RELAYGAUGE_RANKING_ROWS="1000")
         result, small = self.reported("full", "--preflight")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(small["optional_inputs"], ["RELAYGAUGE_RANKING_ROWS"])
         self.assertEqual(small["ranking_rows"], 1000)
+        self.assertEqual(small['mysql_environment'], dict(timezone='UTC', default_binding='prepared'))
         self.env.update(RELAYGAUGE_TEST_INTERPOLATE="1", RELAYGAUGE_RANKING_ROWS="100000")
         self.env["RELAYGAUGE_TEST_CODEX"] = self.tool("private-marker", "echo codex-cli 0.179.0")
         result, large = self.reported("full", "--preflight")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(large["ranking_rows"], 100000)
         self.assertIn("RELAYGAUGE_TEST_INTERPOLATE", large["optional_inputs"])
+        self.assertEqual(large['mysql_environment'], dict(timezone='UTC', default_binding='interpolated'))
         self.assertNotIn("private-marker", json.dumps(large))
         report = self.mysql_report(extra=("TestAstraCLI", "TestGroupRankingsWriteGateMySQL"))
         report.update(optional_inputs=large["optional_inputs"], ranking_rows=large["ranking_rows"])
+        report['mysql_environment'] = large['mysql_environment']
         report["preflight"]["codex"] = large["preflight"]["codex"]
         self.verify(report, "HEAD", code=1)
         item = report["tests"][run_tests.evidence.GO_PREFIX + "TestAstraCLI"]
@@ -1394,6 +1416,7 @@ ok 1 - $name
         item.update(status="pass", seconds=1)
         self.verify(report, "HEAD")
         self.verify(dict(report, ranking_rows=None), "HEAD", code=1)
+        self.verify(dict(report, mysql_environment=small['mysql_environment']), 'HEAD', code=1)
         self.verify(dict(report, optional_inputs=[*report["optional_inputs"], "RELAYGAUGE_RANKING_WRITES"]), "HEAD", code=1)
 
     def test_database_options_are_absent_without_selected_mysql(self):
@@ -1445,6 +1468,7 @@ printf'''))
         self.assertEqual(result.returncode, 0, result.stdout)
         phases = dict(create_database=0.01, drop_database=0.02, drop_user=0.01)
         report.update(mode="full", cleanup="pass", mysql_storage="磁盘", mysql_identity="pass", mysql_inventory="pass",
+                      mysql_environment=dict(timezone='UTC', default_binding='prepared'),
                       coordination=dict(status="acquired", parallel_verification=False, wait_seconds=0,
                                         previous_cleanup_unverified=False),
                       phases=phases, create_table_seconds=0.0, mysql_faults=["initialize", "running", "guard"],
@@ -2305,8 +2329,8 @@ class AffectedSelectionTests(unittest.TestCase):
         source.update(optional)
         for mode in ("quick", "affected", "accept", "serve", "disk", "race", *run_tests.FILTERS):
             with self.subTest(mode=mode):
-                self.assertEqual(run_tests.test_environment(source, mode), {"GOFLAGS": ""})
-        self.assertEqual(run_tests.test_environment(source, "full"), {**optional, "GOFLAGS": ""})
+                self.assertEqual(run_tests.test_environment(source, mode), {"GOFLAGS": "", "TZ": "UTC"})
+        self.assertEqual(run_tests.test_environment(source, "full"), {**optional, "GOFLAGS": "", "TZ": "UTC"})
 
     def test_socket_must_belong_to_this_run(self):
         with socket.socket(socket.AF_UNIX) as listener:

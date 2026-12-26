@@ -40,7 +40,22 @@ func TestPelicanPendingWorkPrecisionMySQL(t *testing.T) {
 }
 
 func TestPelicanUpgradeHistoryOnlyMySQL(t *testing.T) {
-	db := newTestDatabase(t)
+	for _, zone := range []string{"+00:00", "+08:00"} {
+		for _, binding := range []string{"prepared", "interpolated"} {
+			t.Run(zone+"/"+binding, func(t *testing.T) {
+				t.Setenv("RELAYGAUGE_TEST_INTERPOLATE", map[string]string{"prepared": "0", "interpolated": "1"}[binding])
+				testPelicanHistoryUpgrade(t, zone)
+			})
+		}
+	}
+}
+
+func testPelicanHistoryUpgrade(t *testing.T, zone string) {
+	db := newTestDatabaseInZone(t, zone)
+	var actualZone string
+	if err := db.QueryRow("SELECT @@session.time_zone").Scan(&actualZone); err != nil || actualZone != zone {
+		t.Fatalf("session time zone %q, want %q: %v", actualZone, zone, err)
+	}
 	key := bytes.Repeat([]byte{73}, 32)
 	identity := enrollTestDatabase(t, db, key)
 	for _, statement := range []string{
@@ -77,8 +92,11 @@ func TestPelicanUpgradeHistoryOnlyMySQL(t *testing.T) {
 		t.Fatalf("last success %d, recovery plans %d", last, plans)
 	}
 	page, err := entry.notificationFeed(0, 0, "pending")
-	if err != nil || len(page.Items) != 1 || page.Items[0].Run.ID != 1 {
-		t.Fatalf("expected only the latest pending historical work, got %d: %v", len(page.Items), err)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("expected one pending historical work, got %d: %v", len(page.Items), err)
+	}
+	if got := page.Items[0].Run.ID; got != 1 {
+		t.Fatalf("pending historical work %d, want 1", got)
 	}
 	if err := entry.saveNotificationSubscription("browser", notificationSubscription{true, []string{"manual", "first"}}); err != nil {
 		t.Fatal(err)

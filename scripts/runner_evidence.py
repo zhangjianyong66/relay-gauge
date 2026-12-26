@@ -136,6 +136,11 @@ def optional_inputs(env):
     return [name for name in names if env.get(name) and (name not in flags or env[name] == "1")]
 
 
+def mysql_environment(env):
+    binding = 'interpolated' if env.get('RELAYGAUGE_TEST_INTERPOLATE') == '1' else 'prepared'
+    return dict(timezone=env['TZ'], default_binding=binding)
+
+
 def ranking_rows(env):
     value = env.get("RELAYGAUGE_RANKING_ROWS", "")
     digits = value.lstrip("+").lstrip("0")
@@ -338,6 +343,9 @@ def verify_database_phases(entry, disk=False):
 
 
 def verify_mysql(report):
+    expected = mysql_environment(dict.fromkeys(report['optional_inputs'], '1') | {'TZ': 'UTC'})
+    require(report.get('mysql_environment') == expected and 'mysql_fault_failure' not in report,
+            'MySQL 环境配置不符或存在故障注入失败')
     planned = report["preflight"]["mysql_storage"]["storage"]
     storage = report["mysql_storage"]
     require(planned in ("tmpfs", "磁盘") and storage in (planned, "磁盘")

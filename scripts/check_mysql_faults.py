@@ -1,11 +1,34 @@
 """核验收割器在清理后生成的真实 MySQL 故障凭证。"""
 
+from enum import IntEnum
 import json
 import signal
 import sys
 
 
+class FaultCode(IntEnum):
+    UNEXPECTED = 20
+    IDENTITY_UNVERIFIED = 21
+    INITIALIZE_NOT_REACHED = 22
+    PROCESS_EXITED_EARLY = 23
+    STOP_TIMEOUT = 24
+    RECOVERY_TIMEOUT = 25
+    STARTUP_TIMEOUT = 26
+    RUNNER_EXIT = 27
+    RECOVERY_UNVERIFIED = 28
+    STORAGE_MISMATCH = 29
+    CLEANUP_FAILED = 30
+
+    @classmethod
+    def from_exit(cls, status):
+        try:
+            return cls(status)
+        except ValueError:
+            return cls.RUNNER_EXIT
+
+
 REQUIRED_SELF_TESTS = frozenset({
+    "test_fault_diagnostics_are_classified_and_redacted",
     "test_node_each_file_needs_a_real_test",
     "test_quick_mysql_needs_fixture_evidence_including_subtests",
     "test_database_options_are_absent_without_selected_mysql",
