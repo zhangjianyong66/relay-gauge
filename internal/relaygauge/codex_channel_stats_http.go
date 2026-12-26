@@ -127,8 +127,25 @@ func (h *benchmarkHandler) getCodexChannels(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+	paged := !requests && (query.Has("page") || query.Has("page_size") || query.Has("minutes") || query.Has("snapshot"))
+	summary := requests && (query.Get("summary") == "1" || query.Has("snapshot"))
+	if paged || summary {
+		page, size, _, err := parseListPage(query)
+		if err == nil {
+			err = filter.setHistoryPage(query, page, size, summary)
+		}
+		if err != nil {
+			writeStoreResult(w, http.StatusOK, nil, err)
+			return
+		}
+	}
 	if h.workspace == nil {
 		writeError(w, http.StatusServiceUnavailable, "渠道统计暂不可用。")
+		return
+	}
+	if summary {
+		result, err := h.workspace.channelSummaries(r.Context(), filter)
+		writeStoreResult(w, http.StatusOK, result, err)
 		return
 	}
 	if requests {

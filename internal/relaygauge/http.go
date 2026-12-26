@@ -289,6 +289,10 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusServiceUnavailable, "中转请求记录暂不可用。")
 			return
 		}
+		if query.Has("id") || query.Get("summary") == "1" || query.Has("snapshot") {
+			h.getHistory(w, r, query, page, pageSize, offset)
+			return
+		}
 		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error", query.Get("scope") == "current")
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
@@ -1282,6 +1286,8 @@ func writeStoreResult(w http.ResponseWriter, status int, data any, err error) {
 		writeJSON(w, status, data)
 	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
 		writeError(w, 503, err.Error())
+	case errors.Is(err, errHistoryChanged):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "history_changed"})
 	case errors.Is(err, errGroupRunActive):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": errGroupRunActive.Error(), "code": "group_run_active"})
 	case errors.As(err, &validation):

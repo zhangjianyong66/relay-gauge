@@ -720,7 +720,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     }
     const refresh = page === "requests" ? button("刷新", () => {
       requestRecords.pageNumber = 1;
-      void refreshRequests();
+      void refreshRequests({ refresh: true });
     }) : null;
     if (refresh) actions.append(refresh);
     const node = panel(page === "overview" ? "正在请求" : "中转请求", actions);
@@ -971,14 +971,15 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     view.content.replaceChildren(...content);
     view.paging.replaceChildren();
     if (view.page === "requests" && view.records) {
+      if (view.asOf) view.paging.append(element("span", "field-note", "更新于 "), requestTime(view.asOf));
       view.paging.append(listPager(view.total, view.pageNumber, view.limit, (page) => {
         view.pageNumber = page;
-        void refreshRequests();
+        void refreshRequests({ paging: true });
       }, (size) => {
         view.limit = size;
         view.pageNumber = 1;
         saveRelayPageSize("requests", size);
-        void refreshRequests();
+        void refreshRequests({ paging: true });
       }));
     }
     if (view.page === currentPage && !dialog.open) {
@@ -995,27 +996,53 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     renderRequests(requestRecords);
   }
 
-  async function refreshRequests() {
-    if (currentPage === "overview") return refreshHome();
+  // Share only the rendered result for this event-loop turn, never a later refresh.
+  function rememberHistoryRead(view, read) {
+    view.completed = read;
+    setTimeout(() => { if (view.completed === read) view.completed = null; }, 0);
+  }
+
+  async function refreshRequests({ paging = false, refresh = false } = {}) {
+    if (currentPage === "overview") return refreshHome(refresh);
     const view = requestRecords;
-    if (currentPage !== "requests" || view.reading) return;
+    if (currentPage !== "requests") return;
+    const params = new URLSearchParams({ page: String(view.pageNumber), page_size: String(view.limit), summary: "1" });
+    if (view.nodeScope.value === "current") params.set("scope", "current");
+    if (failuresOnly) params.set("status", "error");
+    if (paging && view.snapshot) params.set("snapshot", view.snapshot);
+    const key = params.toString();
+    if (!refresh && view.completed?.key === key) return;
+    if (view.read?.key === key && !view.read.signal.aborted && (!refresh || view.read.refresh)) return view.read.done;
+    view.completed = null;
+    view.read?.abort();
+    const read = Object.assign(new AbortController(), { key, paging, refresh });
+    view.read = read;
+    read.done = readRequestPage(view, read, params);
+    return read.done;
+  }
+
+  async function readRequestPage(view, read, params) {
     view.reading = true;
     view.error = null;
     view.records = null;
     renderRequests(view);
     try {
-      const params = new URLSearchParams({ page: String(view.pageNumber), page_size: String(view.limit) });
-      if (view.nodeScope.value === "current") params.set("scope", "current");
-      if (failuresOnly) params.set("status", "error");
-      const result = await request(`/api/codex/requests?${params}`);
+      const result = await request(`/api/codex/requests?${params}`, undefined, { signal: read.signal, refresh: read.refresh });
+      if (read.signal.aborted) return;
       if (!Array.isArray(result?.requests)) throw new Error("工作台返回的中转请求无法识别。");
       view.records = result.requests;
       view.total = Number(result.total) || 0;
+      view.snapshot = result.snapshot;
+      view.asOf = result.as_of;
+      rememberHistoryRead(view, read);
     } catch (error) {
-      view.error = error.message;
+      if (!read.signal.aborted) view.error = error.message;
     } finally {
-      view.reading = false;
-      renderRequests(view);
+      if (view.read === read && !read.signal.aborted) {
+        view.read = null;
+        view.reading = false;
+        renderRequests(view);
+      }
     }
   }
 
@@ -1920,7 +1947,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const channelContent = element("div");
   const channelPaging = element("div");
   const statsActions = element("div", "relay-actions");
-  const updateStats = button("刷新", () => void readChannelStats(!statsError));
+  const updateStats = button("刷新", () => void readChannelStats(true, false, true));
   statsActions.append(button("返回中转概览", () => showPage("overview"), "quiet"), updateStats);
   const channelStatsPanel = panel("实际站点与分组", statsActions);
   const channelCoverage = element("p", "field-note relay-channel-scope",
@@ -1928,9 +1955,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   channelStatsPanel.append(filterBar, channelPeriod, channelCoverage, channelContent, channelPaging);
   channels.append(channelStatsPanel);
   let channelWindow;
-  let statsRead;
+  const channelReads = {};
   let statsError;
   let channelRows = [];
+  let channelOptions = [];
+  let channelSnapshot;
+  let channelTotal = 0;
   let channelPage = 1;
   let channelPageSize = readRelayPageSize("channels");
   let channelTable;
@@ -1962,21 +1992,21 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const channelNode = channelFilter("node", "节点", nodeNames, () => void readChannelStats());
   const channelStation = channelFilter("station_id", "站点", new Map([["", "全部站点"]]), () => {
     channelPage = 1;
-    if (!channelRows.some((row) => matchesStation(row) && String(row.group_id) === channelGroup.value)) channelGroup.value = "";
+    if (!channelOptions.some((row) => matchesStation(row) && String(row.group_id) === channelGroup.value)) channelGroup.value = "";
     updateGroupOptions();
-    renderChannelStats();
+    void readChannelStats();
   });
   const channelGroup = channelFilter("group_id", "分组", new Map([["", "全部分组"]]), () => {
     channelPage = 1;
-    renderChannelStats();
+    void readChannelStats();
   });
   const channelModel = channelFilter("model", "模型", new Map([["", "全部模型"]]), () => void readChannelStats());
   const channelProtocol = channelFilter("protocol", "协议", new Map([["", "全部协议"], ...protocolNames]), () => void readChannelStats());
   const channelMinutes = channelFilter("minutes", "时段", periodNames, () => void readChannelStats(true));
   channelMinutes.value = "30";
 
-  function channelQuery() {
-    const params = new URLSearchParams(channelWindow);
+  function channelQuery(renew = false) {
+    const params = new URLSearchParams(renew ? {} : channelWindow ?? {});
     for (const [name, select] of [["node", channelNode], ["model", channelModel], ["protocol", channelProtocol]]) {
       if (select.value) params.set(name, select.value);
     }
@@ -1999,7 +2029,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   function updateGroupOptions() {
     const options = new Map([["", "全部分组"]]);
-    for (const row of channelRows.filter(matchesStation)) addChannelOption(options, row.group_id, channelGroupLabel(row), "未匹配或未记录分组");
+    for (const row of channelOptions.filter(matchesStation)) addChannelOption(options, row.group_id, channelGroupLabel(row), "未匹配或未记录分组");
     setOptions(channelGroup, options);
   }
 
@@ -2011,14 +2041,14 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   function updateChannelOptions(models) {
     setOptions(channelModel, new Map([["", "全部模型"], ...models.map((name) => [name, name])]));
     const stations = new Map([["", "全部站点"]]);
-    for (const row of channelRows) addChannelOption(stations, row.station_id, channelStationLabel(row), "未匹配或未记录站点");
+    for (const row of channelOptions) addChannelOption(stations, row.station_id, channelStationLabel(row), "未匹配或未记录站点");
     setOptions(channelStation, stations);
     updateGroupOptions();
   }
 
   function renderChannelStats() {
-    if (statsRead || statsError) return;
-    const rows = channelRows.filter((row) => matchesStation(row) && (!channelGroup.value || channelGroup.value === String(row.group_id)));
+    if (channelReads.pending || statsError) return;
+    const rows = channelRows;
     if (!rows.length) {
       channelTable = null;
       channelPaging.replaceChildren();
@@ -2029,9 +2059,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       "成功请求平均耗时", "平均首字耗时", "平均输出速度", "缓存命中率", "操作"];
     const { wrap, body } = table(labels, "渠道统计列表");
     wrap.className += " relay-channel-table";
-    const pageCount = Math.ceil(rows.length / channelPageSize);
-    const pageRows = rows.slice((channelPage - 1) * channelPageSize, channelPage * channelPageSize);
-    for (const item of pageRows) {
+    for (const item of rows) {
       const station = channelStationLabel(item);
       const group = channelGroupLabel(item);
       const row = element("tr");
@@ -2047,6 +2075,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       const trigger = button("查看请求", () => openChannelRequests(item, trigger), "text");
       trigger.setAttribute("aria-label", `查看 ${station} ${group} 的请求`);
       action.append(trigger);
+      for (const fee of item.estimates ?? []) {
+        action.append(element("small", "relay-channel-coverage", `估算 ${fee.amount} ${fee.currency} · ${fee.requests} 笔`));
+      }
+      if (item.unestimated_requests) action.append(element("small", "relay-channel-coverage", `缺报 ${item.unestimated_requests} 笔`));
       cells.push(action);
       cells.forEach((cell, index) => cell.setAttribute("data-label", labels[index]));
       row.append(...cells);
@@ -2054,47 +2086,63 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     }
     channelTable = wrap;
     channelContent.replaceChildren(wrap);
-    channelPaging.replaceChildren(listPager(rows.length, channelPage, channelPageSize, (page) => {
+    channelPaging.replaceChildren(listPager(channelTotal, channelPage, channelPageSize, (page) => {
       channelPage = page;
-      renderChannelStats();
+      void readChannelStats(false, true);
     }, (size) => {
       channelPageSize = size;
       channelPage = 1;
       saveRelayPageSize("channels", size);
-      renderChannelStats();
+      void readChannelStats(false, true);
     }));
   }
 
-  async function readChannelStats(renew = false) {
-    channelPage = 1;
+  async function readChannelStats(renew = false, paging = false, refresh = false) {
+    if (!paging) channelPage = 1;
+    const params = channelQuery(renew);
+    if (renew || !channelWindow) params.set("minutes", channelMinutes.value);
+    if (channelStation.value) params.set("station_id", channelStation.value);
+    if (channelGroup.value) params.set("group_id", channelGroup.value);
+    params.set("page", String(channelPage));
+    params.set("page_size", String(channelPageSize));
+    if (paging) params.set("snapshot", channelSnapshot);
+    const key = params.toString();
+    if (!refresh && channelReads.completed?.key === key) return;
+    if (channelReads.pending?.key === key && !channelReads.pending.signal.aborted && (!refresh || channelReads.pending.refresh)) return;
+    channelReads.completed = null;
+    if (renew) channelWindow = null;
     channelPaging.replaceChildren();
-    if (renew || !channelWindow) {
-      const end = Date.now();
-      channelWindow = { from: new Date(end - Number(channelMinutes.value) * 60_000).toISOString(), to: new Date(end).toISOString() };
-    }
-    statsRead?.abort();
-    const read = new AbortController();
-    statsRead = read;
+    channelReads.pending?.abort();
+    const read = Object.assign(new AbortController(), { key, renew, paging, refresh });
+    channelReads.pending = read;
     statsError = false;
     updateStats.textContent = "刷新中…";
     updateStats.disabled = true;
-    channelPeriod.replaceChildren(element("span", "", "按开始时间统计 · "), requestTime(channelWindow.from),
-      element("span", "", " 至 "), requestTime(channelWindow.to));
+    channelPeriod.replaceChildren();
     channelContent.replaceChildren(note("正在读取渠道统计…"));
     try {
-      const result = await request(`/api/codex/channel-stats?${channelQuery()}`, undefined, { signal: read.signal });
-      if (statsRead !== read) return;
-      if (!Array.isArray(result?.channels) || !Array.isArray(result?.models)) throw new Error("工作台返回的渠道统计无法识别。");
+      const result = await request(`/api/codex/channel-stats?${params}`, undefined, { signal: read.signal, refresh });
+      if (read.signal.aborted) return;
+      if (!Array.isArray(result?.channels) || !Array.isArray(result?.models) || !result.from || !result.to || !result.snapshot) {
+        throw new Error("工作台返回的渠道统计无法识别，请刷新或升级。");
+      }
+      channelWindow = { from: result.from, to: result.to };
+      channelSnapshot = result.snapshot;
+      rememberHistoryRead(channelReads, read);
       channelRows = result.channels;
+      channelOptions = result.options ?? [];
+      channelTotal = result.total;
       updateChannelOptions(result.models);
+      channelPeriod.replaceChildren(element("span", "", "按开始时间统计 · "), requestTime(result.from),
+        element("span", "", " 至 "), requestTime(result.to), element("span", "", " · 更新于 "), requestTime(result.as_of || result.to));
       updateStats.textContent = "刷新";
     } catch (error) {
-      if (statsRead !== read) return;
+      if (read.signal.aborted) return;
       statsError = true;
-      updateStats.textContent = "重试";
+      updateStats.textContent = error.status === 409 ? "刷新" : "重试";
       channelContent.replaceChildren(note(`读取渠道统计失败。 ${error.message}`, true));
     }
-    statsRead = null;
+    channelReads.pending = null;
     updateStats.disabled = false;
     renderChannelStats();
   }
@@ -2133,6 +2181,11 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   function openScopedRequests(item, params, scopeLabel, origin) {
     activeChannelView?.read?.abort();
+    if (item.snapshot) {
+      params.set("snapshot", item.snapshot);
+      params.set("summary", "1");
+      if (item.to) params.set("to", item.to);
+    }
     params.set("station_id", String(item.station_id));
     params.set("group_id", String(item.group_id));
     const view = { page: "channel-requests", params, count: 0, buttons: new Map(), origin };
@@ -2152,7 +2205,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   async function readChannelRequests(view) {
-    if (view.read) return;
+    if (view.read && !view.read.signal.aborted) return;
     const params = new URLSearchParams(view.params);
     if (view.cursor) {
       params.set("before_time", view.cursor.started_at);
@@ -2168,11 +2221,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     view.more.hidden = view.count === 0;
     try {
       const result = await request(`${view.origin.endpoint}?${params}`, undefined, { signal: read.signal });
-      if (activeChannelView !== view) return;
+      if (activeChannelView !== view || read.signal.aborted) return;
       const rows = result?.requests;
       if (!Array.isArray(rows)) throw new Error("工作台返回的渠道请求无法识别。");
       const last = rows.at(-1);
       if (result.has_more && (!last?.started_at || !last.id)) throw new Error("工作台返回的渠道请求缺少翻页位置。");
+      if (result.snapshot) view.params.set("snapshot", result.snapshot);
       view.cursor = result.has_more ? last : null;
       appendRequestRows(view, view.body, rows);
       view.count += rows.length;
@@ -2182,13 +2236,23 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.more.hidden = !result.has_more;
       focusAfterRead = view.buttons.get(rows[0]?.id) ?? (view.count ? view.table : null);
     } catch (error) {
-      if (activeChannelView !== view) return;
+      if (activeChannelView !== view || read.signal.aborted) return;
+      if (error.status === 409) {
+        view.body.replaceChildren();
+        view.buttons.clear();
+        view.table.hidden = true;
+        view.more.hidden = true;
+        view.status.textContent = `${error.message} 请返回刷新。`;
+        view.status.className = "relay-overview-note is-error";
+        return;
+      }
       view.status.textContent = `读取渠道请求失败。 ${error.message}`;
       view.status.className = "relay-overview-note is-error";
       view.more.textContent = "重试";
       view.more.hidden = false;
       focusAfterRead = view.more;
     } finally {
+      if (read.signal.aborted) return;
       view.read = null;
       view.more.disabled = false;
       if (activeChannelView === view && currentPage === view.page && pagingFocused &&
@@ -2581,7 +2645,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         restorePosition(origin.position, origin.view.table);
       }
       detailOrigin = origin;
-      renderDetails(origin.period?.records?.find((record) => record.id === item.id) ?? origin.view?.records?.find((record) => record.id === item.id) ?? item);
+      renderDetails(origin.period?.records?.find((record) => record.id === item.id) ?? origin.view?.records?.find((record) => !record.summary && record.id === item.id) ?? item);
     });
   }
 
@@ -2762,9 +2826,27 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     displayDetails("请求当时的分组", [detailsList(fields)], actions, "historical-group");
   }
 
-  function openDetails(item, view) {
-    detailOrigin = { id: item.id, view, position: capturePosition(view.table) };
-    renderDetails(item);
+  async function openDetails(item, view) {
+    const origin = { id: item.id, view, position: capturePosition(view.table) };
+    detailOrigin = origin;
+    if (!item.summary) return renderDetails(item);
+    const params = new URLSearchParams({ id: item.id });
+    if (view.nodeScope?.value === "current" || view.params?.get("node") === "current") params.set("scope", "current");
+    const read = new AbortController();
+    origin.read = read;
+    displayDetails("请求详情", [note("正在读取请求详情…")], []);
+    try {
+      const detail = await request(`/api/codex/requests?${params}`, undefined, { signal: read.signal });
+      if (detailOrigin !== origin || read.signal.aborted || !dialog.open) return;
+      if (detail?.id !== item.id) throw new Error("请求详情无法识别，请刷新。");
+      if (detail.status !== item.status || detail.estimate?.amount !== item.estimate?.amount ||
+          detail.estimate?.currency !== item.estimate?.currency) throw new Error("历史数据已变化，请刷新后重新查看。");
+      renderDetails(detail);
+    } catch (error) {
+      if (detailOrigin === origin && dialog.open && !read.signal.aborted) {
+        displayDetails("请求详情", [note(error.message, true)], [button("重试", () => openDetails(item, view))]);
+      }
+    }
   }
 
   function openMinute({ point, asOf, scope, metric }) {
@@ -2944,6 +3026,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.trigger?.focus({ preventScroll: true });
       return;
     }
+    detailOrigin.read?.abort();
     const { id, view, position } = detailOrigin;
     detailOrigin = null;
     if (view.page === currentPage) {
@@ -2963,6 +3046,18 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     showPage(page) {
       if (currentPage === page) return;
       if (currentPage === "overview") stopOverviewRefresh();
+      if (currentPage === "requests") {
+        requestRecords.read?.abort();
+        requestRecords.read = null;
+        requestRecords.completed = null;
+      }
+      if (currentPage === "channel-requests") activeChannelView?.read?.abort();
+      if (currentPage === "channels") {
+        channelReads.pending?.abort();
+        channelReads.pending = null;
+        channelReads.completed = null;
+      }
+      detailOrigin?.read?.abort();
       currentPage = page;
       if (page === "overview" && !document.hidden) {
         refreshHome();
@@ -2973,7 +3068,22 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     pageVisibilityChanged(visible) {
       if (!visible) {
         if (currentPage === "overview") stopOverviewRefresh();
+        if (currentPage === "channel-requests") activeChannelView?.read?.abort();
+        if (currentPage === "channels") channelReads.pending?.abort();
+        if (currentPage === "requests") {
+          requestRecords.read?.abort();
+          requestRecords.completed = null;
+        }
         return;
+      }
+      // Interrupted reads keep their paging flags, window and cursor until resumed.
+      if (currentPage === "requests") void refreshRequests(requestRecords.read ?? {});
+      if (currentPage === "channels" && channelReads.pending?.signal.aborted) {
+        const { renew, paging, refresh } = channelReads.pending;
+        void readChannelStats(renew, paging, refresh);
+      }
+      if (currentPage === "channel-requests" && activeChannelView?.read?.signal.aborted) {
+        void readChannelRequests(activeChannelView);
       }
       if (currentPage === "overview") {
         refreshHome();

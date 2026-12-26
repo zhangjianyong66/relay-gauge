@@ -167,7 +167,7 @@
     void setGroupDetectionScope({
       model, targets: [target],
       context: `正在查看 ${model} 在此分组的检测作品。`,
-    }).then(() => focusGroupDetectionTarget(target));
+    }).then(loaded => loaded && focusGroupDetectionTarget(target));
     return true;
   };
 
@@ -182,10 +182,10 @@
 
   function restoreGroupView(view) {
     if (!view) return;
-    byId("history-ranking-model").value = view.model;
+    selectRankingModel(view.model);
     byId("history-ranking-period").value = view.period;
     byId("history-passed-only").checked = view.excludeFailed;
-    void clearGroupDetectionScope();
+    clearGroupDetectionScope();
   }
 
   openWorkspaceGroupSelection = (model, trigger, sourceLabel, onResume) => {
@@ -1185,8 +1185,8 @@
     } else if (currentPage === "models") {
       void readEgress();
       if (qualitySettings && !routeDialog.open) void readRelaySettings();
-    } else if (currentPage === "requests") {
-      void overview.refreshRequests();
+    } else if (currentPage === "requests" || overviewSubpages.has(currentPage)) {
+      overview.pageVisibilityChanged(true);
     }
   });
   returnButton.addEventListener("click", () => returnToRequest?.());

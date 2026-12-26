@@ -141,7 +141,7 @@ function deferred() {
 
 const settle = () => new Promise(setImmediate);
 
-async function generationPage(initialRuns = [], groups = [primary], readRankings, relayRequests, pageStorage = new Map(), IntersectionObserver) {
+async function generationPage(initialRuns = [], groups = [primary], readRankings, relayRequests, pageStorage = new Map(), IntersectionObserver, startOnOverview = false) {
   const document = new Element("#document");
   document.visibilityState = "visible";
   const nodes = new Map();
@@ -177,7 +177,11 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   const window = new EventTarget();
   window.location = { origin: "https://fixture.example" };
   window.matchMedia = () => Object.assign(new EventTarget(), { matches: false });
-  window.setTimeout = (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; };
+  window.setTimeout = (callback, delay) => {
+    if (delay === 0) return setImmediate(callback);
+    timers.set(++timerId, { callback, delay });
+    return timerId;
+  };
   window.clearTimeout = id => timers.delete(id);
   window.setInterval = (callback, delay) => { intervals.set(++timerId, { callback, delay }); return timerId; };
   window.clearInterval = id => intervals.delete(id);
@@ -364,7 +368,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   vm.runInContext(workspaceSource, context);
   await settle();
   const startupRequests = [...requests];
-  vm.runInContext("setWorkspaceDataPage('groups')", context);
+  if (!startOnOverview) vm.runInContext("setWorkspaceDataPage('groups')", context);
   await settle();
   const workbenchTimers = () => [...timers].filter(([, timer]) => timer.callback.name === "loadState");
   const historyRow = (group) => vm.runInContext(
@@ -700,7 +704,7 @@ test("group rankings show one entry per site and group with the selected scope, 
   };
   page.navigation("groups").click();
   await settle();
-  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=7d");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=7d&page=1&page_size=10");
   assert.deepEqual(groupList().map((group) => group.querySelector(".history-station").textContent), [station.name, station.name, otherSite.station_name]);
   assert.deepEqual(groupList().map((group) => value(group, "value")), ["×0", "×1", "—"]);
   assert.deepEqual(groupList().map((group) => value(group, "source")), ["计算倍率 · 80% 基准", "计算倍率 · 80% 基准 · 样本缓存率 90%", "缺少报价"]);
@@ -709,9 +713,9 @@ test("group rankings show one entry per site and group with the selected scope, 
   assert.ok(node("history-ranking-model").children.some((option) => option.value === "gpt-5.1"));
 
   await setFilter("history-ranking-period", "30d");
-  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=30d");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=30d&page=1&page_size=10");
   await setFilter("history-ranking-model", historical.model);
-  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=30d&model=openai%2Fgpt-4.1");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=30d&model=openai%2Fgpt-4.1&page=1&page_size=10");
   assert.deepEqual(groupList().map((group) => value(group, "value")), ["×0.25", "×2"]);
   const row = page.openRow(primary);
   await settle();
@@ -726,9 +730,9 @@ test("group rankings show one entry per site and group with the selected scope, 
   await settle();
   assert.deepEqual(groupList().map((group) => value(group, "value")), ["×0.25", "×2"]);
   await setFilter("history-ranking-period", "all");
-  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=all&model=openai%2Fgpt-4.1");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=all&model=openai%2Fgpt-4.1&page=1&page_size=10");
   await setFilter("history-ranking-model", "");
-  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=all");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=all&page=1&page_size=10");
   assert.equal(page.historyRow(primary).model.value, primary.model);
 });
 
@@ -740,7 +744,14 @@ test("group rankings paginate while preserving the complete multiplier sort orde
     station_id: station.id, station_name: station.name, group_id: group.id, group_name: group.name,
     multiplier: group.multiplier, source: "estimated", estimated_count: 1, total: 0, comparable: 0,
   }));
-  const page = await generationPage([], manyGroups, () => Response.json({ groups: ranked, models: [primary.model] }));
+  let changed = false;
+  const page = await generationPage([], manyGroups, query => {
+    if (changed && query.has("snapshot")) return Response.json({ error: "历史数据已变化，请刷新。" }, { status: 409 });
+    const size = Number(query.get("page_size"));
+    const start = (Number(query.get("page")) - 1) * size;
+    return Response.json({ groups: ranked.slice(start, start + size), models: [primary.model], total: ranked.length, snapshot: "fixed" });
+  });
+  const lastRanking = () => page.requests.findLast(path => path.startsWith("/api/group-rankings?"));
   page.navigation("groups").click();
   await settle();
   const visible = () => page.node("history").children.filter((group) => !group.hidden);
@@ -748,18 +759,35 @@ test("group rankings paginate while preserving the complete multiplier sort orde
   assert.equal(page.node("history").children.length, 10);
   assert.match(page.node("history-pagination-count").textContent, /1–10 \/ 共 55 条/);
   page.node("history-page-next").click();
+  await settle();
+  assert.match(lastRanking(), /page=2&page_size=10&snapshot=fixed/);
   assert.equal(visible().length, 10);
+  assert.equal(page.node("history").children.length, 10);
   assert.match(page.node("history-pagination-count").textContent, /11–20 \/ 共 55 条/);
   page.node("history-page-input").value = "99";
   page.node("history-page-go").click();
+  await settle();
+  assert.match(lastRanking(), /page=6&page_size=10&snapshot=fixed/);
   assert.equal(visible().length, 5);
+  assert.equal(page.node("history").children.length, 5);
   assert.match(page.node("history-pagination-count").textContent, /51–55 \/ 共 55 条/);
   assert.equal(visible()[0].querySelector(".history-group-name").textContent, "分组 50");
   page.node("history-page-size").value = "50";
   page.node("history-page-size").dispatchEvent(new Event("change"));
+  await settle();
+  assert.match(lastRanking(), /page=1&page_size=50&snapshot=fixed/);
   assert.equal(visible().length, 50);
   assert.match(page.node("history-pagination-count").textContent, /1–50 \/ 共 55 条/);
   assert.equal(page.pageStorage.get("relay-page-size:rankings"), "50");
+  changed = true;
+  page.node("history-page-next").click();
+  await settle();
+  assert.match(page.node("history-ranking-status").textContent, /历史数据已变化/);
+  assert.equal(visible().length, 0);
+  page.node("history-ranking-retry").click();
+  await settle();
+  assert.match(lastRanking(), /page=1&page_size=50$/);
+  assert.equal(visible().length, 50);
   const reopened = await generationPage([], manyGroups, () => Response.json({ groups: ranked, models: [primary.model] }), undefined, page.pageStorage);
   reopened.navigation("groups").click();
   await settle();
@@ -1318,21 +1346,22 @@ test("station updates replace a pending ranking of the same scope and ignore its
     readSignals.push(signal);
     if (readSignals.length > 2) return Response.json({ error: "排名暂不可用。" }, { status: 503 });
     return readSignals.length === 1 ? previousResponse.promise : updatedResponse.promise;
-  });
+  }, undefined, undefined, undefined, true);
   const history = page.node("history");
   const sources = () => history.querySelectorAll(".history-ranking-source").map((node) => node.textContent);
   const names = () => history.querySelectorAll(".history-group-name").map((node) => node.textContent);
 
   page.navigation("groups").click();
-  assert.deepEqual(sources(), ["缺少报价", "缺少报价"]);
+  assert.equal(history.hidden, true);
+  assert.deepEqual(sources(), []);
   assert.equal(page.node("history-ranking-status").hidden, true);
   page.fireRankingTimer();
   assert.match(page.node("history-ranking-status").textContent, /正在读取/);
   await page.refresh([], [], [updated]);
   assert.equal(readSignals.length, 2);
   assert.equal(readSignals[0].aborted, true);
-  assert.deepEqual(sources(), ["缺少报价"]);
-  assert.deepEqual(names(), [updated.name]);
+  assert.deepEqual(names(), []);
+  assert.deepEqual(summaryReads(page), []);
 
   updatedResponse.resolve(response([updated]));
   await settle();
@@ -2558,4 +2587,239 @@ test("异常通知可定位被筛掉的旧作，重试沿用原模型，返回�
   row.collapse.click();
   await settle();
   assert.deepEqual([...row.cards.keys()], [9, 8, 7, 6]);
+});
+
+function rankedPage(groups, page = 1, total = groups.length) {
+  return Response.json({
+    groups: groups.map(group => ({ station_id: station.id, station_name: station.name,
+      group_id: group.id, group_name: group.name, total: 0, directory_only: true, source: "unknown" })),
+    page, page_size: 10, total, snapshot: "fixed", models: [primary.model, secondary.model],
+  });
+}
+
+async function openRankedGroups(runs, groups, rankings, excludeFailed = false) {
+  const page = await generationPage(runs, groups, rankings, undefined, undefined, undefined, true);
+  page.node("history-passed-only").checked = excludeFailed;
+  page.navigation("groups").click();
+  await settle();
+  return page;
+}
+
+const summaryReads = page => page.requests.filter(path => path.startsWith("/api/workbench/summary?"));
+
+test("服务端分页期间不从本地目录预取摘要，筛选后严格按返回顺序和范围加载", async () => {
+  const filtered = deferred();
+  const page = await openRankedGroups([run(1, primary), run(2, secondary)], [primary, secondary],
+    q => q.has("model") ? filtered.promise : rankedPage([secondary, primary]));
+  assert.deepEqual(summaryReads(page), ["/api/workbench/summary?groups=10,9"]);
+  assert.equal(page.node("history").querySelector(".history-ranking").hidden, true);
+  const model = page.node("history-ranking-model");
+  model.value = secondary.model;
+  model.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(summaryReads(page).length, 1);
+  assert.equal(page.node("history").hidden, true);
+  assert.equal(page.node("history-pagination").hidden, true);
+  filtered.resolve(rankedPage([secondary]));
+  await settle();
+  assert.deepEqual(summaryReads(page).slice(1), ["/api/workbench/summary?groups=10&model=gpt-5-mini"]);
+  assert.equal(page.node("history-count").textContent, "1");
+  assert.ok(!page.node("history").textContent.includes(primary.name));
+});
+
+test("异常通知解除不过关筛选时一次定位服务端目标页，只请求命中页的摘要和锚点", async () => {
+  const failed = { ...run(1, primary), judgment: "fail" };
+  const timeout = run(2, primary, "timeout");
+  const first = Array.from({ length: 10 }, (_, i) => ({ ...secondary, id: 100 + i }));
+  const page = await openRankedGroups([failed, timeout], [...first, primary], q => {
+    if (q.has("exclude_failed")) return rankedPage(first);
+    if (q.get("locate_group") === "9") return rankedPage([primary], 2, 11);
+    return rankedPage(first, 1, 11);
+  }, true);
+  const start = page.requests.length;
+  const focused = await page.context.focusGroupDetectionTarget({ ...timeout, run_id: 2 });
+  assert.equal(focused, true);
+  assert.equal(page.node("history-pagination-page").textContent, "第 2 / 2 页");
+  assert.deepEqual(page.requests.slice(start), [
+    "/api/group-rankings?period=7d&page=1&page_size=10&locate_group=9",
+    "/api/workbench/summary?groups=9", "/api/workbench/history?group_id=9&anchor=2",
+  ]);
+  assert.equal(page.document.activeElement.textContent, "重试");
+});
+
+test("刷新分组保持服务端页码，绕过旧缓存，不读取旧页或本地目录的作品", async () => {
+  const first = Array.from({ length: 10 }, (_, i) => ({ ...secondary, id: 100 + i }));
+  const next = deferred();
+  let refreshing = false;
+  const page = await openRankedGroups([run(1, primary)], [...first, primary, secondary], q => {
+    if (refreshing) return next.promise;
+    return q.get("page") === "2" ? rankedPage([primary], 2, 11) : rankedPage(first, 1, 11);
+  });
+  page.node("history-page-next").click();
+  await settle();
+  page.openRow(primary);
+  await settle();
+  const reads = [];
+  const original = page.context.fetch;
+  page.context.fetch = (path, options) => {
+    reads.push({path, cache: options.headers?.["Cache-Control"]});
+    return original(path, options);
+  };
+  refreshing = true;
+  page.node("history-refresh").click();
+  await settle();
+  assert.deepEqual(reads.filter(r => r.path.startsWith("/api/group-rankings?")), [
+    {path: "/api/group-rankings?period=7d&page=2&page_size=10", cache: "no-cache"},
+  ]);
+  assert.ok(!reads.some(r => /summary|history/.test(r.path)));
+  next.resolve(rankedPage([secondary], 2, 11));
+  await settle();
+  assert.equal(page.node("history-pagination-page").textContent, "第 2 / 2 页");
+  assert.deepEqual(reads.filter(r => /summary|history/.test(r.path)).map(r => r.path), ["/api/workbench/summary?groups=10"]);
+  assert.ok(reads.every(r => r.cache === "no-cache"));
+});
+
+test("翻页立即中止旧摘要和展开历史，迟到响应及轮询不重启旧页读取", async () => {
+  const next = deferred();
+  const page = await openRankedGroups([], [primary, secondary], q => q.get("page") === "2" ? next.promise : rankedPage([primary], 1, 11));
+  const held = deferred();
+  const original = page.context.fetch;
+  const signals = [];
+  page.context.fetch = (path, options) => {
+    if (/workbench\/(summary\?groups|history\?group_id)=9/.test(path)) {
+      signals.push(options.signal);
+      return held.promise;
+    }
+    return original(path, options);
+  };
+  await page.poll([run(1, primary)]);
+  page.openRow(primary);
+  assert.equal(signals.length, 2);
+  page.node("history-page-next").click();
+  assert.ok(signals.every(signal => signal.aborted));
+  await page.poll([run(2, primary)]);
+  assert.equal(signals.length, 2);
+  next.resolve(rankedPage([secondary], 2, 11));
+  await settle();
+  held.resolve(Response.json({runs: [run(1, primary)]}));
+  await settle();
+  assert.equal(page.node("history").children.length, 1);
+  assert.equal(page.node("history").querySelector(".history-group-name").textContent, secondary.name);
+  assert.equal(summaryReads(page).at(-1), "/api/workbench/summary?groups=10");
+});
+
+test("重新进入分组等待本轮版本，排名先返回也不按上一轮版本读取新页摘要", async () => {
+  let group = primary;
+  const page = await openRankedGroups([run(1, primary)], [primary, secondary], () => rankedPage([group]));
+  page.navigation("overview").click();
+  await settle();
+  const resume = page.delayState();
+  group = secondary;
+  page.navigation("groups").click();
+  await settle();
+  assert.equal(summaryReads(page).length, 1);
+  resume([run(2, secondary)]);
+  await settle();
+  assert.deepEqual(summaryReads(page).slice(1), ["/api/workbench/summary?groups=10"]);
+  assert.equal(page.requests.filter(path => path.startsWith("/api/group-rankings?")).length, 2);
+});
+
+test("首页通知可预选尚未挂载的模型，返回时不发起隐藏的排名或作品定位", async () => {
+  const held = deferred();
+  const timeout = run(1, primary, "timeout");
+  const page = await generationPage([timeout], [primary], () => held.promise, undefined, undefined, undefined, true);
+  const select = page.node("history-ranking-model");
+  let value = "";
+  Object.defineProperty(select, "value", {
+    get: () => value,
+    set: model => { value = select.children.some(option => option.value === model) ? model : ""; },
+  });
+  const original = page.context.fetch;
+  page.context.fetch = (path, options) => {
+    if (path === "/api/notifications/summary") return Response.json({ latest_id: 1, unread: 0 });
+    if (path.startsWith("/api/notifications?")) return Response.json({ items: [
+      { id: 1, event: "manual_failed", run: timeout, result: "timeout", read: true, created_ms: Date.now() },
+    ] });
+    return original(path, options);
+  };
+  page.node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), page.context);
+  page.node("notification-bell").click();
+  await settle();
+  page.node("notification-list").children[0].click();
+  await settle();
+  const rankings = () => page.requests.filter(path => path.startsWith("/api/group-rankings?"));
+  assert.deepEqual(rankings(), ["/api/group-rankings?period=7d&model=gpt-5-nano&group_ids=9&page=1&page_size=10"]);
+  page.node("detection-back").click();
+  held.resolve(rankedPage([primary]));
+  await settle();
+  assert.equal(rankings().length, 1);
+  assert.equal(select.value, "");
+  assert.equal(page.node("page-groups").hidden, true);
+  assert.ok(!page.requests.some(path => path.startsWith("/api/workbench/history?")));
+});
+
+test("服务端页大小请求失败时保留原页，回滚选择且不覆盖偏好", async () => {
+  const held = deferred();
+  const page = await openRankedGroups([], [primary], q => q.get("page_size") === "50" ? held.promise : rankedPage([primary]));
+  const size = page.node("history-page-size");
+  size.value = "50";
+  size.dispatchEvent(new Event("change"));
+  assert.equal(page.pageStorage.has("relay-page-size:rankings"), false);
+  held.resolve(Response.json({ error: "暂不可用" }, { status: 503 }));
+  await settle();
+  assert.equal(size.value, "10");
+  assert.equal(page.pageStorage.has("relay-page-size:rankings"), false);
+  assert.equal(page.node("history").children.length, 1);
+  assert.equal(summaryReads(page).length, 1);
+});
+
+test("同轮分组排名合并并发与已完成的读取，手动刷新和下一轮不复用旧结果", async () => {
+  let calls = 0;
+  const page = await openRankedGroups([], [primary], () => { calls++; return rankedPage([primary]); });
+  await settle();
+  const read = page.context.loadGroupRankings;
+  await Promise.all([read(), read()]);
+  await read();
+  assert.equal(calls, 2);
+  page.node("history-ranking-retry").click();
+  await read();
+  assert.equal(calls, 3);
+  await settle();
+  await read();
+  assert.equal(calls, 4);
+  assert.equal(summaryReads(page).length, 1);
+});
+
+test("重进分组版本先更新时也只为新排名读取作品，不恢复旧页展开请求", async () => {
+  const held = deferred();
+  let returning = false;
+  const page = await openRankedGroups([run(1, primary)], [primary, secondary], () => returning ? held.promise : rankedPage([primary]));
+  page.openRow(primary);
+  await settle();
+  page.navigation("overview").click();
+  await settle();
+  page.updateState([run(2, secondary)]);
+  const start = page.requests.length;
+  returning = true;
+  page.navigation("groups").click();
+  await settle();
+  const works = () => page.requests.slice(start).filter(path => /workbench\/(summary|history)/.test(path));
+  assert.deepEqual(works(), []);
+  held.resolve(rankedPage([secondary]));
+  await settle();
+  assert.deepEqual(works(), ["/api/workbench/summary?groups=10"]);
+});
+
+test("首次服务端排名失败不把配置目录当作第一页，重试成功才读取摘要", async () => {
+  let retry = false;
+  const page = await openRankedGroups([], [primary, secondary], () => retry ? rankedPage([secondary]) :
+    Response.json({ error: "暂不可用" }, { status: 503 }));
+  assert.deepEqual(summaryReads(page), []);
+  assert.equal(page.node("history").hidden, true);
+  assert.equal(page.node("history-ranking-retry").hidden, false);
+  retry = true;
+  page.node("history-ranking-retry").click();
+  await settle();
+  assert.deepEqual(summaryReads(page), ["/api/workbench/summary?groups=10"]);
 });

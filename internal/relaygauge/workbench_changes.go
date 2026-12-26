@@ -116,17 +116,18 @@ func (s *store) shareWorkbenchRead(r *http.Request, read func(context.Context, u
 		m.reads = make(map[string]*workbenchFlight)
 	}
 	f := m.reads[key]
-	if f == nil {
+	refresh := workspaceRefresh(r)
+	if f == nil || refresh && !f.refresh {
 		// Keep request values but give each caller its own deadline. The shared
 		// read ends at the store timeout or when the last waiter departs.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), storeTimeout)
-		f = &workbenchFlight{done: make(chan struct{}), cancel: cancel}
+		f = &workbenchFlight{refresh: refresh, done: make(chan struct{}), cancel: cancel}
 		m.reads[key] = f
 		go func() {
 			defer cancel()
 			stop := context.AfterFunc(s.ctx, cancel)
 			defer stop()
-			f.value, f.err = read(ctx, rev)
+			f.run(ctx, rev, read)
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			if m.reads[key] == f {
@@ -152,6 +153,9 @@ func (s *store) shareWorkbenchRead(r *http.Request, read func(context.Context, u
 	case <-s.ctx.Done():
 		return nil, errStoreUnavailable
 	case <-f.done:
+		if f.panicValue != nil {
+			panic(f.panicValue)
+		}
 		if s.ctx.Err() != nil {
 			return nil, errStoreUnavailable
 		}
@@ -159,12 +163,20 @@ func (s *store) shareWorkbenchRead(r *http.Request, read func(context.Context, u
 	}
 }
 
+// Forward panics to the waiting HTTP handlers rather than terminating the process.
+func (f *workbenchFlight) run(ctx context.Context, revision uint64, read func(context.Context, uint64) (any, error)) {
+	defer func() { f.panicValue = recover() }()
+	f.value, f.err = read(ctx, revision)
+}
+
 type workbenchFlight struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	value   any
-	err     error
+	refresh    bool
+	panicValue any
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	value      any
+	err        error
 }
 
 func (s *store) readWorkbenchSnapshot(ctx context.Context, path string, revision uint64, read workbenchQuery) (any, error) {

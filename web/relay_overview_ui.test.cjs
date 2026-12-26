@@ -208,6 +208,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     },
     Date: class extends Date { static now() { return now; } },
     setTimeout(callback, delay) {
+      if (delay === 0) return setImmediate(callback);
       assert.ok(delay === 15000 || delay === 1000, `Unexpected overview timer delay: ${delay}`);
       timers.set(++timerNumber, { callback, delay });
       return timerNumber;
@@ -239,6 +240,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
         return typeof configured === "function" ? configured(url, options?.signal) : configured;
       }
       reads.push({ url, signal: options?.signal, refresh: options?.refresh });
+      if (url.pathname === "/api/codex/requests" && typeof response === "function") return response(url, options);
       if (url.pathname === "/api/codex/channel-stats" || url.pathname === "/api/codex/channel-requests") {
         return readChannels(url, options);
       }
@@ -1533,6 +1535,15 @@ const unmatchedChannel = {
   success_rate: null, avg_duration_ms: null, avg_first_byte_ms: null, output_tps: null, cache_rate: null,
 };
 const historicalChannel = { ...unmatchedChannel, group_id: 21, group_name: "历史组" };
+function channelPage(url, rows = channelStats.channels) {
+  const q = url.searchParams;
+  const size = Number(q.get("page_size"));
+  const offset = (Number(q.get("page")) - 1) * size;
+  const filtered = rows.filter(item => ["station_id", "group_id"].every(key => !q.has(key) || String(item[key]) === q.get(key)));
+  return { from: "2026-12-11T12:00:00.000Z", to: "2026-12-11T12:30:00.000Z", snapshot: "scope",
+    channels: filtered.slice(offset, offset + size).map(item => ({ ...item, snapshot: "row" })),
+    options: rows, total: filtered.length, models: channelStats.models };
+}
 const channelStats = { channels: [observedChannel, unmatchedChannel, historicalChannel], models: ["gpt-5", "retired-model"] };
 
 test("channel statistics paginate after applying station and group filters", async () => {
@@ -1545,7 +1556,7 @@ test("channel statistics paginate after applying station and group filters", asy
     group_name: `渠道 ${String(index).padStart(2, "0")}`,
   }));
   try {
-    const page = fixture([], () => channelStats);
+    const page = fixture([], url => channelPage(url));
     page.showPage("overview");
     await settle();
     click(page.overview, "查看渠道统计");
@@ -1556,12 +1567,15 @@ test("channel statistics paginate after applying station and group filters", asy
     const pageSize = nodes(page.channels).find((node) => node.tagName === "select" && node["aria-label"] === "每页条数");
     pageSize.value = "50";
     pageSize.dispatchEvent(new Event("change"));
+    await settle();
     assert.equal(rows().length, 50);
     assert.match(text(page.channels), /1–50 \/ 共 53 条/);
     click(page.channels, "下一页");
+    await settle();
     assert.equal(rows().length, 3);
     assert.match(text(page.channels), /51–53 \/ 共 53 条/);
     channelFilter(page, "station_id", "2");
+    await settle();
     assert.equal(rows().length, 50);
     assert.match(text(page.channels), /1–50 \/ 共 53 条/);
     assert.equal(page.storedPageSizes.get("relay-page-size:channels"), "50");
@@ -1588,7 +1602,7 @@ test("channel drilldown keeps the selected scope across pages and restores the l
   const page = fixture([], ({ pathname, searchParams }) => {
     const params = Object.fromEntries(searchParams);
     reads.push([pathname, params]);
-    if (pathname === "/api/codex/channel-stats") return channelStats;
+    if (pathname === "/api/codex/channel-stats") return channelPage({ searchParams });
     assert.equal(pathname, "/api/codex/channel-requests");
     return params.before_id ? { requests: [recordedRequest], has_more: false }
       : { requests: [firstRequest, lastOnFirstPage], has_more: true };
@@ -1600,7 +1614,8 @@ test("channel drilldown keeps the selected scope across pages and restores the l
   await settle();
   assert.equal(page.timers.size, 0);
   const scope = { from: "2026-12-11T12:00:00.000Z", to: "2026-12-11T12:30:00.000Z" };
-  assert.deepEqual(reads[0], ["/api/codex/channel-stats", scope]);
+  const paging = { page: "1", page_size: "10" };
+  assert.deepEqual(reads[0], ["/api/codex/channel-stats", { minutes: "30", ...paging }]);
   assert.match(text(page.channels), /仅统计已结束的 Responses 和 Chat Completions 请求。/);
   assert.match(text(page.channels), /请求数 成功 失败 用户取消 服务中断 成功率/);
   assert.match(text(page.channels), /请求时的北站 请求时的标准组 3 1 1 1 0 50% 7\.0 秒 0\.2 秒 14\.3 Token\/秒 0% 1 \/ 3 笔/);
@@ -1616,17 +1631,19 @@ test("channel drilldown keeps the selected scope across pages and restores the l
   page.advance(60_000);
   await settle();
   const selectedScope = { ...scope, node: "current", model: "retired-model", protocol: "responses" };
-  assert.deepEqual(reads.at(-1), ["/api/codex/channel-stats", selectedScope]);
+  assert.deepEqual(reads.at(-1), ["/api/codex/channel-stats", { ...selectedScope, ...paging }]);
   channelFilter(page, "station_id", "2");
   channelFilter(page, "group_id", "20");
+  await settle();
   assert.doesNotMatch(text(page.channels), /未匹配站点 未匹配分组 1/);
   channelFilter(page, "station_id", "0");
   assert.equal(channelFilter(page, "group_id"), "");
   channelFilter(page, "group_id", "0");
+  await settle();
   const unmatched = nodes(page.channels).find((node) => node.tagName === "button" && node.textContent === "查看请求");
   unmatched.click();
   await settle();
-  assert.deepEqual(reads.at(-1), ["/api/codex/channel-requests", { ...selectedScope, station_id: "0", group_id: "0" }]);
+  assert.deepEqual(reads.at(-1), ["/api/codex/channel-requests", { ...selectedScope, summary: "1", snapshot: "row", station_id: "0", group_id: "0" }]);
   click(page.channelRequests, "返回渠道统计");
   assert.equal(channelFilter(page, "station_id"), "0");
   assert.equal(channelFilter(page, "group_id"), "0");
@@ -1635,12 +1652,13 @@ test("channel drilldown keeps the selected scope across pages and restores the l
   channelFilter(page, "group_id", "");
 
   const table = (root) => nodes(root).find((node) => node.className?.split(/\s+/).includes("relay-overview-table"));
+  await settle();
   const statsTable = table(page.channels);
   statsTable.scrollTop = 28;
   page.window.scrollTo(11, 450);
   const drilldown = click(page.channels, "查看请求");
   await settle();
-  const scopedChannel = { ...selectedScope, station_id: "2", group_id: "20" };
+  const scopedChannel = { ...selectedScope, summary: "1", snapshot: "row", station_id: "2", group_id: "20" };
   assert.deepEqual(reads.at(-1), ["/api/codex/channel-requests", scopedChannel]);
   assert.match(text(page.channelRequests), /请求时的北站.*请求时的标准组.*当前节点.*retired-model.*Responses.*最近 30 分钟/);
   const more = nodes(page.channelRequests).find((node) => node.tagName === "button" && node.textContent === "加载更多请求");
@@ -1674,16 +1692,16 @@ test("channel drilldown keeps the selected scope across pages and restores the l
   assert.equal(page.document.activeElement, drilldown);
   assert.deepEqual(Object.fromEntries(["node", "model", "protocol", "minutes", "station_id", "group_id"].map((key) => [key, channelFilter(page, key)])),
     { node: "current", model: "retired-model", protocol: "responses", minutes: "30", station_id: "", group_id: "" });
-  assert.equal(reads.filter(([path]) => path === "/api/codex/channel-stats").length, 4);
+  assert.equal(reads.filter(([path]) => path === "/api/codex/channel-stats").length, 10);
   click(page.channels, "返回中转概览");
   await settle();
   assert.equal(page.timers.size, 2);
   click(page.overview, "查看渠道统计");
   await settle();
-  assert.deepEqual(reads.at(-1), ["/api/codex/channel-stats", { ...selectedScope, from: "2026-12-11T12:01:00.000Z", to: "2026-12-11T12:31:00.000Z" }]);
+  assert.deepEqual(reads.at(-1), ["/api/codex/channel-stats", { ...paging, node: "current", protocol: "responses", model: "retired-model", minutes: "30" }]);
   channelFilter(page, "minutes", "15");
   await settle();
-  assert.deepEqual(reads.at(-1), ["/api/codex/channel-stats", { ...selectedScope, from: "2026-12-11T12:16:00.000Z", to: "2026-12-11T12:31:00.000Z" }]);
+  assert.deepEqual(reads.at(-1), ["/api/codex/channel-stats", { ...paging, node: "current", protocol: "responses", model: "retired-model", minutes: "15" }]);
 });
 
 test("channel statistics ignore superseded reads and a failed request page can be retried", async () => {
@@ -1698,7 +1716,7 @@ test("channel statistics ignore superseded reads and a failed request page can b
         return new Promise((resolve) => { finishOldRead = resolve; });
       }
       return searchParams.get("protocol") === "chat_completions"
-        ? { ...channelStats, channels: [{ ...observedChannel, group_name: "最新筛选的渠道" }] } : channelStats;
+        ? channelPage({ searchParams }, [{ ...observedChannel, group_name: "最新筛选的渠道" }]) : channelPage({ searchParams });
     }
     detailsReads += 1;
     if (detailsReads === 1) throw new Error("数据库暂时不可用");
@@ -1901,4 +1919,134 @@ test("period drilldown pins the displayed bounds and reports changed counts", as
     assert.match(text(page.dialog), /记录已变化/);
     click(page.dialog, "关闭");
   }
+});
+
+test("request summaries pin pages, reject late results and fetch details only on demand", async () => {
+  const page = fixture([]);
+  let release;
+  page.setResponse(({ searchParams: q }) => {
+    if (q.has("id")) return knownFailure;
+    if (q.has("snapshot")) return new Promise(resolve => { release = resolve; });
+    return { requests: [{ ...knownFailure, error: undefined, summary: true }], total: 12, snapshot: "first" };
+  });
+  page.showPage("requests");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("summary"), "1");
+  click(page.list, "下一页");
+  const second = page.requested.at(-1);
+  assert.equal(second.url.searchParams.get("snapshot"), "first");
+  click(page.list, "只看失败");
+  assert.equal(second.signal.aborted, true);
+  release({ requests: [], total: 0 });
+  await settle();
+  click(page.list, "查看详情");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("id"), knownFailure.id);
+  assert.match(text(page.dialog), /上游返回 HTTP 429/);
+  click(page.dialog, "关闭");
+  click(page.list, "刷新");
+  assert.equal(page.requested.at(-1).refresh, true);
+  assert.equal(page.requested.at(-1).url.searchParams.has("snapshot"), false);
+});
+
+test("channel pages keep server window and discard the drill on a conflict", async () => {
+  const page = fixture([], ({ pathname, searchParams: q }) => {
+    if (pathname.endsWith("stats")) return {
+      from: "2026-12-11T10:00:00Z", to: "2026-12-11T10:30:00Z", snapshot: "window", total: 11,
+      channels: [{ ...observedChannel, snapshot: "channel", estimates: [{ amount: "0", currency: "USD", requests: 1 }], unestimated_requests: 2 }],
+      options: [observedChannel, unmatchedChannel], models: [],
+    };
+    if (q.has("before_id")) throw Object.assign(new Error("请刷新"), { status: 409 });
+    return { requests: [knownFailure], has_more: true };
+  });
+  click(page.overview, "查看渠道统计");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("minutes"), "30");
+  assert.match(text(page.channels), /0 USD/);
+  click(page.channels, "下一页");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("snapshot"), "window");
+  click(page.channels, "查看请求");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("snapshot"), "channel");
+  assert.equal(page.requested.at(-1).url.searchParams.get("to"), "2026-12-11T10:30:00Z");
+  click(page.channelRequests, "加载更多请求");
+  await settle();
+  assert.equal(requestButtons(page.channelRequests).length, 0);
+  assert.match(text(page.channelRequests), /请刷新/);
+});
+
+test("same-turn history reads reuse a completed list but not manual refresh", async () => {
+  const page = fixture([knownFailure]);
+  page.showPage("requests");
+  await page.controller.refreshRequests();
+  await page.controller.refreshRequests();
+  assert.equal(page.reads, 1);
+  click(page.list, "刷新");
+  assert.equal(page.reads, 2);
+  assert.equal(page.requested.at(-1).refresh, true);
+  await page.controller.refreshRequests();
+  assert.equal(page.reads, 2);
+  await settle();
+  await page.controller.refreshRequests();
+  assert.equal(page.reads, 3);
+});
+
+test("隐藏时取消历史翻页，恢复时沿用原页和快照，迟到结果不覆盖新页", async () => {
+  const page = fixture();
+  let release;
+  page.setResponse(({ searchParams: q }) => {
+    if (!q.has("snapshot")) return { requests: [knownFailure], total: 11, snapshot: "fixed" };
+    if (!release) return new Promise(resolve => { release = resolve; });
+    return { requests: [knownFailure], total: 11, snapshot: "fixed" };
+  });
+  page.showPage("requests");
+  await settle();
+  click(page.list, "下一页");
+  const pending = page.requested.at(-1);
+  page.background();
+  assert.equal(pending.signal.aborted, true);
+  page.foreground();
+  assert.equal(page.reads, 3);
+  assert.equal(page.requested.at(-1).url.search, pending.url.search);
+  release({ requests: [], total: 0 });
+  await settle();
+  assert.equal(requestButtons(page.list).length, 1);
+});
+
+test("渠道翻页和下钻被隐藏中止后沿用窗口和游标，已完成的读取不再请求", async () => {
+  const held = [];
+  const page = fixture([], ({ pathname, searchParams: q }) => {
+    if (q.has("before_id") && held.length === 1 || q.get("page") === "2" && !held.length) {
+      return new Promise(resolve => held.push(resolve));
+    }
+    if (pathname.endsWith("stats")) return {
+      from: "2026-12-11T10:00:00Z", to: "2026-12-11T10:30:00Z", snapshot: "window", total: 11,
+      channels: [{ ...observedChannel, snapshot: "channel" }], models: [],
+    };
+    return { requests: [{ ...knownFailure, id: q.has("before_id") ? "older" : "newer" }], has_more: !q.has("before_id") };
+  });
+  async function resume() {
+    const pending = page.requested.at(-1);
+    const before = page.reads;
+    page.background();
+    assert.equal(pending.signal.aborted, true);
+    page.foreground();
+    assert.equal(page.reads, before + 1);
+    assert.equal(page.requested.at(-1).url.search, pending.url.search);
+    held.at(-1)({});
+    await settle();
+    page.background();
+    page.foreground();
+    assert.equal(page.reads, before + 1);
+  }
+  click(page.overview, "查看渠道统计");
+  await settle();
+  click(page.channels, "下一页");
+  await resume();
+  click(page.channels, "查看请求");
+  await settle();
+  click(page.channelRequests, "加载更多请求");
+  await resume();
+  assert.equal(requestButtons(page.channelRequests).length, 2);
 });

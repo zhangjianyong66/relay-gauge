@@ -7,13 +7,30 @@ import (
 	"time"
 )
 
-// Read full hours for historical model membership, but only the exact suffix
-// of the cutoff hour contributes to the filtered metrics.
-func loadRankingSummary(ctx context.Context, tx *sql.Tx, groups, catalog []groupRanking, models map[string]struct{}, since time.Time, model string, passed []detectionTarget, passedOnly, shadow bool) error {
-	return loadRankingSummaryFiltered(ctx, tx, groups, catalog, models, since, model, passed, passedOnly, false, shadow)
+// Keep historical models selectable without transferring all their hourly data.
+func rankingModels(ctx context.Context, tx *sql.Tx, models map[string]struct{}) error {
+	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT BINARY r.model "+groupRankingRequestBase+groupRankingMembership)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name != "" {
+			models[name] = struct{}{}
+		}
+	}
+	return rows.Err()
 }
 
-func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog []groupRanking, models map[string]struct{}, since time.Time, model string, judged []detectionTarget, passedOnly, excludeFailed, shadow bool) error {
+func loadRankingSummary(ctx context.Context, tx *sql.Tx, groups, catalog []groupRanking, models map[string]struct{}, since time.Time, model string, passed []detectionTarget, passedOnly, shadow bool) error {
+	return loadRankingSummaryFiltered(ctx, tx, groups, catalog, models, since, time.Time{}, model, passed, passedOnly, false, shadow)
+}
+
+func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog []groupRanking, models map[string]struct{}, since, to time.Time, model string, judged []detectionTarget, passedOnly, excludeFailed, shadow bool) error {
 	var ready bool
 	if err := tx.QueryRowContext(ctx, "SELECT enabled AND (serving OR ?) AND ready AND version=2 AND price_epoch=built_epoch FROM group_ranking_meta WHERE id=1", shadow).Scan(&ready); err != nil {
 		return err
@@ -30,7 +47,16 @@ func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog
 		sums[key].merge(a, sign)
 	}
 	cutoff := since.Truncate(time.Hour)
-	rows, err := tx.QueryContext(ctx, "SELECT bucket,data FROM group_ranking_hourly")
+	hours := "SELECT bucket,data FROM group_ranking_hourly"
+	var args []any
+	if !since.IsZero() {
+		if err := rankingModels(ctx, tx, models); err != nil {
+			return err
+		}
+		hours += " WHERE bucket>=?"
+		args = append(args, cutoff)
+	}
+	rows, err := tx.QueryContext(ctx, hours, args...)
 	if err != nil {
 		return err
 	}
@@ -97,7 +123,9 @@ func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog
 		if f == nil {
 			return
 		}
-		all[f.Key] += sign
+		if !f.Start.Before(cutoff) {
+			all[f.Key] += sign
+		}
 		if !f.Start.Before(since) {
 			add(f.Key, &f.Stats, sign)
 		}
@@ -105,6 +133,28 @@ func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog
 	for _, c := range changes {
 		overlay(c.old, -1)
 		overlay(c.next, 1)
+	}
+	// The shared facts also serve legacy reads (including in-flight requests).
+	// After overlay they represent current rows: subtract only their current contribution.
+	if !to.IsZero() {
+		ids := "SELECT id AS request_id FROM codex_relay_requests WHERE group_id IS NOT NULL AND (status='running' OR started_at>=?)"
+		args := []any{to}
+		if !since.IsZero() {
+			ids += " AND started_at>=?"
+			args = append(args, since)
+		}
+		excluded, err := rankingChanges(ctx, tx, ids+" LIMIT 501", args...)
+		if err != nil {
+			return err
+		}
+		if len(excluded) > rankingBatchSize {
+			return errRankingPending
+		}
+		for _, c := range excluded {
+			if c.next != nil {
+				add(c.next.Key, &c.next.Stats, -1)
+			}
+		}
 	}
 	allowed := map[rankingKey]bool{}
 	for _, p := range judged {

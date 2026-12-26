@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const appSource = readFileSync(join(__dirname, "app.js"), "utf8");
+const overviewSource = readFileSync(join(__dirname, "relay-overview.js"), "utf8");
 const detectionSource = readFileSync(join(__dirname, "detection.js"), "utf8");
 const workspaceSource = readFileSync(join(__dirname, "workspace-settings.js"), "utf8");
 const primaryModel = "gpt-5";
@@ -265,6 +266,13 @@ async function routePage({
         }
         case "/api/group-rankings": {
           const model = url.searchParams.get("model");
+          if (url.searchParams.has("group_ids")) {
+            const ids = url.searchParams.get("group_ids").split(",").map(Number);
+            const groups = state.stations.flatMap(station => station.groups.filter(group => ids.includes(group.id))
+              .map(group => ({ station_id: station.id, station_name: station.name, group_id: group.id,
+                group_name: group.name, ...rankingMetrics.get(group.id) })));
+            return Response.json({ groups, page: 1, total: groups.length, snapshot: "selected" });
+          }
           const groups = state.stations.flatMap(station => station.groups
             .filter(group => group.models.includes(model) && group.codex_routable && state.detection_conclusions.some(review =>
               review.station_id === station.id && review.group_id === group.id && review.model === model && review.judgment === "pass"))
@@ -326,6 +334,9 @@ async function routePage({
       }
     },
   });
+  const overviewStub = context.createRelayOverview;
+  vm.runInContext(overviewSource, context);
+  context.createRelayOverview = overviewStub;
   vm.runInContext(appSource, context);
   vm.runInContext(detectionSource, context);
   vm.runInContext(workspaceSource, context);
@@ -1018,7 +1029,7 @@ test("visibility changes resume the overview stream and refresh history only on 
   page.nav.find(link => link.dataset.page === "requests").click();
   page.overviewCalls.length = 0;
   switchTabs();
-  assert.equal(page.overviewCalls.filter(call => call === "requests").length, 1);
+  assert.deepEqual(page.overviewCalls, [false, true]);
 });
 
 test("same-site model rows share one egress switch and one inline detail", async () => {

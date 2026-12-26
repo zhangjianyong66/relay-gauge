@@ -62,6 +62,10 @@ let rankingGroups = null;
 let rankingModels = [];
 let rankingFrom;
 let rankingPage = 1;
+let rankingTotal;
+let rankingSnapshot;
+let rankingCompleted;
+let serverRankings = true;
 let rankingVisibleCount = 0;
 const historyGroupPage = new Map();
 let shownRankingModels = [];
@@ -100,8 +104,8 @@ async function request(path, data, { signal, method = "POST", refresh = false } 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   };
-  if (refresh && data === undefined) options.headers = { "Cache-Control": "no-cache" };
   if (signal) options.signal = signal;
+  if (refresh) options.headers = { ...options.headers, "Cache-Control": "no-cache" };
   const response = await fetch(path, options);
   if (response.status === 401) {
     const target = window.location.hash;
@@ -808,7 +812,7 @@ function cancelHistory(row) {
   row.more.disabled = false;
 }
 
-function readHistory(row, { more = false, retry = true } = {}) {
+function readHistory(row, { more = false, retry = true, refresh = false } = {}) {
   const key = `${historyVersion}:${row.anchor || ""}`;
   if (row.read?.key === key) return row.read.promise;
   cancelHistory(row);
@@ -827,7 +831,7 @@ function readHistory(row, { more = false, retry = true } = {}) {
       const count = more ? items.length + 1 : row.limit;
       do {
         const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : row.anchor ? `&anchor=${row.anchor}` : "";
-        const page = await request(path + suffix, undefined, { signal });
+        const page = await request(path + suffix, undefined, { signal, refresh });
         if (signal?.aborted || row.read !== read) return;
         items.push(...page.runs);
         cursor = page.cursor;
@@ -1145,7 +1149,7 @@ function createHistoryGroup() {
   return group;
 }
 
-function renderGroupExpansion(group) {
+function renderGroupExpansion(group, refresh = false) {
   const expanded = !group.models.hidden;
   group.toggle.setAttribute("aria-expanded", String(expanded));
   group.toggle.title = expanded ? "收起历史" : "展开历史";
@@ -1163,7 +1167,7 @@ function renderGroupExpansion(group) {
     }
     return;
   }
-  if (!group.node.hidden && watchingGroups()) void readHistory(row);
+  if (watchingGroups()) void readHistory(row, { refresh });
   renderHistoryCards(row);
 }
 
@@ -1190,30 +1194,53 @@ function showRankingStatus(message, failed = false) {
   rankingRetry.hidden = !failed;
 }
 
+function cancelPageWorks() {
+  detailRequest?.abort();
+  for (const { row } of historyGroups.values()) cancelHistory(row);
+  summaryRequest?.abort();
+  summaryRequest = undefined;
+}
+
 function invalidateGroupRankings() {
   window.clearTimeout(rankingTimer);
   showRankingStatus("");
   rankingController?.abort();
   rankingController = undefined;
+  rankingCompleted = undefined;
   rankingRead = undefined;
   rankingGroups = null;
   rankingModels = [];
   rankingFrom = undefined;
+  rankingTotal = undefined;
+  rankingSnapshot = undefined;
 }
 
-function loadGroupRankings() {
+function loadGroupRankings({ page, locate, refresh = false, size = rankingPageSize } = {}) {
+  if (!watchingGroups()) return Promise.resolve(false);
   const period = encodeURIComponent(rankingPeriod.value || "7d");
   const model = rankingModel.value ? `&model=${encodeURIComponent(rankingModel.value)}` : "";
   const excludeFailed = rankingExcludeFailed.checked ? "&exclude_failed=true" : "";
-  const query = `period=${period}${model}${excludeFailed}`;
-  if (rankingQuery === query && rankingRead) return rankingRead;
+  const selection = groupDetectionFilter ? `&group_ids=${[...groupDetectionFilter].map(key => JSON.parse(key)[1]).join(",")}` : "";
+  const query = `period=${period}${model}${excludeFailed}${selection}`;
+  const filtersChanged = rankingQuery !== query;
+  const requestedPage = filtersChanged ? 1 : page ?? rankingPage;
+  let path = `${query}&page=${requestedPage}&page_size=${size}`;
+  if (page && rankingSnapshot && !filtersChanged && !refresh) path += `&snapshot=${encodeURIComponent(rankingSnapshot)}`;
+  if (locate) path += `&locate_group=${encodeURIComponent(locate)}`;
+  if (!refresh && rankingCompleted?.path === path) return Promise.resolve(true);
+  rankingCompleted = undefined;
+  if (rankingController?.path === path && (!refresh || rankingController.refresh)) return rankingRead;
   rankingController?.abort();
-  const controller = new AbortController();
+  const changingPage = serverRankings && (resumeGroups || filtersChanged || page !== undefined || locate !== undefined || rankingGroups === null);
+  if (changingPage) cancelPageWorks();
+  const controller = Object.assign(new AbortController(), { path, refresh, size, changingPage });
   rankingController = controller;
   rankingRound = stateRequestNumber;
-  const filtersChanged = rankingQuery !== query;
   if (filtersChanged) {
     rankingPage = 1;
+    // Never fall back to a locally assembled page while replacing a server page.
+    if (rankingTotal !== undefined) rankingTotal = 0;
+    rankingSnapshot = undefined;
     rankingGroups = null;
     for (const group of historyGroups.values()) group.models.hidden = true;
   }
@@ -1225,12 +1252,21 @@ function loadGroupRankings() {
       if (rankingController === controller) showRankingStatus("正在读取分组倍率排名…");
     }, 150);
   }
-  rankingRead = readGroupRankings(query, controller);
   if (filtersChanged && hasLoaded) renderHistory();
+  rankingRead = readGroupRankings(path, controller, requestedPage);
   return rankingRead;
 }
 
 let originalGroupSelections, linkedGroupKey;
+
+function selectRankingModel(model) {
+  // Assigning a value not yet in a native select silently clears it.
+  if (model && !shownRankingModels.includes(model)) {
+    rankingModel.append(new Option(model, model));
+    shownRankingModels.push(model);
+  }
+  rankingModel.value = model;
+}
 
 function setGroupDetectionScope({ model = "", targets, context = "", period } = {}) {
   if (!originalGroupSelections) {
@@ -1238,7 +1274,7 @@ function setGroupDetectionScope({ model = "", targets, context = "", period } = 
   }
   groupDetectionModel = model;
   groupDetectionFilter = targets ? new Set(targets.map(historyGroupKey)) : null;
-  rankingModel.value = model;
+  selectRankingModel(model);
   rankingExcludeFailed.checked = false;
   if (period) rankingPeriod.value = period;
   const note = byId("groups-detection-context");
@@ -1259,23 +1295,31 @@ function clearGroupDetectionScope() {
     }
     originalGroupSelections = undefined;
   }
-  return loadGroupRankings();
+  invalidateGroupRankings();
 }
 
 async function focusGroupDetectionTarget(target, focusModel = true) {
   if (stateReadPromise) await stateReadPromise;
-  if (rankingRead) await rankingRead;
+  if (rankingRead && !await rankingRead) return false;
+  if (!watchingGroups()) return false;
   const key = historyGroupKey(target);
-  if (target.run_id && !historyGroupPage.has(key)) {
-    if (originalGroupSelections) {
-      await setGroupDetectionScope({ model: target.model, targets: [target], context: "正在定位通知中的作品。" });
+  if (!historyGroupPage.has(key) && target.group_id) {
+    if (target.run_id && groupDetectionFilter && !groupDetectionFilter.has(key)) {
+      if (!await setGroupDetectionScope({ model: target.model, targets: [target], context: "正在定位通知中的作品。" })) return false;
     } else {
-      // An in-page notification has no return action to clear a scoped view.
-      linkedGroupKey = key;
-      rankingExcludeFailed.checked = false;
-      await loadGroupRankings();
+      // A filtered-out target has no page in the old snapshot. Locate it in
+      // the new scope directly, without mounting or reading page one first.
+      const hidden = target.run_id && rankingExcludeFailed.checked && workFilter.failed.includes(target.group_id);
+      if (hidden) rankingExcludeFailed.checked = false;
+      if (target.run_id) linkedGroupKey = key;
+      if ((rankingSnapshot || target.run_id) && !await loadGroupRankings({ locate: target.group_id })) return false;
+      if (target.run_id && rankingSnapshot && !historyGroupPage.has(key) && rankingExcludeFailed.checked) {
+        rankingExcludeFailed.checked = false;
+        if (!await loadGroupRankings({ locate: target.group_id })) return false;
+      }
     }
   }
+  if (!watchingGroups()) return false;
   const targetPage = historyGroupPage.get(key);
   if (targetPage && targetPage !== rankingPage) {
     rankingPage = targetPage;
@@ -1302,6 +1346,7 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
   }
   renderGroupExpansion(group);
   await group.row.read?.promise;
+  if (!watchingGroups() || !group.row.expanded || historyGroups.get(key) !== group) return false;
   if (target.run_id && !group.row.cards.has(target.run_id)) {
     showActionMessage("暂时无法定位该测试，请刷新分组后重试。", true);
     return false;
@@ -1313,6 +1358,7 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
     note.hidden = false;
   }
   requestAnimationFrame(() => {
+    if (!watchingGroups() || group.models.hidden || historyGroups.get(key) !== group) return;
     const card = group.row.cards.get(target.run_id);
     if (card) {
       card.node.scrollIntoView?.({ block: "nearest", inline: "center" });
@@ -1325,18 +1371,40 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
   return true;
 }
 
-async function readGroupRankings(query, controller) {
+async function readGroupRankings(query, controller, requestedPage) {
   try {
-    const result = await request(`/api/group-rankings?${query}`, undefined, { signal: controller.signal });
+    const result = await request(`/api/group-rankings?${query}`, undefined, { signal: controller.signal, refresh: controller.refresh });
     if (controller.signal.aborted) return;
+    controller.changingPage = false;
+    rankingSnapshot = result.snapshot;
+    serverRankings = Boolean(rankingSnapshot);
+    rankingTotal = rankingSnapshot ? result.total : undefined;
+    rankingPage = result.page ?? requestedPage;
     rankingGroups = result.groups ?? [];
     rankingModels = result.models ?? [];
     rankingFrom = result.from;
-    showRankingStatus("");
-    renderHistory();
+    showRankingStatus(result.as_of ? `更新于 ${dateLabel(result.as_of)}` : "");
+    if (rankingSnapshot) {
+      rankingCompleted = controller;
+      window.setTimeout(() => { if (rankingCompleted === controller) rankingCompleted = undefined; }, 0);
+      if (controller.size !== rankingPageSize) saveRankingSize(controller.size);
+      rankingRetry.textContent = "刷新排名";
+      rankingRetry.hidden = false;
+    }
+    renderHistory(controller.refresh);
+    return true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      const previous = rankingGroups === null ? "" : "当前显示上次结果。";
+      byId("history-page-size").value = String(rankingPageSize);
+      if (error.status === 409) {
+        controller.changingPage = false;
+        rankingGroups = [];
+        rankingPage = 1;
+        rankingSnapshot = undefined;
+        rankingTotal = 0;
+        renderHistory();
+      }
+      const previous = rankingGroups === null || error.status === 409 ? "" : "当前显示上次结果。";
       showRankingStatus(`读取分组倍率排名失败。${previous}${error.message}`, true);
     }
   } finally {
@@ -1344,13 +1412,13 @@ async function readGroupRankings(query, controller) {
       window.clearTimeout(rankingTimer);
       rankingController = undefined;
       rankingRead = undefined;
-      if (rankingGroups === null && watchingGroups()) renderHistory();
+      if ((rankingGroups === null || controller.changingPage) && watchingGroups()) renderHistory();
     }
   }
 }
 
-function loadPageSummary(ids) {
-  if (!watchingGroups() || !workVersions || !ids.length || rankingRead && rankingGroups === null) {
+function loadPageSummary(ids, refresh) {
+  if (!watchingGroups() || !workVersions || !ids.length || rankingController && rankingGroups === null) {
     summaryRequest?.abort();
     summaryRequest = undefined;
     return;
@@ -1365,7 +1433,7 @@ function loadPageSummary(ids) {
   const controller = new AbortController();
   controller.key = key;
   summaryRequest = controller;
-  request(path, undefined, { signal: controller.signal }).then(data => {
+  request(path, undefined, { signal: controller.signal, refresh }).then(data => {
     if (controller.signal.aborted) return;
     summaryKey = key;
     runs = [...workVersions.runs, ...data.runs].sort(compareRunsNewestFirst);
@@ -1380,13 +1448,26 @@ function loadPageSummary(ids) {
   });
 }
 
-function renderHistory() {
+function renderHistory(refresh = false) {
+  // Never synthesize a replacement page from configuration while the server
+  // is resolving membership. Keep mounted rows for scroll/focus restoration.
+  if (rankingController?.changingPage && rankingGroups !== null) return;
+  if (serverRankings && rankingQuery && rankingGroups === null) {
+    historyGroupPage.clear();
+    byId("history-count").textContent = "";
+    byId("history-placeholder").hidden = true;
+    historyList.hidden = byId("history-pagination").hidden = true;
+    return;
+  }
+  if (resumeGroups && watchingGroups()) return;
+  const paged = rankingTotal !== undefined;
   const configuredGroups = new Map();
   const websites = new Map();
   const directory = new Map((rankingGroups ?? []).map((group) => [historyGroupKey(group), { ...group, runs: [] }]));
+  // Configuration and work updates may enrich, but never repopulate, a server page.
   function groupFor(item) {
     const key = historyGroupKey(item);
-    if (!directory.has(key)) {
+    if (!paged && !directory.has(key)) {
       directory.set(key, { ...item, multiplier: null, source: rankingGroups ? "unknown" : undefined, runs: [] });
     }
     return directory.get(key);
@@ -1395,17 +1476,22 @@ function renderHistory() {
   for (const station of stations) {
     websites.set(station.id, stationWebsite(station.official_url));
     for (const group of stationGroups(station)) {
-      const details = groupFor({
+      const details = {
         station_id: station.id, group_id: group.id, station_name: station.name, group_name: group.name,
-      });
+      };
+      groupFor(details);
       configuredGroups.set(historyGroupKey(details), group);
     }
   }
-  for (const archived of workFilter.archived) groupFor(archived).archived = true;
+  for (const archived of workFilter.archived) {
+    const group = groupFor(archived);
+    if (group) group.archived = true;
+  }
   for (const run of runs) directory.get(historyGroupKey(run))?.runs.push(run);
   for (const { run, previousRuns } of pendingGenerations.values()) {
     if (!run) continue;
     const group = groupFor(run);
+    if (!group) continue;
     if (run.status === "submitting") {
       // A poll may see the new run before the POST returns its ID.
       group.runs = [run, ...previousRuns];
@@ -1422,7 +1508,8 @@ function renderHistory() {
   }
 
   // Keep the picker and visible works mounted across polls.
-  const groups = [...directory].filter(([key]) => key === linkedGroupKey || groupDetectionFilter?.has(key) || !configuredGroups.get(key)?.relay_unavailable)
+  const groups = paged ? directory :
+    [...directory].filter(([key]) => key === linkedGroupKey || groupDetectionFilter?.has(key) || !configuredGroups.get(key)?.relay_unavailable)
     .sort(([, left], [, right]) => compareHistoryGroups(left, right));
   historyGroupPage.clear();
   for (const [key, group] of historyGroups) {
@@ -1434,12 +1521,13 @@ function renderHistory() {
   const failed = new Set(workFilter.failed);
   let visibleCount = 0;
   const firstVisible = (rankingPage - 1) * rankingPageSize;
+  if (paged) visibleCount = firstVisible;
   const lastVisible = rankingPage * rankingPageSize;
   for (const [key, details] of groups) {
     const configured = configuredGroups.get(key);
     const inScope = configured || details.archived || details.total !== undefined || (!model && !rankingExcludeFailed.checked);
     const hideFailed = rankingExcludeFailed.checked && failed.has(details.group_id);
-    const eligible = inScope && !hideFailed && (!groupDetectionFilter || groupDetectionFilter.has(key));
+    const eligible = paged || (inScope && !hideFailed && (!groupDetectionFilter || groupDetectionFilter.has(key)));
     if (eligible) historyGroupPage.set(key, Math.floor(visibleCount / rankingPageSize) + 1);
     const visible = eligible && visibleCount >= firstVisible && visibleCount < lastVisible;
     if (eligible) visibleCount++;
@@ -1449,11 +1537,12 @@ function renderHistory() {
     historyGroups.set(key, group);
     group.node.hidden = !visible;
     if (!visible && group.models.hidden && eligible) continue;
-    renderHistoryGroup(group, details, configured, model, websites.get(details.station_id) || "");
+    renderHistoryGroup(group, details, configured, model, websites.get(details.station_id) || "", refresh);
     if (group.node === cursor) cursor = cursor.nextElementSibling;
     else historyList.insertBefore(group.node, cursor);
   }
   renderRankingModelOptions(configuredGroups);
+  if (paged) visibleCount = rankingTotal;
   historyList.hidden = visibleCount === 0;
   const count = byId("history-count");
   if (count.textContent !== String(visibleCount)) count.textContent = String(visibleCount);
@@ -1465,10 +1554,11 @@ function renderHistory() {
   rankingVisibleCount = visibleCount;
   const pageCount = Math.max(1, Math.ceil(visibleCount / rankingPageSize));
   if (rankingPage > pageCount) {
+    if (paged) return void loadGroupRankings({ page: pageCount });
     rankingPage = pageCount;
     return renderHistory();
   }
-  loadPageSummary(visibleGroups);
+  loadPageSummary(visibleGroups, refresh);
   const pagination = byId("history-pagination");
   pagination.hidden = visibleCount === 0;
   byId("history-pagination-count").textContent = visibleCount ? `${(rankingPage - 1) * rankingPageSize + 1}–${Math.min(rankingPage * rankingPageSize, visibleCount)} / 共 ${visibleCount} 条` : "共 0 条";
@@ -1505,15 +1595,16 @@ function renderHistory() {
   detectionView?.render();
 }
 
-function renderHistoryGroup(group, details, configured, model, website) {
+function renderHistoryGroup(group, details, configured, model, website, refresh) {
   renderStationName(group, details.station_name, website);
+  if (details.directory_only) details.total = undefined;
   group.name.textContent = runGroupName(details);
   group.unavailable.hidden = !configured?.relay_unavailable;
   group.unavailable.title = configured?.relay_unavailable ? "远端分组已下架或撤销访问权限，立即更新后可恢复" : "";
   const rankedMultiplier = parseMultiplier(details.multiplier);
   group.multiplier.textContent = rankedMultiplier === null ? "—" : `×${rankingNumberFormat.format(rankedMultiplier)}`;
   group.multiplier.title = rankedMultiplier === null ? "暂无有效样本" : `计算倍率 ${rankedMultiplier}×${details.ranking_cache_rate == null ? "" : ` · 缓存率 ${(details.ranking_cache_rate * 100).toFixed(1)}%`}`;
-  group.ranking.hidden = !details.source && details.declared_multiplier == null;
+  group.ranking.hidden = Boolean(details.directory_only) || (!details.source && details.declared_multiplier == null);
   group.source.textContent = rankedMultiplier === null && details.declared_multiplier != null ? "标称倍率 · 暂无有效样本" : rankedMultiplier === null ? "缺少报价" : `计算倍率 · 80% 基准${details.ranking_cache_rate == null ? "" : ` · 样本缓存率 ${formatRelayPercent(details.ranking_cache_rate)}`}`;
   if (group.declared) group.declared.remove();
   group.declared = element("span", "history-ranking-declared", details.declared_multiplier == null ? "标称倍率 —" : `标称倍率 ×${rankingNumberFormat.format(details.declared_multiplier)}`);
@@ -1571,7 +1662,7 @@ function renderHistoryGroup(group, details, configured, model, website) {
   group.judgment.textContent = latestConclusion || latestWork ? detectionConclusionLabel(latestConclusion) : statusNames[latestAttempt?.status] || "未检测";
   group.judgment.dataset.judgment = latestConclusion || latestWork ? (latestConclusion?.pending ? "pending" : latestConclusion?.judgment || "pending") : "";
   renderLatestGroupWork(group, latestWork);
-  renderGroupExpansion(group);
+  renderGroupExpansion(group, refresh);
 }
 
 // Leave browser connections available for ranking refreshes and live events.
@@ -2169,16 +2260,14 @@ function watchingGroups() {
 
 function pauseWorkbench() {
   resumeGroups = true;
-  detailRequest?.abort();
-  for (const { row } of historyGroups.values()) cancelHistory(row);
+  rankingCompleted = undefined;
+  cancelPageWorks();
   window.clearTimeout(pollTimer);
   window.clearTimeout(eventTimer);
   workbenchEvents?.close();
   workbenchEvents = undefined;
   stateController?.abort();
   stateReadPromise = undefined;
-  summaryRequest?.abort();
-  summaryRequest = undefined;
   if (rankingRead) invalidateGroupRankings();
 }
 
@@ -2215,12 +2304,12 @@ async function loadStateOnce(signal, force) {
   const requestNumber = ++stateRequestNumber;
   try {
     if (!watchingGroups()) {
-      const data = await request("/api/workbench/config", undefined, { signal });
+      const data = await request("/api/workbench/config", undefined, { signal, refresh: force });
       if (signal.aborted) return;
       renderState(data);
     } else {
       watchWorkbench();
-      const data = await request("/api/workbench/changes", undefined, { signal });
+      const data = await request("/api/workbench/changes", undefined, { signal, refresh: force });
       if (signal.aborted || !watchingGroups()) return;
       if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications);
       const previous = workVersions;
@@ -2229,8 +2318,8 @@ async function loadStateOnce(signal, force) {
       const worksChanged = force || data.works !== previous?.works;
       const refresh = configChanged || reviewChanged || worksChanged;
       const [config, filter] = await Promise.all([
-        force || !hasLoaded || configVersion !== data.config ? request("/api/workbench/config", undefined, { signal }) : null,
-        refresh ? request("/api/workbench/filter", undefined, { signal }) : null,
+        force || !hasLoaded || configVersion !== data.config ? request("/api/workbench/config", undefined, { signal, refresh: force }) : null,
+        refresh ? request("/api/workbench/filter", undefined, { signal, refresh: force }) : null,
       ]);
       if (signal.aborted || !watchingGroups()) return;
       if (config) renderState(config);
@@ -2239,7 +2328,7 @@ async function loadStateOnce(signal, force) {
       if (refresh) historyVersion++;
       if (rankingQuery && (force || rankingRound !== requestNumber && previous && (configChanged || reviewChanged && rankingExcludeFailed.checked))) {
         invalidateGroupRankings();
-        void loadGroupRankings();
+        void loadGroupRankings({ refresh: force });
       }
       let submitted = false;
       for (const [groupId, { refreshFrom }] of pendingGenerations) {
@@ -2252,7 +2341,7 @@ async function loadStateOnce(signal, force) {
       pelicanDemands = data.pelican_demands ?? [];
       if (resumeGroups || refresh || submitted || JSON.stringify(previous) !== JSON.stringify(data)) {
         resumeGroups = false;
-        renderHistory();
+        renderHistory(force);
       }
       else if (activeGenerationGroups.size) {
         for (const { row } of historyGroups.values()) {
@@ -2499,32 +2588,26 @@ for (const button of document.querySelectorAll("[data-close]")) {
 rankingPeriod.addEventListener("change", () => void loadGroupRankings());
 rankingModel.addEventListener("change", () => void loadGroupRankings());
 rankingExcludeFailed.addEventListener("change", () => void loadGroupRankings());
-byId("history-page-previous").addEventListener("click", () => {
-  if (rankingPage > 1) {
-    rankingPage--;
-    renderHistory();
-  }
-});
-byId("history-page-next").addEventListener("click", () => {
-  rankingPage = Math.min(rankingPage + 1, Math.ceil(rankingVisibleCount / rankingPageSize));
+function goToRankingPage(page) {
+  if (rankingSnapshot) return void loadGroupRankings({ page });
+  rankingPage = page;
   renderHistory();
-});
-byId("history-page-first").addEventListener("click", () => {
-  rankingPage = 1;
-  renderHistory();
-});
-byId("history-page-last").addEventListener("click", () => {
-  rankingPage = Math.max(1, Math.ceil(rankingVisibleCount / rankingPageSize));
-  renderHistory();
-});
+}
+byId("history-page-previous").addEventListener("click", () => goToRankingPage(Math.max(1, rankingPage - 1)));
+byId("history-page-next").addEventListener("click", () => goToRankingPage(Math.min(rankingPage + 1, Math.ceil(rankingVisibleCount / rankingPageSize))));
+byId("history-page-first").addEventListener("click", () => goToRankingPage(1));
+byId("history-page-last").addEventListener("click", () => goToRankingPage(Math.max(1, Math.ceil(rankingVisibleCount / rankingPageSize))));
 byId("history-page-size").addEventListener("change", (event) => {
   const size = Number(event.currentTarget.value);
   if (!rankingPageSizes.includes(size)) return;
-  rankingPageSize = size;
-  rankingPage = 1;
-  try { localStorage.setItem("relay-page-size:rankings", String(size)); } catch {}
-  renderHistory();
+  if (rankingSnapshot) return void loadGroupRankings({ page: 1, size });
+  saveRankingSize(size);
+  goToRankingPage(1);
 });
+function saveRankingSize(size) {
+  rankingPageSize = size;
+  try { localStorage.setItem("relay-page-size:rankings", String(size)); } catch {}
+}
 byId("history-page-go").addEventListener("click", () => {
   const input = byId("history-page-input");
   const value = Number(input.value);
@@ -2537,8 +2620,7 @@ byId("history-page-go").addEventListener("click", () => {
   }
   error.hidden = true;
   input.setAttribute("aria-invalid", "false");
-  rankingPage = Math.min(value, count);
-  renderHistory();
+  goToRankingPage(Math.min(value, count));
 });
 byId("history-page-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
@@ -2547,8 +2629,7 @@ byId("history-page-input").addEventListener("keydown", (event) => {
   }
 });
 rankingRetry.addEventListener("click", () => {
-  rankingPage = 1;
-  void loadGroupRankings();
+  void loadGroupRankings({ refresh: true });
 });
 for (const id of ["retry", "history-refresh"]) {
   byId(id).addEventListener("click", () => void loadState({ force: true }));

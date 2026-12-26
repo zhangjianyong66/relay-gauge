@@ -79,9 +79,9 @@ func (c *workspaceReadCache) lookup(key workspaceReadKey, refresh bool, now time
 
 func workspaceReadTTL(path string) time.Duration {
 	switch path {
-	case "/api/codex/overview/live", "/api/codex/overview/latency":
+	case "/api/codex/requests", "/api/codex/overview/live", "/api/codex/overview/latency":
 		return 5 * time.Second
-	case "/api/codex/overview/trend", "/api/codex/overview/period", "/api/codex/overview/cache":
+	case "/api/codex/channel-stats", "/api/codex/overview/trend", "/api/codex/overview/period", "/api/codex/overview/cache":
 		return 15 * time.Second
 	}
 	return 0
@@ -111,7 +111,9 @@ func (c *workspaceReadCache) serve(w http.ResponseWriter, r *http.Request, next 
 		return
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
+	if err != nil || query.Has("snapshot") ||
+		path == "/api/codex/requests" && (query.Get("summary") != "1" || query.Has("id")) ||
+		path == "/api/codex/channel-stats" && !query.Has("page") && !query.Has("page_size") && !query.Has("minutes") {
 		next(w, r)
 		return
 	}
