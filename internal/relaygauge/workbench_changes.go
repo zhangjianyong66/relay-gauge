@@ -208,6 +208,8 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 	switch u.Path {
 	case "/api/workbench/changes":
 		single = func(db workbenchReader) (any, error) { return workChanges(ctx, db, revision) }
+	case "/api/workbench/config":
+		single = func(db workbenchReader) (any, error) { return s.workConfig(ctx, db) }
 	case "/api/workbench/summary":
 		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
 	case "/api/workbench/filter":

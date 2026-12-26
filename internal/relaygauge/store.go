@@ -1013,7 +1013,7 @@ func saveSecret(ctx context.Context, tx *sql.Tx, id int64, sealed []byte) error 
 func (s *store) state() (any, error) {
 	state := benchmarkState{Stations: []stationView{}, Runs: []runView{}, Prompt: fixedPrompt}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := s.loadWorkbenchConfig(ctx, tx, &state); err != nil {
+		if err := s.loadWorkbenchConfig(ctx, tx, &state, nil); err != nil {
 			return err
 		}
 		var err error
@@ -1028,37 +1028,97 @@ func (s *store) state() (any, error) {
 	return state, err
 }
 
-func (s *store) loadWorkbenchConfig(ctx context.Context, tx *sql.Tx, state *benchmarkState) error {
-	stations, err := tx.QueryContext(ctx, `SELECT stations.id, stations.name, stations.base_url, stations.model,
-			COALESCE(relay_connections.panel_url, ''), relay_connections.id IS NOT NULL,
-			COALESCE(station_generation_settings.base_url, ''), COALESCE(egress.mode,'direct'),COALESCE(egress_nodes.name,''),
-            egress.current_proxy_node_id IS NOT NULL
-			FROM stations LEFT JOIN relay_connections ON relay_connections.station_id = stations.id
-			LEFT JOIN station_generation_settings ON station_generation_settings.station_id = stations.id
-            LEFT JOIN station_egress_settings egress ON egress.node_id=? AND egress.station_id=stations.id
-            LEFT JOIN proxy_nodes egress_nodes ON egress_nodes.node_id=egress.node_id AND egress_nodes.id=egress.current_proxy_node_id
-			ORDER BY stations.id`, s.nodeID)
+func (s *store) workConfig(ctx context.Context, db workbenchReader) (any, error) {
+	state := benchmarkState{Stations: []stationView{}}
+	var version int64
+	if err := s.loadWorkbenchConfig(ctx, db, &state, &version); err != nil {
+		return nil, err
+	}
+	return map[string]any{"stations": state.Stations, "prompt": fixedPrompt, "config": version}, nil
+}
+
+// One row per station and active group keeps URLs and node settings off group
+// rows. NULL positions sort each station before its groups; a NULL station ID
+// carries the version even for an empty catalog. Legacy state omits that row.
+func (s *store) loadWorkbenchConfig(ctx context.Context, db workbenchReader, state *benchmarkState, version *int64) error {
+	const catalog = `SELECT s.id sid,NULL gid,NULL pos,BINARY s.name,BINARY s.model,
+ s.base_url,c.panel_url,d.base_url,COALESCE(e.mode,'direct'),p.name,e.current_proxy_node_id IS NOT NULL,
+ NULL,NULL,NULL,NULL,NULL
+ FROM stations s LEFT JOIN relay_connections c ON c.station_id=s.id
+ LEFT JOIN station_generation_settings d ON d.station_id=s.id
+ LEFT JOIN station_egress_settings e ON e.node_id=? AND e.station_id=s.id
+ LEFT JOIN proxy_nodes p ON p.node_id=e.node_id AND p.id=e.current_proxy_node_id
+ UNION ALL SELECT g.station_id,g.id,g.position,BINARY g.name,BINARY g.model,
+ NULL,NULL,NULL,NULL,NULL,NULL,
+ g.multiplier,COALESCE(m.models_json,'[]'),d.default_model,b.unavailable,
+ b.unavailable=0 AND b.remote_key_id<>'' AND m.group_id IS NOT NULL AND k.group_id IS NOT NULL
+ FROM stations s JOIN station_groups g ON g.station_id=s.id
+ LEFT JOIN station_group_models m ON m.group_id=g.id AND BINARY s.base_url=BINARY m.base_url
+ LEFT JOIN station_group_generation_settings d ON d.group_id=g.id
+ LEFT JOIN relay_group_bindings b ON b.group_id=g.id
+ LEFT JOIN station_group_secrets k ON k.group_id=g.id WHERE g.active=1`
+	const marker = ` UNION ALL SELECT NULL,config,NULL,'','',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+ FROM workbench_versions WHERE id=1`
+	const order = ` ORDER BY sid,pos,gid`
+	query := catalog + order
+	if version != nil {
+		query = catalog + marker + order
+	}
+	rows, err := db.QueryContext(ctx, query, s.nodeID)
 	if err != nil {
 		return err
 	}
-	defer stations.Close()
-	for stations.Next() {
-		var item stationView
-		var panelURL string
-		if err := stations.Scan(&item.ID, &item.Name, &item.BaseURL, &item.Model, &panelURL, &item.Imported, &item.GenerationBaseURL, &item.EgressMode, &item.EgressNode, &item.UseUpstreamProxy); err != nil {
+	defer rows.Close()
+	var station *stationView
+	var config sql.NullInt64
+	var sid, gid, position sql.NullInt64
+	var name, model string
+	var base, panel, generation, mode, node, defaultModel sql.NullString
+	var proxy, unavailable, routable sql.NullBool
+	var multiplier sql.NullFloat64
+	var modelsJSON sql.RawBytes
+	for rows.Next() {
+		if err := rows.Scan(&sid, &gid, &position, &name, &model,
+			&base, &panel, &generation, &mode, &node, &proxy,
+			&multiplier, &modelsJSON, &defaultModel, &unavailable, &routable); err != nil {
 			return err
 		}
-		item.OfficialURL, _ = relayprotocol.PanelOrigin(panelURL)
-		state.Stations = append(state.Stations, item)
+		switch {
+		case !sid.Valid:
+			config = gid
+		case !gid.Valid:
+			origin, _ := relayprotocol.PanelOrigin(panel.String)
+			state.Stations = append(state.Stations, stationView{
+				ID: sid.Int64, Name: name, Model: model, BaseURL: base.String, GenerationBaseURL: generation.String,
+				OfficialURL: origin, Imported: panel.Valid, UseUpstreamProxy: proxy.Bool, EgressMode: mode.String,
+				EgressNode: node.String, Groups: []groupView{},
+			})
+			station = &state.Stations[len(state.Stations)-1]
+		default:
+			if station == nil || station.ID != sid.Int64 {
+				return errors.New("分组与站点不匹配。")
+			}
+			group := groupView{ID: gid.Int64, Name: name, Model: model, Multiplier: multiplier.Float64,
+				DefaultGenerationModel: defaultModel.String, RelayUnavailable: unavailable.Bool}
+			if err := json.Unmarshal(modelsJSON, &group.Models); err != nil {
+				return fmt.Errorf("分组 %d 的模型列表缓存格式无效：%w", group.ID, err)
+			}
+			group.Models = filterGPTModels(group.Models)
+			group.CodexRoutable = routable.Bool && len(group.Models) > 0
+			if len(station.Groups) == 0 {
+				station.Model = group.Model
+			}
+			station.Groups = append(station.Groups, group)
+		}
 	}
-	if err := stations.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		return err
 	}
-	if err := stations.Close(); err != nil {
-		return err
-	}
-	if err := s.loadStationViews(ctx, tx, state); err != nil {
-		return err
+	if version != nil {
+		if !config.Valid {
+			return sql.ErrNoRows
+		}
+		*version = config.Int64
 	}
 	return nil
 }

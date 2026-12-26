@@ -28,16 +28,6 @@ func (h *benchmarkHandler) getWorkbench(w http.ResponseWriter, r *http.Request) 
 			return workHistory(ctx, tx, u.Query())
 		case "/api/workbench/review":
 			return workReview(ctx, tx, u.Query().Get("id"))
-		case "/api/workbench/config":
-			var version int64
-			if err := tx.QueryRowContext(ctx, "SELECT config FROM workbench_versions WHERE id=1").Scan(&version); err != nil {
-				return nil, err
-			}
-			state := benchmarkState{Stations: []stationView{}}
-			if err := s.loadWorkbenchConfig(ctx, tx, &state); err != nil {
-				return nil, err
-			}
-			return map[string]any{"stations": state.Stations, "prompt": fixedPrompt, "config": version}, nil
 		}
 		return nil, sql.ErrNoRows
 	})

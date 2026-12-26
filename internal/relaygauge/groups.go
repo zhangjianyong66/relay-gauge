@@ -124,54 +124,6 @@ func (s *store) migrateGroups(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func (s *store) loadStationViews(ctx context.Context, tx *sql.Tx, state *benchmarkState) error {
-	stationIndexes := make(map[int64]int, len(state.Stations))
-	for index := range state.Stations {
-		stationIndexes[state.Stations[index].ID] = index
-		state.Stations[index].Groups = []groupView{}
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT station_groups.station_id, station_groups.id,
-		station_groups.name, station_groups.model, station_groups.multiplier, COALESCE(station_group_models.models_json, '[]'),
-		COALESCE(station_group_generation_settings.default_model, ''),
-		COALESCE(relay_group_bindings.unavailable, 0),
-		COALESCE(relay_group_bindings.unavailable = 0 AND relay_group_bindings.remote_key_id <> ''
-			AND station_group_models.group_id IS NOT NULL AND station_group_secrets.group_id IS NOT NULL, 0)
-		FROM stations JOIN station_groups ON stations.id = station_groups.station_id
-		LEFT JOIN station_group_models ON station_groups.id = station_group_models.group_id
-			AND BINARY stations.base_url = BINARY station_group_models.base_url
-		LEFT JOIN station_group_generation_settings ON station_groups.id = station_group_generation_settings.group_id
-		LEFT JOIN relay_group_bindings ON station_groups.id = relay_group_bindings.group_id
-		LEFT JOIN station_group_secrets ON station_groups.id = station_group_secrets.group_id
-		WHERE station_groups.active = 1 ORDER BY station_groups.station_id, station_groups.position, station_groups.id`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var stationID int64
-		var group groupView
-		var modelsJSON []byte
-		if err := rows.Scan(&stationID, &group.ID, &group.Name, &group.Model, &group.Multiplier, &modelsJSON,
-			&group.DefaultGenerationModel, &group.RelayUnavailable, &group.CodexRoutable); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(modelsJSON, &group.Models); err != nil {
-			return fmt.Errorf("分组 %d 的模型列表缓存格式无效：%w", group.ID, err)
-		}
-		group.Models = filterGPTModels(group.Models)
-		group.CodexRoutable = group.CodexRoutable && len(group.Models) > 0
-		index, exists := stationIndexes[stationID]
-		if !exists {
-			continue
-		}
-		if len(state.Stations[index].Groups) == 0 {
-			state.Stations[index].Model = group.Model
-		}
-		state.Stations[index].Groups = append(state.Stations[index].Groups, group)
-	}
-	return rows.Err()
-}
-
 func (s *store) saveStationGroups(input StationInput) (any, error) {
 	if input.ID != nil && *input.ID <= 0 {
 		return nil, validationError("站点编号无效。")

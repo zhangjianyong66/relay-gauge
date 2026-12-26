@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -449,7 +450,7 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		}
 		sample := b.config.meter.Drain()
 		t.Logf("%s: SQL=%d sent=%d received=%d", scene, sample.Total.SQL, sample.Total.Sent, sample.Total.Received)
-		multi := scene == "config" || scene == "works"
+		multi := scene == "works"
 		transaction := multi || fallback
 		if !transaction && sample.Total.SQL != 2 {
 			t.Errorf("%s: expected only session check and one snapshot query, got %d statements", scene, sample.Total.SQL)
@@ -507,5 +508,82 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 				t.Fatalf("%s changed the %s", tc.setting, scene)
 			}
 		}
+	}
+}
+
+func TestWorkbenchConfigMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	type response struct {
+		benchmarkState
+		Config *int64
+	}
+	get := func(path string, status int) response {
+		t.Helper()
+		resp := callWeb(h, httptest.NewRequest(http.MethodGet, path, nil), cookie)
+		if resp.Code != status {
+			t.Fatalf("%s: HTTP %d, want %d", path, resp.Code, status)
+		}
+		var result response
+		if status == http.StatusOK {
+			if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
+	}
+	const path = "/api/workbench/config"
+	empty := get(path, 200)
+	if empty.Config == nil || *empty.Config != 0 || empty.Stations == nil || len(empty.Stations) != 0 || empty.Prompt != fixedPrompt {
+		t.Fatal("empty catalog must still have a version, stations array and prompt")
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO stations(id,name,base_url,model,api_key) VALUES
+ (2,'空站','https://empty.example','gpt-5',''),(1,'导入','https://api.example','old','')`)
+	exec(`INSERT INTO relay_connections(id,station_id,identity_hash,name,provider,panel_url,base_url,account_id)
+ VALUES(1,1,REPEAT('x',32),'演示','newapi','https://panel.example/login','https://api.example','demo')`)
+	exec(`INSERT INTO station_generation_settings VALUES(1,'https://generate.example')`)
+	exec(`INSERT INTO proxy_nodes(id,node_id,name,type,server,port) VALUES('local',?,'本节点','http','proxy.example',80)`, s.nodeID)
+	exec(`INSERT INTO station_egress_settings(node_id,station_id,mode,current_proxy_node_id,blocked,config_version,sequence_no,due_at,fingerprint,snapshot)
+ VALUES(?,1,'fixed','local',0,1,0,0,'','{}'),('other',1,'direct',NULL,0,1,0,0,'','{}')`, s.nodeID)
+	exec(`INSERT INTO station_groups(id,station_id,position,name,model,multiplier,active) VALUES
+ (1,1,2,'撤销','gpt-5',10,1),(3,1,1,'过期','gpt-5',0,1),(2,1,1,'首组','gpt-5.1',0.12345678,1),(4,2,0,'归档','gpt-5',1,0)`)
+	exec(`INSERT INTO station_group_models VALUES (2,'https://api.example','["other","GPT-5.1","gpt-5-image"]'),
+ (3,'https://API.example','["gpt-5"]'),(1,'https://api.example','["gpt-5"]')`)
+	exec(`INSERT INTO station_group_generation_settings VALUES(2,'GPT-5.1')`)
+	exec(`INSERT INTO relay_group_bindings(group_id,connection_id,remote_id,remote_key_id,stable_id,unavailable)
+ VALUES(1,1,'a','a',1,1),(2,1,'b','b',1,0),(3,1,'c','c',1,0)`)
+	exec(`INSERT INTO station_group_secrets VALUES (1,'synthetic'),(2,'synthetic'),(3,'synthetic')`)
+	exec(`UPDATE workbench_versions SET config=42 WHERE id=1`)
+	want := []stationView{
+		{ID: 1, Name: "导入", BaseURL: "https://api.example", Model: "gpt-5.1", Imported: true, OfficialURL: "https://panel.example",
+			GenerationBaseURL: "https://generate.example", UseUpstreamProxy: true, EgressMode: "fixed", EgressNode: "本节点",
+			Groups: []groupView{
+				{ID: 2, Name: "首组", Model: "gpt-5.1", Models: []string{"GPT-5.1"}, DefaultGenerationModel: "GPT-5.1", Multiplier: 0.12345678, CodexRoutable: true},
+				{ID: 3, Name: "过期", Model: "gpt-5", Models: []string{}, Multiplier: 0},
+				{ID: 1, Name: "撤销", Model: "gpt-5", Models: []string{"gpt-5"}, Multiplier: 10, RelayUnavailable: true},
+			}},
+		{ID: 2, Name: "空站", BaseURL: "https://empty.example", Model: "gpt-5", EgressMode: "direct", Groups: []groupView{}},
+	}
+	config := get(path, 200)
+	if config.Config == nil || *config.Config != 42 || !reflect.DeepEqual(config.Stations, want) {
+		t.Fatal("configuration changed station metadata, group order or model eligibility")
+	}
+	exec(`UPDATE station_group_models SET models_json='["other"]' WHERE group_id=2`)
+	want[0].Groups[0].Models = []string{}
+	want[0].Groups[0].CodexRoutable = false
+	if !reflect.DeepEqual(get(path, 200).Stations, want) {
+		t.Fatal("a bound group without a supported model must not be routable")
+	}
+	exec(`DELETE FROM workbench_versions WHERE id=1`)
+	get(path, 503)
+	if legacy := get("/api/state", 200); !reflect.DeepEqual(legacy.Stations, want) {
+		t.Fatal("legacy state must retain the full catalog without a version row")
 	}
 }
