@@ -11,6 +11,34 @@ import (
 	"time"
 )
 
+func TestPelicanPendingWorkPrecisionMySQL(t *testing.T) {
+	entry, db := openRelayTestStore(t)
+	first := robotWork(t, entry, 1, "manual", "success")
+	second := robotWork(t, entry, 1, "manual", "success")
+	for _, scenario := range []struct {
+		name, firstTime, secondTime string
+		want                        int64
+	}{
+		{"second-boundary", "2026-12-21T09:00:00+01:00", "2026-12-21T07:59:59.999999999Z", first},
+		{"nanoseconds", "2026-12-21T08:00:00.100000001Z", "2026-12-21T08:00:00.1Z", first},
+		{"equal-instants", "2026-12-21T08:00:00.1Z", "2026-12-21T03:00:00.100-05:00", second},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if _, err := db.Exec(`UPDATE runs SET created_at=IF(id=?, ?, ?) WHERE id IN (?, ?)`,
+				first, scenario.firstTime, scenario.secondTime, first, second); err != nil {
+				t.Fatal(err)
+			}
+			page, err := entry.notificationFeed(0, 0, "pending")
+			if err != nil || len(page.Items) != 1 {
+				t.Fatalf("expected one pending work, got %d: %v", len(page.Items), err)
+			}
+			if got := page.Items[0].Run.ID; got != scenario.want {
+				t.Fatalf("pending run %d, want %d", got, scenario.want)
+			}
+		})
+	}
+}
+
 func TestPelicanUpgradeHistoryOnlyMySQL(t *testing.T) {
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
