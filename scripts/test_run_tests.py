@@ -846,8 +846,12 @@ def stop(signum, frame):
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN if Path(__file__).with_name("ignore").exists() else stop)
 server = socket.socket(socket.AF_UNIX)
-server.bind(options["--socket"])
+# 入口以 socket 文件出现为就绪事件，监听成功后再原子发布。
+path = Path(options["--socket"])
+pending = path.with_name("pending")
+server.bind(str(pending))
 server.listen()
+pending.rename(path)
 time.sleep(5)
 ''')
         binary.chmod(0o700)
