@@ -127,10 +127,15 @@ func queryCodexPeriod(ctx context.Context, conn *sql.Conn, result codexPeriodRes
 		return codexPeriodResult{}, err
 	}
 	defer tx.Rollback()
-	query := "SELECT MIN(r.started_at), MAX(r.started_at) FROM codex_relay_requests r WHERE " + codexTerminalSQL
+	// Equality on the leading (status, started_at) key lets MySQL seek
+	// both endpoints. A single IN predicate scans the entire terminal index.
+	query := `SELECT MIN(lo),MAX(hi) FROM (
+ SELECT MIN(started_at) lo, MAX(started_at) hi FROM codex_relay_requests WHERE status='success'
+ UNION ALL SELECT MIN(started_at),MAX(started_at) FROM codex_relay_requests WHERE status='error'
+ UNION ALL SELECT MIN(started_at),MAX(started_at) FROM codex_relay_requests WHERE status='disconnected') bounds`
 	args := []any{}
 	if node != "" {
-		query += " AND " + codexNodeScopeSQL
+		query = "SELECT MIN(r.started_at), MAX(r.started_at) FROM codex_relay_requests r WHERE " + codexTerminalSQL + " AND " + codexNodeScopeSQL
 		args = append(args, node)
 	}
 	var first, last sql.NullTime
