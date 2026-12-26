@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 func rankingMigration(t *testing.T, db *sql.DB, script string) {
@@ -222,6 +224,69 @@ func TestGroupRankingsIncrementalMySQL(t *testing.T) {
 	if _, err := s.listGroupRankings(t.Context(), start, "", false); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestGroupRankingsPendingPrefixMySQL(t *testing.T) {
+	s, db := rankingBackfillFixture(t, 2)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("UPDATE group_ranking_meta SET serving=1")
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.newPool(true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := pool.PingContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Now().UTC().Truncate(time.Hour).Add(-7*24*time.Hour + 10*time.Minute)
+	read := func(stage string, want error, budget int64) int64 {
+		t.Helper()
+		config.meter.Drain()
+		_, err := queryGroupRankings(t.Context(), pool, since, "", false, true)
+		cost := config.meter.Drain().Total
+		t.Logf("%s: SQL=%d sent=%d received=%d", stage, cost.SQL, cost.Sent, cost.Received)
+		if !errors.Is(err, want) || cost.SQL == 0 || cost.SQL > budget || cost.Failed != 0 {
+			t.Fatalf("%s: SQL=%d (budget %d), error=%v", stage, cost.SQL, budget, err)
+		}
+		return cost.Received
+	}
+	// Three transaction statements, catalog and metadata. A normal window
+	// also reads models, hours, the first partial hour and pending changes.
+	empty := read("empty", nil, 9)
+	exec(`INSERT INTO group_ranking_dirty(request_id)
+	 WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<501)
+	 SELECT CONCAT('missing-',i) FROM n`)
+	if n := read("distinct", errRankingPending, 5); n <= 0 || n > empty {
+		t.Fatalf("backlog probe received %d bytes, empty queue read %d", n, empty)
+	}
+	want, err := queryGroupRankings(t.Context(), db, since, "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.listGroupRankings(t.Context(), since, "", false)
+	if err != nil || !sameRankings(want, got) {
+		t.Fatalf("backlog fallback differs from detail: %v", err)
+	}
+
+	// 501 events but only 500 IDs. A marker outside the queue takes us
+	// over the limit; with one fewer distinct ID it must be applied instead.
+	exec("UPDATE group_ranking_dirty SET request_id='missing-1' WHERE request_id='missing-501'")
+	read("duplicate", nil, 9)
+	// A duplicate in the probe must not hide a distinct ID beyond it.
+	exec("INSERT INTO group_ranking_dirty(request_id) VALUES ('missing-tail')")
+	read("distinct after prefix", errRankingPending, 9)
+	exec("DELETE FROM group_ranking_dirty WHERE request_id='missing-tail'")
+	exec("UPDATE codex_relay_requests SET status='error' WHERE id='fill-1'")
+	read("extra marker", errRankingPending, 9)
+	exec("UPDATE group_ranking_dirty SET request_id='missing-1' WHERE request_id='missing-500'")
+	compareRanking(t, db, since, "", false)
 }
 
 func TestGroupRankingsLongContextRounding(t *testing.T) {

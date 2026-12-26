@@ -47,9 +47,16 @@ func loadRankingSummary(ctx context.Context, tx *sql.Tx, groups, catalog []group
 	return loadRankingSummaryFiltered(ctx, tx, groups, catalog, models, since, time.Time{}, model, passed, passedOnly, false, shadow)
 }
 
+// Limit events before deduplication so even a queue of repeated IDs has a
+// bounded probe. Only a distinct full prefix proves overflow; otherwise the
+// usual overlay still checks the entire queue together with all six markers.
+var rankingReadySQL = fmt.Sprintf(`SELECT enabled AND (serving OR ?) AND ready AND version=2 AND price_epoch=built_epoch
+ AND (SELECT COUNT(DISTINCT request_id) <= %d FROM (`+rankingEventSQL+` ORDER BY seq LIMIT %d) q) AS ok
+ FROM group_ranking_meta WHERE id=1`, rankingBatchSize, rankingBatchSize+1)
+
 func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog []groupRanking, models map[string]struct{}, since, to time.Time, model string, judged []detectionTarget, passedOnly, excludeFailed, shadow bool) error {
 	var ready bool
-	if err := tx.QueryRowContext(ctx, "SELECT enabled AND (serving OR ?) AND ready AND version=2 AND price_epoch=built_epoch FROM group_ranking_meta WHERE id=1", shadow).Scan(&ready); err != nil {
+	if err := tx.QueryRowContext(ctx, rankingReadySQL, shadow).Scan(&ready); err != nil {
 		return err
 	}
 	if !ready {

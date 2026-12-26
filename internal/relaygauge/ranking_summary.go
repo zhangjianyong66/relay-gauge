@@ -118,14 +118,16 @@ func (a *rankStats) apply(g *groupRanking) error {
 }
 
 // Both the worker and read-side overlay derive contributions from the same snapshot.
-const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id, COALESCE(rs.station_id,d.station_id),COALESCE(r.model,''),
- COALESCE(r.status,''),` + codexRequestDuration + `,` + codexRequestFirstByte + `,
+const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id,
+ COALESCE(rs.station_id,d.station_id) AS station_id, COALESCE(r.model,'') AS model, COALESCE(r.status,'') AS status,
+ ` + codexRequestDuration + ` AS duration_us, ` + codexRequestFirstByte + ` AS first_byte_us,
  d.input_tokens,d.output_tokens,d.cached_tokens,u.input_status,u.cached_status,
  fees.standard_amount,fees.currency,
- COALESCE(fees.price_version,''), COALESCE(fees.input_price_per_million,''),COALESCE(fees.output_price_per_million,''),
- COALESCE(fees.long_context,0),COALESCE(fees.long_context_threshold,0),COALESCE(fees.long_context_input_multiplier,''),
- COALESCE(fees.long_context_output_multiplier,''),ce.basis,
- ` + channelRowSQL + `
+ COALESCE(fees.price_version,'') AS price_version, COALESCE(fees.input_price_per_million,'') AS input_price,
+ COALESCE(fees.output_price_per_million,'') AS output_price, COALESCE(fees.long_context,0) AS long_ctx,
+ COALESCE(fees.long_context_threshold,0) AS threshold, COALESCE(fees.long_context_input_multiplier,'') AS input_mult,
+ COALESCE(fees.long_context_output_multiplier,'') AS output_mult, ce.basis,
+ ` + channelRowSQL + ` AS stamp
  FROM (`
 const rankingChangesJoins = `) q
  LEFT JOIN group_ranking_facts f ON f.request_id=q.request_id
