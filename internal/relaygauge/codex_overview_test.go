@@ -591,8 +591,149 @@ func TestCodexPeriodSnapshotMySQL(t *testing.T) {
 	if err != nil || len(month.Trend) != 2 || month.Trend[0].Requests != 6 || month.Trend[1].Requests != 0 {
 		t.Fatalf("month boundaries: %+v, %v", month.Trend, err)
 	}
-	items, err := a.codexPeriodRequestsPage(t.Context(), a.nodeID, "bucket", period.From.Format(time.RFC3339Nano), period.To.Format(time.RFC3339Nano), "official_price_missing", 1, 10, 0, now)
+	items, err := a.codexPeriodRequestsPage(t.Context(), a.nodeID, "bucket", period.From.Format(time.RFC3339Nano), period.To.Format(time.RFC3339Nano), "official_price_missing", "", 1, 10, 0, now)
 	if err != nil || items.Total != 3 || len(items.Requests) != 3 {
 		t.Fatalf("current-node coverage drilldown: %d, %v", items.Total, err)
+	}
+}
+
+type periodDrillStats struct {
+	From, To string
+	Reasons  []struct {
+		Code, Snapshot string
+		Requests       int
+	} `json:"estimate_reasons"`
+	Trend []struct {
+		From, To, Snapshot string
+		Requests           int
+	}
+}
+
+func TestCodexPeriodDrillSnapshotMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	at := time.Date(2026, 12, 14, 16, 0, 0, 123456000, time.UTC)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_name,started_at,status) VALUES
+		('a','m','g',?,'success'),('z','m','g',?,'success'),('b','m','g',?,'running')`, at, at, at); err != nil {
+		t.Fatal(err)
+	}
+	get := historyReader(t, s)
+	const overview = "/api/codex/overview/period?period=all"
+	const drill = "/api/codex/overview/period/requests?"
+	var stats periodDrillStats
+	get(overview, false, 200, &stats)
+	if len(stats.Trend) != 1 || stats.Trend[0].Snapshot == "" {
+		t.Fatal("missing trend snapshot")
+	}
+	bucket := stats.Trend[0]
+	q := url.Values{"period": {"bucket"}, "from": {bucket.From}, "to": {bucket.To}, "snapshot": {bucket.Snapshot}, "page_size": {"1"}}
+	get(drill+q.Encode()+"&snapshot=extra", false, 400, nil)
+	q.Set("snapshot", "invalid")
+	get(drill+q.Encode(), false, 400, nil)
+	q.Set("snapshot", bucket.Snapshot)
+	q.Set("to", at.Add(time.Second).Format(time.RFC3339Nano))
+	get(drill+q.Encode(), false, 409, nil)
+	q.Set("to", bucket.To)
+	var page struct {
+		Snapshot string
+		Total    int
+		Requests []codexRelayRequestView
+	}
+	get(drill+q.Encode(), false, 200, &page)
+	if page.Total != 2 || len(page.Requests) != 1 || page.Requests[0].ID != "z" || page.Snapshot != bucket.Snapshot {
+		t.Fatal("first page does not match the selected bucket")
+	}
+	q.Set("page", "2")
+	get(drill+q.Encode(), false, 200, &page)
+	if len(page.Requests) != 1 || page.Requests[0].ID != "a" {
+		t.Fatal("wrong second page for tied start times")
+	}
+	// Same total, timestamps, status, tokens and max ID; only page two changed.
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET status=IF(id='a','running','success') WHERE id IN ('a','b')`); err != nil {
+		t.Fatal(err)
+	}
+	var conflict struct{ Code string }
+	get(drill+q.Encode(), false, 409, &conflict)
+	if conflict.Code != "history_changed" {
+		t.Fatal("missing history conflict code")
+	}
+}
+
+func TestCodexPeriodReasonSnapshotMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	at := time.Date(2026, 12, 14, 16, 0, 0, 123456000, time.UTC)
+	codexOverviewFixture(t, a, "free", at, at, "success", nil)
+	codexOverviewFixture(t, a, "priced", at, at, "success", nil)
+	codexOverviewFixture(t, a, "later", at.Add(time.Minute), at.Add(time.Minute), "success", nil)
+	if _, err := db.Exec(`INSERT INTO codex_relay_request_costs(request_id,currency,estimate_amount)
+		VALUES ('free','CNY','0'),('priced','USD','1') ON DUPLICATE KEY UPDATE currency=VALUES(currency),estimate_amount=VALUES(estimate_amount)`); err != nil {
+		t.Fatal(err)
+	}
+	get := historyReader(t, a)
+	const overview = "/api/codex/overview/period?period=all&scope=current"
+	const drill = "/api/codex/overview/period/requests?"
+	var stats periodDrillStats
+	get(overview, false, 200, &stats)
+	if len(stats.Reasons) != 4 || stats.Reasons[0].Code != "usage_missing" || stats.Reasons[0].Snapshot == "" || len(stats.Trend) != 2 {
+		t.Fatal("missing coverage snapshot")
+	}
+	q := url.Values{"period": {"bucket"}, "scope": {"current"}, "from": {stats.From}, "to": {stats.To}, "reason": {"usage_missing"}, "snapshot": {stats.Reasons[0].Snapshot}}
+	codexOverviewFixture(t, b, "other", at, at, "success", nil)
+	var page codexRequestListResult
+	get(drill+q.Encode(), false, 200, &page)
+	if page.Total != 3 || len(page.Requests) != 3 {
+		t.Fatal("coverage must span both currencies and buckets on the selected node")
+	}
+	q.Set("reason", "group_quote_missing")
+	get(drill+q.Encode(), false, 409, nil)
+	q.Set("reason", "usage_missing")
+	bucket := stats.Trend[0]
+	first := drill + url.Values{"period": {"bucket"}, "scope": {"current"}, "from": {bucket.From}, "to": {bucket.To}, "snapshot": {bucket.Snapshot}}.Encode()
+	get(first, false, 200, nil)
+	if _, err := db.Exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES('priced','{"version":2,"amount":"0.0123"}',UTC_TIMESTAMP(6))`); err != nil {
+		t.Fatal(err)
+	}
+	get(drill+q.Encode(), false, 409, nil)
+	get(first, false, 409, nil)
+	q.Del("snapshot") // Legacy callers may still read a standalone page.
+	get(drill+q.Encode(), false, 200, nil)
+}
+
+func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	at := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	codexOverviewFixture(t, s, "first", at, at, "success", nil)
+	codexOverviewFixture(t, s, "pending", at.Add(time.Minute), time.Time{}, "running", nil)
+	codexOverviewFixture(t, s, "last", at.Add(2*time.Minute), at.Add(2*time.Minute), "error", nil)
+	if _, err := db.Exec(`UPDATE codex_relay_request_details SET input_tokens=1, output_tokens=2 WHERE request_id='pending'`); err != nil {
+		t.Fatal(err)
+	}
+	get := historyReader(t, s)
+	const overview = "/api/codex/overview/period?period=all"
+	var stats periodDrillStats
+	get(overview, false, 200, &stats)
+	if len(stats.Trend) != 3 || stats.Trend[1].Requests != 0 || len(stats.Reasons) != 4 || stats.Reasons[0].Code != "usage_missing" || stats.Reasons[0].Requests != 2 {
+		t.Fatal("expected an empty middle bucket and two missing usages")
+	}
+	drill := func(from, to, reason, snapshot string) string {
+		return "/api/codex/overview/period/requests?" + url.Values{"period": {"bucket"}, "from": {from}, "to": {to}, "reason": {reason}, "snapshot": {snapshot}}.Encode()
+	}
+	middle := stats.Trend[1]
+	empty := drill(middle.From, middle.To, "", middle.Snapshot)
+	coverage := drill(stats.From, stats.To, "usage_missing", stats.Reasons[0].Snapshot)
+	get(empty, false, 200, nil)
+	get(coverage, false, 200, nil)
+	get(drill(stats.From, stats.To, "cache_usage_invalid", stats.Reasons[3].Snapshot), false, 200, nil)
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET status='disconnected' WHERE id='pending'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO codex_relay_interruptions(request_id) VALUES ('pending')`); err != nil {
+		t.Fatal(err)
+	}
+	get(empty, false, 409, nil)
+	// Same missing-usage rows, but their displayed share changed from 2/2 to 2/3.
+	get(coverage, false, 409, nil)
+	get(overview, true, 200, &stats)
+	if stats.Trend[1].Requests != 1 || stats.Reasons[0].Requests != 2 {
+		t.Fatal("refresh must include the recovered request at its original start time")
 	}
 }

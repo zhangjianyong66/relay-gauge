@@ -158,6 +158,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
   let overviewResponse;
   let minuteResponse = { requests: [] };
   let periodStats = {};
+  let periodRequests = { requests: [], total: 0 };
   let cacheResponse = { as_of: "2026-12-11T06:26:27.123456Z", from: "2026-12-11T06:11:27.123456Z",
     summary: emptyCacheMetrics(), trend: [], combinations: [], total: 0, page: 1, page_size: 3,
     models: [], stations: [], groups: [] };
@@ -260,7 +261,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
             ...periodStats,
           };
         }),
-        "/api/codex/overview/period/requests": { requests: [], total: 0 },
+        "/api/codex/overview/period/requests": periodRequests,
         "/api/codex/overview/minute": minuteResponse,
         "/api/codex/requests": response instanceof Error ? response : (() => {
           const rows = response.filter((item) => !url.searchParams.has("status") || item.status === "error");
@@ -306,6 +307,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     eventSources,
     get cacheReads() { return cacheReads; },
     setPeriod(data) { periodStats = data; },
+    setPeriodRequests(data) { periodRequests = data; },
     setCache(data) { cacheResponse = data; },
     setCacheRequests(data) { cacheRequestResponse = data; },
     timers,
@@ -1902,23 +1904,89 @@ test("visible overview reads each summary once per round and loads analyses only
   assert.deepEqual(paths().slice(count), [...round, ...round]);
 });
 
-test("period drilldown pins the displayed bounds and reports changed counts", async () => {
+test("period pages keep the selected bucket snapshot across polling and reload the dashboard on conflict", async () => {
+  const page = fixture();
+  const from = "2026-12-11T03:00:00Z", to = "2026-12-11T03:01:00.123456Z";
+  const stats = snapshot => ({ from, to, requests: { total: 11, success: 0, error: 11, disconnected: 0, interrupted: 0, running: 0 },
+    trend: [{ from, to, requests: 11, snapshot }] });
+  page.setPeriod(stats("original"));
+  page.setPeriodRequests({ snapshot: "original", total: 11, requests: Array.from({ length: 10 }, (_, n) => ({ ...knownFailure, id: `row-${n}` })) });
+  page.showPage("overview");
+  await settle();
+  page.overview.querySelector(".relay-period-bar").click();
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("snapshot"), "original");
+  assert.match(text(page.dialog), /gpt-5/);
+  page.setPeriod(stats("newer"));
+  page.runTimer();
+  await settle();
+  page.setPeriodRequests(Object.assign(new Error("历史数据已变化"), { status: 409, code: "history_changed" }));
+  click(page.dialog, "下一页");
+  const next = page.requested.at(-1).url.searchParams;
+  assert.deepEqual([next.get("snapshot"), next.get("to"), next.get("page")], ["original", to, "2"]);
+  await settle();
+  assert.match(text(page.dialog), /记录已变化/);
+  assert.doesNotMatch(text(page.dialog), /gpt-5|下一页|重试/);
+  assert.equal(page.requested.at(-1).url.pathname, "/api/codex/overview/period");
+  assert.equal(page.requested.at(-1).refresh, true);
+});
+
+test("late period conflict cannot replace a different dialog before the queued close event", async () => {
+  const page = fixture();
+  const from = "2026-12-11T03:00:00Z", to = liveOverview.as_of;
+  page.setPeriod({ from, to, requests: { total: 1, success: 1, error: 0, disconnected: 0, interrupted: 0, running: 0 },
+    trend: [{ from, to, requests: 1, snapshot: "old" }] });
+  let reject;
+  page.setPeriodRequests(() => new Promise((_, fail) => { reject = fail; }));
+  page.showPage("overview");
+  await settle();
+  page.overview.querySelector(".relay-period-bar").click();
+  // Native dialog.close() clears open synchronously but queues the close event.
+  page.dialog.open = false;
+  await openMetricAnalysis(page, "RPM");
+  page.dialog.dispatchEvent(new Event("close"));
+  const before = text(page.dialog);
+  const reads = page.reads;
+  reject(Object.assign(new Error("历史数据已变化"), { status: 409 }));
+  await settle();
+  assert.equal(page.reads, reads);
+  assert.equal(text(page.dialog), before);
+});
+
+test("period drilldown pins bounds and rejects changed totals or same-size replacement pages", async () => {
   const page = fixture();
   const from = "2026-12-10T16:00:00Z", to = liveOverview.as_of;
   page.setPeriod({ from, to, requests: { total: 1, success: 1, error: 0, disconnected: 0, interrupted: 0, running: 0 },
-    estimate_reasons: [{ code: "usage_missing", requests: 1, ratio: 1 }], trend: [{ from, to, requests: 1 }] });
+    estimate_reasons: [{ code: "usage_missing", requests: 1, ratio: 1, snapshot: "coverage" }], trend: [{ from, to, requests: 1, snapshot: "trend" }] });
   page.showPage("overview");
   await settle();
   assert.match(text(page.overview), /时段更新/);
   for (const [selector, reason] of [["relay-period-reason", "usage_missing"], ["relay-period-bar", null]]) {
+    page.setPeriodRequests(reason ? { requests: [], total: 0, snapshot: "coverage" } :
+      { requests: [knownFailure], total: 1, snapshot: "other" });
     nodes(page.overview).find(node => node.classList?.contains(selector)).click();
-    await settle();
     const { pathname, searchParams } = page.requested.at(-1).url;
     assert.equal(pathname, "/api/codex/overview/period/requests");
+    await settle();
+    assert.equal(searchParams.get("snapshot"), reason ? "coverage" : "trend");
     assert.deepEqual(["scope", "period", "from", "to", "reason"].map(key => searchParams.get(key)), ["all", "bucket", from, to, reason]);
     assert.match(text(page.dialog), /记录已变化/);
+    assert.doesNotMatch(text(page.dialog), /gpt-5|查看详情/);
     click(page.dialog, "关闭");
   }
+});
+
+test("period drilldown does not request unpinned detail from an older server", async () => {
+  const page = fixture();
+  const from = "2026-12-11T03:00:00Z", to = liveOverview.as_of;
+  page.setPeriod({ from, to, requests: { total: 1, success: 1, error: 0, disconnected: 0, interrupted: 0, running: 0 },
+    trend: [{ from, to, requests: 1 }] });
+  page.showPage("overview");
+  await settle();
+  page.overview.querySelector(".relay-period-bar").click();
+  await settle();
+  assert.ok(!page.requested.some(read => read.url.pathname.endsWith("/period/requests")));
+  assert.match(text(page.dialog), /快照.*升级/);
 });
 
 test("request summaries pin pages, reject late results and fetch details only on demand", async () => {

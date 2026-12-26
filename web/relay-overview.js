@@ -1378,17 +1378,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     }
   }
 
-  function periodParams({ from, to, reason = "" } = {}) {
-    const params = new URLSearchParams({ scope: periodScope, period: from && to ? "bucket" : period, page: "1", page_size: "10" });
-    if (from && to) { params.set("from", from); params.set("to", to); }
-    else if (period === "custom") {
-      params.set("from", `${customFrom.value}:00+08:00`);
-      params.set("to", `${customTo.value}:00+08:00`);
-    }
-    if (reason) params.set("reason", reason);
-    return params;
-  }
-
   function renderPeriodDashboard(data) {
     const estimateHeading = element("div", "relay-overview-heading");
     estimateHeading.append(element("h3", "", "估算费用"));
@@ -1413,8 +1402,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       cache_usage_invalid: "缓存用量异常",
     };
     for (const item of data.estimate_reasons ?? []) {
-      const action = button(`${reasonLabels[item.code] || item.code} · ${countFormat.format(item.requests)} 笔 · ${formatRelayPercent(item.ratio)}`, async () => {
-        await openPeriodRequests({ reason: item.code, from: data.from, to: data.to, expected: item.requests });
+      const action = button(`${reasonLabels[item.code] || item.code} · ${countFormat.format(item.requests)} 笔 · ${formatRelayPercent(item.ratio)}`, () => {
+        openPeriodRequests(data, item);
       }, "quiet");
       action.classList.add("relay-period-reason");
       action.disabled = item.requests === 0;
@@ -1436,7 +1425,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       buttonNode.setAttribute("aria-label", `${label}，${countFormat.format(point.requests)} 笔请求`);
       buttonNode.title = `${label} · ${countFormat.format(point.requests)} 笔`;
       buttonNode.append(element("span", "relay-period-bar-value", countFormat.format(point.requests)));
-      buttonNode.addEventListener("click", () => void openPeriodRequests({ from: point.from, to: point.to, expected: point.requests }));
+      buttonNode.addEventListener("click", () => openPeriodRequests(point));
       graph.append(buttonNode);
     }
     const hasTrendData = points.some(point => point.requests > 0);
@@ -1451,33 +1440,55 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     periodTrendContent.append(guide);
   }
 
-  async function openPeriodRequests({ from, to, expected, reason = "" } = {}) {
+  function openPeriodRequests(range, selection = range) {
+    const { from, to } = range;
+    const { requests: expected, snapshot, code: reason } = selection;
     periodView?.read?.abort();
-    const params = periodParams({ from, to, reason });
-    periodView = { params, expected, pageNumber: 1, pageSize: 10, total: 0, records: null, buttons: new Map(), reason, trigger: document.activeElement };
+    if (!snapshot) {
+      periodView = null;
+      displayDetails("时段请求明细", [note("缺少时段快照，请刷新页面或升级服务节点。", true)], [], "period-requests");
+      return;
+    }
+    const params = new URLSearchParams({ scope: periodScope, period: "bucket", from, to, snapshot });
+    if (reason) params.set("reason", reason);
+    periodView = { params, expected, pageNumber: 1, pageSize: 10, buttons: new Map(), trigger: document.activeElement };
     dialog.dataset.view = "period-requests";
     dialogTitle.textContent = reason ? "费用原因请求明细" : "趋势请求明细";
     void readPeriodRequests(periodView);
+  }
+
+  function periodChanged() {
+    dialogBody.replaceChildren(note("记录已变化，正在刷新时段统计。请关闭后重新选择。", true));
+    periodRead?.abort();
+    periodRead = undefined;
+    clearPeriodDisplay();
+    void refreshPeriod(true);
   }
 
   async function readPeriodRequests(view) {
     view.read?.abort();
     const read = new AbortController();
     view.read = read;
+    const current = () => periodView === view && view.read === read && !read.signal.aborted &&
+      currentPage === "overview" && dialog.open && dialog.dataset.view === "period-requests";
     const params = new URLSearchParams(view.params);
     params.set("page", String(view.pageNumber));
     params.set("page_size", String(view.pageSize));
+    view.records = null;
+    view.buttons.clear();
     dialogBody.replaceChildren(note("正在读取请求明细…"));
     if (!dialog.open) dialog.showModal();
     try {
       const data = await request(`/api/codex/overview/period/requests?${params}`, undefined, { signal: read.signal });
-      if (view.read !== read || read.signal.aborted || periodView !== view) return;
+      if (!current()) return;
       if (!Array.isArray(data.requests) || !validCount(data.total)) throw new Error("时段请求明细无法识别。");
+      if (!data.snapshot || data.snapshot !== params.get("snapshot") || data.total !== view.expected) return periodChanged();
       view.records = data.requests;
       view.total = data.total;
       renderPeriodRequests(view);
     } catch (error) {
-      if (view.read !== read || read.signal.aborted || periodView !== view) return;
+      if (!current()) return;
+      if (error.status === 409) return periodChanged();
       dialogBody.replaceChildren(note(`读取请求明细失败。 ${error.message || error}`, true), button("重试", () => void readPeriodRequests(view)));
     }
   }
@@ -1485,7 +1496,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   function renderPeriodRequests(view) {
     dialog.dataset.view = "period-requests";
     const parts = [];
-    if (view.total !== view.expected) parts.push(note(`时段统计为 ${view.expected} 笔，当前明细共 ${view.total} 笔。记录已变化，请刷新时段统计。`, true));
     const labels = ["开始时间", "模型", "请求时线路", "状态", "Token", "操作"];
     if (view.records.length) {
       const { wrap, body } = table(labels, "时段请求明细");

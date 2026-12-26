@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"math/big"
@@ -33,12 +34,14 @@ type codexPeriodEstimate struct {
 }
 
 type codexPeriodReason struct {
+	Snapshot string  `json:"snapshot"`
 	Code     string  `json:"code"`
 	Requests int64   `json:"requests"`
 	Ratio    float64 `json:"ratio"`
 }
 
 type codexPeriodTrendBucket struct {
+	Snapshot string    `json:"snapshot"`
 	From     time.Time `json:"from"`
 	To       time.Time `json:"to"`
 	Requests int64     `json:"requests"`
@@ -263,13 +266,47 @@ func readCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexP
 	}
 	where, args := codexPeriodWhere(*result, node)
 	args = append([]any{first.UTC(), width}, args...)
-	return aggregateCodexPeriod(ctx, db, result, bucket, where, args)
+	return aggregateCodexPeriod(ctx, db, result, node, bucket, where, args)
+}
+
+const periodJoins = ` FROM codex_relay_requests r` + codexRequestDetailsJoin + codexInterruptionJoin + historyCostsSQL +
+	` LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id`
+
+// Like channelRowSQL, but also bind the inputs to token totals and coverage
+// predicates. One digest per group covers all overlapping reasons, including
+// their common denominator, without four additional conditional checksums.
+const periodRowSQL = `UNHEX(SHA2(JSON_ARRAY(r.id,r.started_at,` + codexRequestStatus + `,
+    fees.currency,` + historyAmountSQL + `,fees.estimate_reason,fees.price_version,ce.calculated_at,
+    fees.input_price_per_million,fees.output_price_per_million,fees.group_multiplier,
+    d.input_tokens,d.output_tokens,d.total_tokens,d.cached_tokens,request_usage.input_status,request_usage.cached_status),256))`
+
+// XOR composes across currency and exceptional-amount groups without fetching
+// IDs or issuing another query. The drill checks the entire set before LIMIT.
+type periodDigest [sha256.Size]byte
+
+func (d *periodDigest) Scan(src any) error {
+	stamp, ok := src.([]byte)
+	if !ok || len(stamp) != sha256.Size {
+		return errors.New("时段快照无效。")
+	}
+	*d = periodDigest(stamp)
+	return nil
+}
+
+func (d *periodDigest) merge(part periodDigest) {
+	for i, b := range part {
+		d[i] ^= b
+	}
+}
+
+func (d periodDigest) snapshot(node string, from, to time.Time, reason string, total int64) string {
+	return historySnapshot(to, "period", node, from.UTC(), to.UTC(), reason, total, d[:])
 }
 
 // Reduce one statement snapshot by bucket and currency. Amounts are persisted
 // as text with up to 30 fractional digits. Reserve 20 integer digits for SUM's
 // growth; keep exceptional values separate rather than rounding or saturating.
-func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexPeriodResult, bucket, where string, args []any) error {
+func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexPeriodResult, node, bucket, where string, args []any) error {
 	var flags, counts string
 	for _, reason := range periodReasons {
 		flags += ", (" + reason.predicate + ") AS " + reason.code
@@ -278,15 +315,11 @@ func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *c
 	query := `WITH facts AS (
         SELECT ` + bucket + ` AS slot, ` + codexRequestStatus + ` AS state,
           d.input_tokens, d.output_tokens, d.total_tokens, CAST(COALESCE(fees.currency,'') AS BINARY) AS currency,
-          COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(ce.basis,'$.amount')),'null'),fees.estimate_amount) AS amount` + flags + `
-        FROM codex_relay_requests r` + codexRequestDetailsJoin + codexInterruptionJoin + `
-        LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id
-        LEFT JOIN codex_cache_estimates ce ON ce.request_id=r.id
-        LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id` + where + `
+          ` + historyAmountSQL + ` AS amount, ` + periodRowSQL + ` AS stamp` + flags + periodJoins + where + `
     ), priced AS (
         SELECT facts.*, IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,CAST(amount AS BINARY)) AS exceptional
         FROM facts
-    ) SELECT slot,currency,exceptional,COUNT(amount),
+    ) SELECT slot,currency,exceptional,BIT_XOR(stamp),COUNT(amount),
         SUM(IF(exceptional IS NULL,CAST(amount AS DECIMAL(65,30)),NULL)),
         COUNT(*),SUM(state='success'),SUM(state='error'),SUM(state='disconnected'),SUM(state='interrupted'),
         SUM(IF(input_tokens>=0,input_tokens,0)),COUNT(IF(input_tokens>=0,1,NULL)),
@@ -302,13 +335,16 @@ func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *c
 	sums := make([]big.Int, len(tokens))
 	amounts := map[string]*big.Rat{}
 	samples := map[string]int64{}
+	buckets := make([]periodDigest, len(result.Trend))
+	var coverage periodDigest
 	for rows.Next() {
 		var index int
 		var currency string
 		var exceptional, amount sql.NullString
 		var estimated int64
 		var n codexRequestSummary
-		dest := []any{&index, &currency, &exceptional, &estimated, &amount, &n.Total, &n.Success, &n.Error, &n.Disconnected, &n.Interrupted}
+		var stamp periodDigest
+		dest := []any{&index, &currency, &exceptional, &stamp, &estimated, &amount, &n.Total, &n.Success, &n.Error, &n.Disconnected, &n.Interrupted}
 		var parts [3]string
 		var known [3]int64
 		for i := range tokens {
@@ -324,6 +360,7 @@ func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *c
 		if index < 0 || index >= len(result.Trend) {
 			return errors.New("请求趋势与时段范围不一致。")
 		}
+		buckets[index].merge(stamp)
 		result.Trend[index].Requests += n.Total
 		result.Requests.Total += n.Total
 		result.Requests.Success += n.Success
@@ -365,6 +402,11 @@ func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *c
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	for i, digest := range buckets {
+		coverage.merge(digest)
+		point := &result.Trend[i]
+		point.Snapshot = digest.snapshot(node, point.From, point.To, "", point.Requests)
+	}
 	for i, t := range tokens {
 		if t.KnownCount > 0 {
 			value := sums[i].String()
@@ -374,6 +416,7 @@ func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *c
 	if result.Requests.Total > 0 {
 		for i := range result.Reasons {
 			reason := &result.Reasons[i]
+			reason.Snapshot = coverage.snapshot(node, *result.From, *result.To, reason.Code, reason.Requests)
 			reason.Ratio = float64(reason.Requests) / float64(result.Requests.Total)
 		}
 	}
@@ -445,7 +488,7 @@ func periodBucketNext(value time.Time, unit string, step int) time.Time {
 	}
 }
 
-func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from, to, reason string, page, pageSize, offset int, now time.Time) (codexRequestListResult, error) {
+func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from, to, reason, snapshot string, page, pageSize, offset int, now time.Time) (codexRequestListResult, error) {
 	var bounds codexPeriodResult
 	var err error
 	if period == "bucket" {
@@ -453,6 +496,15 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 		end, endErr := time.Parse(time.RFC3339Nano, to)
 		if startErr != nil || endErr != nil || !end.After(start) {
 			return codexRequestListResult{}, errors.New("请求明细时间桶无效。")
+		}
+		if snapshot != "" {
+			boundary, err := historyBoundary(snapshot)
+			if err != nil {
+				return codexRequestListResult{}, err
+			}
+			if !boundary.Equal(end) {
+				return codexRequestListResult{}, errHistoryChanged
+			}
 		}
 		bounds = codexPeriodResult{From: &start, To: &end}
 	} else {
@@ -462,8 +514,8 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 		}
 	}
 	where, args := codexPeriodWhere(bounds, node)
+	predicate := ""
 	if reason != "" {
-		predicate := ""
 		for _, item := range periodReasons {
 			if item.code == reason {
 				predicate = item.predicate
@@ -473,7 +525,6 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 		if predicate == "" {
 			return codexRequestListResult{}, errors.New("费用缺项原因无效。")
 		}
-		where += " AND " + predicate
 	}
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
@@ -482,10 +533,26 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 		return codexRequestListResult{}, err
 	}
 	defer tx.Rollback()
-	countQuery := `SELECT COUNT(*) FROM codex_relay_requests r` + codexRequestDetailsJoin + ` LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id` + where
 	result := codexRequestListResult{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
-	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&result.Total); err != nil {
+	count := "COUNT(*)"
+	if predicate != "" {
+		count = "COUNT(IF(" + predicate + ",1,NULL))"
+	}
+	if snapshot != "" {
+		// MySQL's empty BIT_XOR need not have the width of a non-empty group.
+		var digest periodDigest
+		query := `SELECT ` + count + `,IF(COUNT(*)=0,UNHEX(REPEAT('00',32)),BIT_XOR(` + periodRowSQL + `))` + periodJoins + where
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&result.Total, &digest); err != nil {
+			return codexRequestListResult{}, err
+		}
+		if bounds.From == nil || bounds.To == nil || snapshot != digest.snapshot(node, *bounds.From, *bounds.To, reason, result.Total) {
+			return codexRequestListResult{}, errHistoryChanged
+		}
+	} else if err := tx.QueryRowContext(ctx, `SELECT `+count+periodJoins+where, args...).Scan(&result.Total); err != nil {
 		return codexRequestListResult{}, err
+	}
+	if predicate != "" {
+		where += " AND " + predicate
 	}
 	items, err := queryCodexRequests(ctx, tx, where+codexRequestOrder+` LIMIT ? OFFSET ?`, append(args, pageSize, offset)...)
 	if err != nil {
