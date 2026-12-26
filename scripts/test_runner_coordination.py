@@ -128,6 +128,56 @@ raise SystemExit(1)
         self.assertNotEqual(self.report(owner)["run_id"], self.report(second)["run_id"])
         self.assertEqual(self.report(second)["coordination"]["status"], "acquired")
 
+    def test_wait_reports_progress_and_holder_changes(self):
+        tree = self.trees[2]
+        with (tree / "scripts/runner_coordination.py").open("a") as stream:
+            stream.write('''
+class WaitClock:
+    sleep = staticmethod(time.sleep)
+
+    @staticmethod
+    def monotonic():
+        return 30 if (Path(os.environ["EVENTS"]) / "advance").exists() else 0
+
+time = WaitClock
+''')
+        first = self.hold(self.trees[0], "full", "--parallel-verification")
+        waiter = self.start(tree, "race", "--wait-seconds", "90")
+        self.addCleanup(waiter.terminate)
+        output = waiter.events / "output"
+        self.until(lambda: waiter.poll() is not None or "等待重型回归" in output.read_text())
+        self.assertIn("已等待 0 秒，剩余等待预算 90 秒", output.read_text())
+        (waiter.events / "advance").touch()
+        self.until(lambda: waiter.poll() is not None or "已等待 30 秒" in output.read_text())
+        self.assertIn("已等待 30 秒，剩余等待预算 60 秒", output.read_text())
+        second = self.hold(self.trees[1], "disk", "--parallel-verification")
+        self.release(first)
+        self.until(lambda: waiter.poll() is not None or "等待重型回归：disk" in output.read_text())
+        self.assertFalse((waiter.events / "entered").exists())
+        self.release(second)
+        self.release(waiter)
+        progress = [line for line in output.read_text().splitlines() if "等待重型回归：" in line]
+        self.assertEqual(len(progress), 3)
+        self.assertIn(self.report(first)["run_id"], progress[0])
+        self.assertIn(self.report(first)["run_id"], progress[1])
+        self.assertIn(self.report(second)["run_id"], progress[2])
+        self.assertIn("剩余等待预算 60 秒", progress[2])
+        self.assertEqual(self.report(waiter)["coordination"]["status"], "acquired")
+
+    def test_wait_reports_unknown_holder_without_entering(self):
+        owner = self.hold(self.trees[0], "full")
+        directory = self.repo / ".git/relaygauge-heavy"
+        description, = directory.glob("*.lock")
+        moved = description.rename(self.root / "moved")
+        try:
+            waiter = self.start(self.trees[1], "disk", "--wait-seconds", "1")
+            self.assertEqual(self.report(waiter)["coordination"]["status"], "timeout")
+            self.assertFalse((waiter.events / "entered").exists())
+            self.assertIn("持锁任务暂无法核实；已等待 0 秒，剩余等待预算 1 秒", (waiter.events / "output").read_text())
+            self.assertIsNone(owner.poll())
+        finally:
+            moved.rename(description)
+
     def test_wait_deadline_includes_lock_registration(self):
         tree = self.trees[0]
         with (tree / "scripts/runner_coordination.py").open("a") as stream:

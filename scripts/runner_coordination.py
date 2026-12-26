@@ -80,7 +80,7 @@ def register(directory, slot, report):
                     owner = json.loads(os.read(descriptor, 1024))
                     description = describe(owner)
                     if not (state["parallel_verification"] and owner.get("parallel_verification") is True):
-                        return None, description
+                        return None, (owner["run_id"], description)
                 else:
                     if info.st_nlink:
                         state["previous_cleanup_unverified"] = True
@@ -110,7 +110,8 @@ def register(directory, slot, report):
 def acquire(directory, slot, limit, report):
     state = report["coordination"]
     started = time.monotonic()
-    announced = False
+    last_holder = None
+    next_progress = started
     next_check = started
     try:
         while True:
@@ -122,18 +123,23 @@ def acquire(directory, slot, limit, report):
                 if limit and time.monotonic() - started >= limit:
                     state["status"] = "timeout"
                 return descriptor
+            run_id, description = owner or (None, "持锁任务暂无法核实")
+            if not limit and owner:
+                state["status"] = "busy"
+                raise RuntimeError(f"重型回归冲突：{description}，请稍后重新发起")
+            now = time.monotonic()
+            if limit and ((owner and run_id != last_holder) or now >= next_progress):
+                elapsed = int(now - started)
+                print(f"等待重型回归：{description}；已等待 {elapsed} 秒，剩余等待预算 {max(0, limit - elapsed)} 秒",
+                      file=sys.stderr, flush=True)
+                last_holder = run_id
+                next_progress = now + 30
             if not owner:
-                if not limit and time.monotonic() - started > 0.5:
+                if not limit and now - started > 0.5:
                     raise OSError
                 time.sleep(0.01)
                 continue
-            if not limit:
-                state["status"] = "busy"
-                raise RuntimeError(f"重型回归冲突：{owner}，请稍后重新发起")
-            if not announced:
-                print(f"等待重型回归：{owner}", file=sys.stderr, flush=True)
-                announced = True
-            if time.monotonic() >= next_check:
+            if now >= next_check:
                 check_head(report)
                 next_check = time.monotonic() + 0.5
             time.sleep(0.1)
