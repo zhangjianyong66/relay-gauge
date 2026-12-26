@@ -169,13 +169,24 @@ func waitRelaySyncStatus(t *testing.T, service *relayService, jobID, status stri
 	}
 }
 
-func killRelayStationSession(t *testing.T, db *sql.DB, lock *storeNamedLock) {
+func killRelayStationSessionAndWaitForRelease(t *testing.T, db *sql.DB, lock *storeNamedLock) {
 	t.Helper()
-	var sessionID int64
-	if err := lock.conn.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&sessionID); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), storeTimeout)
+	defer cancel()
+	barrier, err := db.Conn(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(t.Context(), fmt.Sprintf("KILL CONNECTION %d", sessionID)); err != nil {
+	defer discardConnection(barrier)
+	if _, err := barrier.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", lock.connectionID)); err != nil {
+		t.Fatal(err)
+	}
+	var acquired sql.NullInt64
+	err = barrier.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lock.name, int(storeTimeout/time.Second)).Scan(&acquired)
+	if err != nil || !acquired.Valid || acquired.Int64 != 1 {
+		t.Fatalf("station release barrier: %v, %v", acquired, err)
+	}
+	if err := releaseLock(ctx, barrier, lock.name); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -237,6 +248,108 @@ func TestSharedRelayStationWritesRejectLostMySQLLock(t *testing.T) {
 	bindings, err := second.db.listRelayBindings(station.ID)
 	if err != nil || len(bindings) != 1 || bindings[0].RemoteKeyID != "original" {
 		t.Fatalf("stale station write changed the saved group: %+v, %v", bindings, err)
+	}
+}
+
+func TestSharedRelayBrowserLeaseHandoffMySQL(t *testing.T) {
+	t.Run("release", func(t *testing.T) { testBrowserLeaseHandoff(t, false) })
+	t.Run("disconnect", func(t *testing.T) { testBrowserLeaseHandoff(t, true) })
+}
+
+func testBrowserLeaseHandoff(t *testing.T, disconnect bool) {
+	db, sqlDB := openRelayTestStore(t)
+	batch, manual := newRelayService(db), newRelayService(secondRelayTestStore(t, sqlDB))
+	const origin = "https://handoff.example.com"
+	station := saveRelaySyncTestStation(t, db, relayConnection{
+		Name: "交接站", Provider: browserSub2APIProvider, PanelURL: origin, BaseURL: origin + "/v1",
+		AccountID: browserAccountID("sub2api", "53"), Session: []byte(`{}`),
+	}, "7")
+	if _, err := sqlDB.ExecContext(t.Context(), "CREATE TABLE handoff_probe (id INT PRIMARY KEY) ENGINE=InnoDB"); err != nil {
+		t.Fatal(err)
+	}
+	start, err := batch.startRelaySync(relaySyncStart{BrowserParallel: true, Owner: "page"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := relaySyncBrowserClaim{JobID: start["job_id"].(string), Owner: "page", BrowserParallel: true}
+	assertBatchClaim := func(wantTask bool, wantErr error) {
+		t.Helper()
+		got, err := batch.claimBrowserSync(claim)
+		task, present := got["task"]
+		if !present || (task != nil) != wantTask || !errors.Is(err, wantErr) {
+			t.Fatalf("batch claim: present=%t, hasTask=%t, wantTask=%t, err=%v, wantErr=%v", present, task != nil, wantTask, err, wantErr)
+		}
+	}
+	assertBatchClaim(true, nil)
+	claim.ConnectionID = station.ID
+	key := batchBrowserStationKey(claim.JobID, claim.Owner, station.ID)
+	defer batch.releaseBrowserStation(key, "")
+	request := browserStationRequest{ConnectionID: station.ID, Owner: "manual", Action: "start"}
+	defer manual.releaseBrowserStation(browserStationKey{owner: request.Owner, connectionID: station.ID}, "session")
+	ctx, done, err := batch.useBrowserStation(t.Context(), key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var writeErr error
+	go func() {
+		defer close(finished)
+		defer done()
+		writeErr = db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO handoff_probe WITH RECURSIVE seq AS (
+				SELECT 1 AS id UNION ALL SELECT id+1 FROM seq WHERE id<100
+			) SELECT (lhs.id-1)*100+rhs.id FROM seq lhs CROSS JOIN seq rhs`); err != nil {
+				return err
+			}
+			close(written)
+			<-resume
+			return nil
+		})
+	}()
+	finishWrite := sync.OnceFunc(func() {
+		close(resume)
+		<-finished
+	})
+	defer finishWrite()
+	select {
+	case <-written:
+	case <-finished:
+		t.Fatalf("batch write ended before handoff: %v", writeErr)
+	}
+	assertBatchClaim(true, nil)
+	assertManualReady := func(want bool) {
+		t.Helper()
+		got, err := manual.browserStation(request, "session")
+		ready, present := got["ready"]
+		if err != nil || !present || ready != want {
+			t.Fatalf("manual %s: present=%t, ready=%t, want=%t, err=%v", request.Action, present, ready, want, err)
+		}
+	}
+	assertManualReady(false)
+	wantRows := 10000
+	if disconnect {
+		wantRows = 0
+		lock := ctx.Value(relayStationLockContextKey{}).(*storeNamedLock)
+		killRelayStationSessionAndWaitForRelease(t, sqlDB, lock)
+	} else {
+		batch.releaseBrowserStation(key, "")
+		assertBatchClaim(false, nil)
+		assertManualReady(false)
+		finishWrite()
+	}
+	assertManualReady(true)
+	if disconnect {
+		assertBatchClaim(false, errStoreUnavailable)
+		finishWrite()
+	}
+	if (writeErr != nil) != disconnect {
+		t.Fatalf("batch transaction: disconnect=%t, err=%v", disconnect, writeErr)
+	}
+	request.Action = "heartbeat"
+	assertManualReady(true)
+	var count int
+	if err := sqlDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM handoff_probe").Scan(&count); err != nil || count != wantRows {
+		t.Fatalf("batch write left %d rows, want %d: %v", count, wantRows, err)
 	}
 }
 
@@ -330,7 +443,7 @@ func TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL(t *testing.T) {
 	second.browserStationMu.Lock()
 	lease := second.browserStations[stationKey]
 	second.browserStationMu.Unlock()
-	killRelayStationSession(t, sqlDB, lease.lock)
+	killRelayStationSessionAndWaitForRelease(t, sqlDB, lease.lock)
 	if got, err := first.browserStation(manual, "manual-session"); err != nil || !got["ready"] {
 		t.Fatalf("manual did not acquire the released station: %v, %v", got, err)
 	}
