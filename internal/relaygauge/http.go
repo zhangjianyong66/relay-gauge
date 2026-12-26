@@ -249,7 +249,7 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "中转请求记录暂不可用。")
 			return
 		}
-		result, err := h.workspace.listCodexRequestsPage(page, pageSize, offset, status == "error")
+		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error")
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
 		h.getCodexChannels(w, r)
