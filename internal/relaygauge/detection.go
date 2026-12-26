@@ -77,14 +77,22 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 		return validationError("请选择过关或不过关。")
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var id int64
-		if err := tx.QueryRowContext(ctx, `SELECT runs.id FROM runs JOIN run_groups ON run_groups.run_id = runs.id
-			WHERE runs.id = ? AND runs.status = 'success' AND runs.html IS NOT NULL FOR UPDATE`, runID).Scan(&id); err != nil {
+		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, ?)
-			ON DUPLICATE KEY UPDATE judgment = ?`, id, judgment, judgment)
-		return err
+		var target detectionTarget
+		var previous sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT r.station_id,g.group_id,r.model,d.judgment FROM runs r
+			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
+			WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL FOR UPDATE`, runID).
+			Scan(&target.StationID, &target.GroupID, &target.Model, &previous); err != nil || previous.String == judgment {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, ?)
+			ON DUPLICATE KEY UPDATE judgment = ?`, runID, judgment, judgment); err != nil {
+			return err
+		}
+		return reviewPelicanRecovery(ctx, tx, target, runID, judgment)
 	})
 }
 
@@ -109,13 +117,30 @@ func loadFailedDetectionTargets(ctx context.Context, tx *sql.Tx, scope detection
 
 // loadDetectionTargets returns targets whose latest manual judgment matches the requested verdict.
 func loadDetectionTargets(ctx context.Context, tx *sql.Tx, scope detectionTarget, judgment string, candidates map[int64][]string) ([]detectionTarget, error) {
+	conclusions, err := loadDetectionConclusions(ctx, tx, scope, candidates != nil)
+	if err != nil {
+		return nil, err
+	}
+	targets := []detectionTarget{}
+	for _, conclusion := range conclusions {
+		if candidates != nil {
+			candidates[conclusion.GroupID] = append(candidates[conclusion.GroupID], conclusion.Model)
+		}
+		if conclusion.Judgment != nil && *conclusion.Judgment == judgment {
+			targets = append(targets, conclusion.detectionTarget)
+		}
+	}
+	return targets, nil
+}
+
+func loadDetectionConclusions(ctx context.Context, tx *sql.Tx, scope detectionTarget, includePending bool) ([]detectionConclusion, error) {
 	// All-model rankings also need to know about models with unreviewed works.
 	query := `SELECT r.id, r.station_id, g.id, r.model, r.created_at, d.judgment
 		FROM runs r JOIN run_groups rg ON rg.run_id = r.id
 		JOIN station_groups g ON g.id = rg.group_id AND g.station_id = r.station_id
 		LEFT JOIN run_detection d ON d.run_id = r.id
 		WHERE r.status = 'success'`
-	if candidates == nil {
+	if !includePending {
 		query += " AND d.judgment IS NOT NULL"
 	}
 	var args []any
@@ -143,16 +168,7 @@ func loadDetectionTargets(ctx context.Context, tx *sql.Tx, scope detectionTarget
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	targets := []detectionTarget{}
-	for _, conclusion := range detectionConclusions(works) {
-		if candidates != nil {
-			candidates[conclusion.GroupID] = append(candidates[conclusion.GroupID], conclusion.Model)
-		}
-		if conclusion.Judgment != nil && *conclusion.Judgment == judgment {
-			targets = append(targets, conclusion.detectionTarget)
-		}
-	}
-	return targets, nil
+	return detectionConclusions(works), nil
 }
 
 func encodeDetectionTargets(targets []detectionTarget) (string, error) {

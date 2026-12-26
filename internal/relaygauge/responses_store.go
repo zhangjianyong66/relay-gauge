@@ -32,7 +32,7 @@ type codexRelaySettings struct {
 	KeyID         string             `json:"key_id"`
 	KeyViewable   bool               `json:"key_viewable"`
 	Routes        map[string]int64   `json:"routes"`
-	RouteChannels map[string][]int64 `json:"route_channels,omitempty"`
+	RouteChannels map[string][]int64 `json:"route_channels"`
 	Groups        []codexRelayGroup  `json:"groups"`
 }
 
@@ -353,6 +353,9 @@ func (s *store) saveCodexRelayGroup(groupID int64) error {
 		for _, model := range models {
 			routes[model] = groupID
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses`); err != nil {
+			return err
+		}
 		return writeCodexModelRoutes(ctx, tx, routes)
 	})
 }
@@ -398,6 +401,9 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 			return err
 		}
 		if err := writeCodexRouteChannels(ctx, tx, channels); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses WHERE model=?`, model); err != nil {
 			return err
 		}
 		retained := make(map[int64]bool, len(groupIDs))
@@ -542,58 +548,15 @@ func (s *store) availableCodexModels(ctx context.Context, tx *sql.Tx, routes map
 func (s *store) availableCodexRouteModels(ctx context.Context, tx *sql.Tx, channels map[string][]int64) ([]string, error) {
 	models := make([]string, 0, len(channels))
 	for _, model := range slices.Sorted(maps.Keys(channels)) {
-		for _, groupID := range channels[model] {
-			frozen, err := codexRouteFrozen(ctx, tx, model, groupID)
-			if err != nil {
-				return nil, err
-			}
-			if frozen {
-				continue
-			}
-			available, err := s.codexRouteGroupAvailable(ctx, tx, model, groupID)
-			if err != nil {
-				return nil, err
-			}
-			if available {
-				models = append(models, model)
-				break
-			}
+		candidates, err := s.routeCandidates(ctx, tx, model, channels[model], nil)
+		if err != nil {
+			return nil, err
+		}
+		if choice, _ := chooseCodexRoute(candidates, qualityNotify); choice.GroupID != 0 {
+			models = append(models, model)
 		}
 	}
 	return models, nil
-}
-
-func (s *store) codexRouteGroupAvailable(ctx context.Context, tx *sql.Tx, model string, groupID int64) (bool, error) {
-	var cached, sealed []byte
-	err := tx.QueryRowContext(ctx, "SELECT m.models_json, k.ciphertext "+codexGroupSourceSQL+" AND g.id = ?", groupID).
-		Scan(&cached, &sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if _, err := s.decryptGroupKey(groupID, sealed); err != nil {
-		return false, nil
-	}
-	models, err := codexGroupModels(cached)
-	if err != nil {
-		return false, err
-	}
-	return slices.Contains(models, model), nil
-}
-
-func codexRouteFrozen(ctx context.Context, tx *sql.Tx, model string, groupID int64) (bool, error) {
-	var until sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT frozen_until FROM codex_model_route_health
-		WHERE model = ? AND group_id = ?`, model, groupID).Scan(&until)
-	if errors.Is(err, sql.ErrNoRows) || !until.Valid {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return until.Time.After(time.Now().UTC()), nil
 }
 
 func (s *store) codexRouteHealthObserver(model string, groupID int64) func(responses.HealthResult) {
@@ -676,6 +639,7 @@ func nullableTime(value sql.NullTime) any {
 func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, error) {
 	var upstream responses.Upstream
 	var outcome error
+	var pausedRunID int64
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		// The authentication, route and group credentials come from one snapshot.
 		// The open stream retains them after the database transaction ends.
@@ -707,34 +671,60 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			outcome = responses.ErrUnconfigured
 			return nil
 		}
-		var groupID int64
-		var routePosition int
-		for index, candidate := range groupIDs {
-			frozen, err := codexRouteFrozen(ctx, tx, model, candidate)
+		quality, err := readCodexQuality(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var judgments map[detectionTarget]detectionConclusion
+		if quality.Policy != qualityNotify {
+			judgments, err = routeJudgments(ctx, tx, model)
 			if err != nil {
 				return err
-			}
-			if frozen {
-				continue
-			}
-			available, err := s.codexRouteGroupAvailable(ctx, tx, model, candidate)
-			if err != nil {
-				return err
-			}
-			if available {
-				groupID, routePosition = candidate, index+1
-				break
 			}
 		}
+		access := make(map[int64]routeAccess, len(groupIDs))
+		candidates, err := s.loadRouteCandidates(ctx, tx, model, groupIDs, judgments, access)
+		if err != nil {
+			return err
+		}
+		choice, status := chooseCodexRoute(candidates, quality.Policy)
+		groupID, routePosition := choice.GroupID, choice.Position
 		if groupID == 0 {
 			outcome = responses.ErrUnavailable
+			if status == "paused" {
+				outcome = responses.ErrQualityUnavailable
+				for _, candidate := range candidates {
+					if candidate.Status == "available" && candidate.Judgment == "fail" {
+						pausedRunID = max(pausedRunID, candidate.judgedRunID)
+					}
+				}
+				return nil
+			}
+			for _, candidate := range candidates {
+				if candidate.Status == "egress_unavailable" {
+					snapshot, cause := s.siteEgressNode(ctx, tx, candidate.StationID)
+					upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snapshot.mode(), snapshot.id, snapshot.name
+					outcome = errors.Join(outcome, cause)
+					break
+				}
+			}
 			return nil
 		}
 		upstream.GroupID = groupID
 		upstream.RoutePosition = routePosition
 		upstream.RouteSwitched = routePosition > 1
-		if upstream.RouteSwitched {
+		if status == "unreviewed" && quality.Policy == qualityStrict {
+			upstream.RouteReason = "历史渠道未评审，请尽快复测并评审"
+		} else if status == "override" {
+			upstream.RouteReason = "人工评审不过关，按管理员临时放行转发"
+		} else if upstream.RouteSwitched {
 			upstream.RouteReason = "前序渠道临时冻结或不可用"
+			for _, earlier := range candidates[:routePosition-1] {
+				if earlier.Status == "available" {
+					upstream.RouteReason = "按质量策略优先使用过关渠道"
+					break
+				}
+			}
 		}
 		var provider, panelURL, baseURL, remoteID, remoteKeyID string
 		var quoteCapturedAt []byte
@@ -742,19 +732,16 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		var connectionID int64
 		var connectionIdentity []byte
 		var multiplier sql.NullString
-		var sealed, cached []byte
-		err = tx.QueryRowContext(ctx, `SELECT s.id, s.name, s.base_url, g.name, k.ciphertext, m.models_json,
+		err = tx.QueryRowContext(ctx, `SELECT s.id, s.name, s.base_url, g.name,
 			COALESCE(c.id, 0), COALESCE(c.provider, ''), COALESCE(c.panel_url, ''), COALESCE(c.base_url, ''),
 			c.identity_hash, b.remote_id, b.remote_key_id, q.multiplier, COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
 			CAST(UTC_TIMESTAMP(6) AS CHAR) `+
 			`FROM station_groups g JOIN stations s ON s.id = g.station_id
 			JOIN relay_group_bindings b ON b.group_id = g.id
-			JOIN station_group_secrets k ON k.group_id = g.id
-			JOIN station_group_models m ON m.group_id = g.id AND BINARY m.base_url = BINARY s.base_url
 			LEFT JOIN relay_connections c ON c.id = b.connection_id AND c.station_id = s.id
 			LEFT JOIN relay_group_quotes q ON q.group_id = g.id LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
 			WHERE g.active = 1 AND b.unavailable = 0 AND b.remote_key_id <> '' AND g.id = ?`, groupID).
-			Scan(&upstream.StationID, &upstream.StationName, &upstream.BaseURL, &upstream.GroupName, &sealed, &cached,
+			Scan(&upstream.StationID, &upstream.StationName, &upstream.BaseURL, &upstream.GroupName,
 				&connectionID, &provider, &panelURL, &baseURL, &connectionIdentity, &remoteID, &remoteKeyID, &multiplier, &quoteUpdatedAt, &quoteCapturedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			outcome = responses.ErrUnavailable
@@ -803,19 +790,12 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			return err
 		}
 		upstream.RequestIDHeader = billingRequestIDHeader(provider)
-		upstream.Models, err = codexGroupModels(cached)
-		if err != nil {
-			return err
-		}
-		if !slices.Contains(upstream.Models, model) {
+		selected, ok := access[groupID]
+		if !ok {
 			outcome = responses.ErrUnavailable
 			return nil
 		}
-		upstream.APIKey, err = s.decryptGroupKey(groupID, sealed)
-		if err != nil {
-			outcome = responses.ErrUnavailable
-			return nil
-		}
+		upstream.Models, upstream.APIKey = selected.models, selected.apiKey
 		snap, err := s.siteEgressNode(ctx, tx, upstream.StationID)
 		upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snap.mode(), snap.id, snap.name
 		if err != nil {
@@ -837,6 +817,11 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.APIKey = ""
 		upstream.Transport = nil
 		return upstream, err
+	}
+	if pausedRunID != 0 {
+		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			return notifyQualityPaused(ctx, tx, pausedRunID)
+		})
 	}
 	return upstream, outcome
 }

@@ -83,6 +83,21 @@
 }
 
 .notification-heading strong { font-size: 16px; }
+.notification-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 10px 12px;
+  padding: 3px;
+  background: #f0f5f2;
+  border-radius: 10px;
+}
+#notifications .notification-tabs button { flex: 1; padding: 7px; border-radius: 8px; color: var(--muted); }
+#notifications .notification-tabs [aria-pressed=true] {
+  background: white;
+  color: var(--teal);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #142f2b14;
+}
 #notification-more, #notification-status { width: 100%; padding: 16px; margin: 0; text-align: center; }
 #notification-list .notification-item + .notification-item { border-top: 1px solid var(--line); }
 
@@ -121,3 +136,16 @@
 
 .notification-toast { display: flex; }
 .notification-close { align-self: start; padding: 10px 14px; }
+
+#notification-settings-dialog { width: min(100% - 28px, 540px); }
+#notification-settings-dialog form:not(:empty) {
+  display: grid;
+  gap: 14px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+#notification-settings-dialog label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+#notification-settings-dialog form > label { font-weight: 650; color: var(--ink); }
+#notification-settings-dialog input[type=checkbox] { width: 16px; height: 16px; min-height: 0; accent-color: var(--teal); }
+.notification-events { display: grid; grid-template-columns: repeat(auto-fit, minmax(184px, 1fr)); gap: 10px; }

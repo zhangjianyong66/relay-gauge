@@ -20,8 +20,8 @@ func (h *benchmarkHandler) codexRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		items, err := h.workspace.listResponsesRoutes()
-		writeStoreResult(w, http.StatusOK, map[string]any{"routes": items}, err)
+		items, quality, err := h.workspace.codexRouteOverview()
+		writeStoreResult(w, http.StatusOK, map[string]any{"routes": items, "quality": quality}, err)
 	case http.MethodPost, http.MethodDelete:
 		data, ok := readRequestJSON(w, r, maxJSONBytes)
 		if !ok {

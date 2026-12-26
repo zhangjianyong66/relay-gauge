@@ -32,4 +32,6 @@ journalctl --user -u relaygauge.service --since today --no-pager -o cat | jq -R 
 
 重点检查 `request_id`、`phase`、`storage_phase`、`error_type`、`mysql_code` 和 `sqlstate`。其中 `phase` 表示代理调用所处的大阶段，`storage_phase` 表示存储事务内失败的操作。HTTP 错误的 `request_id` 是 HTTP 关联编号；Codex 事件另含中转请求 `request_id`。
 
+路由快照提交后的自动检测提交失败单独记录 `codex.pelican_submit_failed`（`pelican_channel_selected`）；质量暂停通知写入失败记录 `codex.quality_notification_failed`（`notify_quality_paused`）。两者可按 `request_id` 关联中转结果，不表示请求记录写入失败，也不改变业务响应。
+
 查看 `codex.requests_recovered` 的 `count` 可核对每批恢复数量，`codex.request_recovery_failed` 表示检查或更新失败。日志用于诊断失败，不能补全历史请求缺失的真实终态。日志留存和轮转沿用 journald 的主机配置。

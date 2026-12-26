@@ -77,6 +77,7 @@ type benchmarkHandler struct {
 	workspace      *store
 	activeRequests *codexActiveRequestHub
 	remoteRequests *remoteActiveRequests
+	feishu         *http.Client
 	verifyLogin    func(netip.Addr, string) (int, error)
 	secureCookie   bool
 
@@ -94,6 +95,7 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		store:          s,
 		relay:          newRelayService(s),
 		workspace:      s,
+		feishu:         newFeishuClient(),
 		activeRequests: newCodexActiveRequestHub(node),
 		secureCookie:   secureCookie,
 		sessions:       make(map[string]time.Time),
@@ -106,7 +108,8 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		h.responses.SetLiveObserver(h.activeRequests.update)
 		if s.ctx != nil {
 			h.remoteRequests = &remoteActiveRequests{store: s, hub: h.activeRequests}
-			s.group.Add(2)
+			s.group.Add(3)
+			go h.dispatchFeishu()
 			go h.remoteRequests.poll()
 			go s.publishActiveProgress(h.activeRequests)
 		}
@@ -131,6 +134,12 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/codex/routes":
 		h.codexRoutes(w, r)
+		return
+	case "/api/codex/quality":
+		h.codexQuality(w, r)
+		return
+	case "/api/codex/quality/override":
+		h.codexQualityOverride(w, r)
 		return
 	}
 
@@ -174,12 +183,18 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch path {
+	case "/feishu.js":
+		writeAsset(w, path[1:], "text/javascript")
 	case "/notifications.css", "/official-prices.css", "/app.css", "/relay-overview.css", "/workspace-theme.css":
 		writeAsset(w, path[1:], "text/css")
 	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
 		writeAsset(w, path[1:], "text/javascript")
+	case "/review-reminders.js":
+		writeAsset(w, "review-reminders.js", "text/javascript")
 	case "/browser-extension.zip":
 		h.writeBrowserExtension(w, r)
+	case "/desktop-notifications.js":
+		writeAsset(w, "desktop-notifications.js", "text/javascript")
 	case "/api/model-settings":
 		model, err := h.store.loadDefaultGPTModel()
 		writeStoreResult(w, http.StatusOK, map[string]string{"default_model": model}, err)
@@ -244,6 +259,14 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.getGroupRankings(w, r)
 	case "/api/notifications", "/api/notifications/summary":
 		h.getNotifications(w, r)
+	case "/api/notifications/reminder":
+		h.reviewReminderSettings(w, nil)
+	case "/api/notifications/subscriptions":
+		h.notificationSettings(w, nil)
+	case "/api/notifications/feishu":
+		h.feishuSettings(w, r, nil)
+	case "/api/notifications/browser":
+		h.browserNotifications(w, r)
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
@@ -380,6 +403,35 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ok := readRequestJSON(w, r, requestLimit)
 	if !ok {
+		return
+	}
+	if path == "/api/notifications/feishu" || path == "/api/notifications/feishu/test" {
+		h.feishuSettings(w, r, data)
+		return
+	}
+	if path == "/api/notifications/subscriptions" {
+		h.notificationSettings(w, data)
+		return
+	}
+	if path == "/api/codex/quality/recovery/restart" {
+		if h.workspace == nil {
+			writeError(w, http.StatusServiceUnavailable, "恢复计划暂不可用。")
+			return
+		}
+		var confirm bool
+		if json.Unmarshal(data["confirm"], &confirm) != nil || !confirm {
+			writeError(w, http.StatusBadRequest, "请确认重启恢复计划。")
+			return
+		}
+		delete(data, "confirm")
+		target, valid := readDetectionTarget(w, data)
+		if valid {
+			writeStoreResult(w, http.StatusOK, target, h.workspace.restartPelicanRecovery(target))
+		}
+		return
+	}
+	if path == "/api/notifications/reminder" {
+		h.reviewReminderSettings(w, data)
 		return
 	}
 	if action, ok := strings.CutPrefix(path, "/api/notifications/"); ok {
@@ -577,29 +629,52 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	case "/api/workspace-settings":
 		var proxyURL string
 		var view detectionTimeoutSettingsView
-		var auto *autoPelicanSettings
+		auto := &autoPelicanSettings{}
 		expectedFields := 3
-		enabledRaw, hasSchedule := data["auto_pelican_enabled"]
+		thresholdRaw, hasThreshold := data["auto_pelican_request_threshold"]
 		retryRaw, hasRetry := data["auto_pelican_retry_count"]
-		if hasSchedule || hasRetry {
-			auto = &autoPelicanSettings{}
-		}
-		if hasSchedule {
-			expectedFields += 2
-			var enabled *bool
-			if json.Unmarshal(enabledRaw, &enabled) != nil || enabled == nil ||
-				json.Unmarshal(data["auto_pelican_interval_minutes"], &auto.IntervalMinutes) != nil || auto.IntervalMinutes < 5 || auto.IntervalMinutes > 1440 {
-				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关和 5–1440 分钟的检查间隔。")
+		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
+		cooldownRaw, hasCooldown := data["auto_pelican_cooldown_minutes"]
+		for _, option := range []struct {
+			name, message string
+			value, set    *bool
+		}{
+			{"auto_pelican_recovery_enabled", "请指定自动恢复检测开关。", &auto.RecoveryEnabled, &auto.recoverySet},
+			{"auto_pelican_pass_slowdown", "请指定连续过关降频开关。", &auto.PassSlowdown, &auto.passSlowdownSet},
+			{"auto_pelican_pending_limit", "请指定待评审限制开关。", &auto.PendingLimit, &auto.pendingLimitSet},
+			{"auto_pelican_enabled", "请指定自动鹈鹕测试开关。", &auto.Enabled, &auto.enabledSet},
+		} {
+			raw, present := data[option.name]
+			if !present {
+				continue
+			}
+			var value *bool
+			if json.Unmarshal(raw, &value) != nil || value == nil {
+				writeError(w, http.StatusBadRequest, option.message)
 				return
 			}
-			auto.Enabled = *enabled
-			if mode, ok := data["auto_pelican_mode"]; ok {
-				expectedFields += 2
-				if json.Unmarshal(mode, &auto.Mode) != nil ||
-					json.Unmarshal(data["auto_pelican_request_threshold"], &auto.RequestThreshold) != nil || !auto.validTrigger() {
-					writeError(w, http.StatusBadRequest, "请指定有效的自动鹈鹕测试触发模式和正整数请求次数阈值。")
-					return
-				}
+			*option.value, *option.set = *value, true
+			expectedFields++
+		}
+		if hasValidity {
+			expectedFields++
+			if json.Unmarshal(validityRaw, &auto.ValidityMinutes) != nil || !validPelicanValidity(auto.ValidityMinutes) {
+				writeError(w, http.StatusBadRequest, invalidValidity)
+				return
+			}
+		}
+		if hasCooldown {
+			expectedFields++
+			if json.Unmarshal(cooldownRaw, &auto.CooldownMinutes) != nil || !validPelicanCooldown(auto.CooldownMinutes, auto.ValidityMinutes) {
+				writeError(w, http.StatusBadRequest, invalidCooldown)
+				return
+			}
+		}
+		if hasThreshold {
+			expectedFields++
+			if json.Unmarshal(thresholdRaw, &auto.RequestThreshold) != nil || auto.RequestThreshold == 0 {
+				writeError(w, http.StatusBadRequest, "基础请求阈值必须为 1–4,294,967,295 次。")
+				return
 			}
 		}
 		if hasRetry {
@@ -626,6 +701,9 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "工作台设置暂不可用。")
 			return
+		}
+		if expectedFields == 3 {
+			auto = nil
 		}
 		settings, err := settingsStore.saveWorkspaceSettings(proxyURL, timeouts, auto)
 		writeStoreResult(w, http.StatusOK, settings, err)

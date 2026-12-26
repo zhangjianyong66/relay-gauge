@@ -5,6 +5,7 @@
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
 - docs/test-framework.md — 核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
+- docs/pelican-acceptance.md — 复核按组合自动检测、评审、质量选路与恢复的 26 项验收证据及外部送达边界。
 - docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。
 - docs/browser-extension-import-acceptance-report.md — 查看 ECS2 隔离工作台实测结果、官网 Key 清理记录和未完成事项。
 - docs/request-billing.md — 核对官方价格同步、调价确认、历史补算、全站单笔费用记录、账单适配器接口、匹配条件与实施验收场景。
@@ -14,7 +15,7 @@
 - docs/model-fingerprint-design.md — 查看模型指纹旁证设计、离线特征包构建/校验工具、已接入的采样评分/取消运行和仍待完成的验收条件。
 - docs/model-fingerprint-acceptance.md — 复现双入口隔离整链与浏览器模拟验收，核对合成包摘要、失败和未验证项。
 - .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
-- .trellis/spec/guides/batch-generation.md — 查看自动鹈鹕测试的触发条件、调度规则、恢复计划、评审通知与旧版迁移规划。
+- .trellis/spec/guides/batch-generation.md — 查看自动鹈鹕测试的触发条件、调度规则、恢复计划、评审通知与旧版迁移。
 - .trellis/spec/guides/go-project-layout.md — 查看已确认的 Go 目录规划、迁移范围和兼容边界。
 - .trellis/spec/guides/go-package-boundaries.md — 核对渐进拆包的范围、构建入口和待决包边界。
 - .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。

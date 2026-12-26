@@ -861,7 +861,7 @@ th {
   align-items: center;
 }
 
-#detection-timeout-dialog #auto-pelican-enabled {
+#detection-timeout-dialog .auto-pelican-toggle input[type="checkbox"] {
   width: 18px;
   min-height: 18px;
   padding: 0;
@@ -1268,6 +1268,9 @@ th {
 .route-channel-line small { color: var(--muted); }
 .route-channel-frozen { color: var(--bad) !important; }
 .route-channel-available { color: var(--good); }
+.route-override { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 6px; }
+.route-override select { width: auto; max-width: 100%; padding: 4px; font-size: 13px; }
+.route-override .button { padding: 4px 0; font-size: 13px; color: var(--bad); }
 .route-editor footer { display: flex; border-top: 1px solid var(--line); padding-top: 16px; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
 .route-editor .route-heading { margin-bottom: 10px; }
 .route-choices { border: 1px solid var(--line); border-radius: 9px; margin-top: 12px; max-height: 320px; overflow-y: auto; overflow-x: hidden; }
@@ -2016,7 +2019,6 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 #relay-site-tools :is(select, input) { max-width: 100%; }
 #relay-extension-version { white-space: nowrap; }
 
-#auto-pelican-custom-interval:not([hidden]) { display:block; margin-top:6px; }
 .history-ranking .history-ranking-value { display:block; color:var(--teal); font-size:19px; font-weight:750; }
 .history-ranking .history-ranking-declared { color:var(--muted); font-size:12px; }
 .run-detail-dialog { width:min(680px, calc(100vw - 28px)); max-height:calc(100dvh - 32px); overflow:auto; }
