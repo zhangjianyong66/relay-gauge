@@ -79,11 +79,6 @@
       openPreview(run, nextReview);
       return;
     }
-    await loadState();
-    if (!runs.some(entry => entry.id === run.id)) {
-      showActionMessage("暂时无法定位该测试，请刷新工作台后重试。", true);
-      return;
-    }
     openWorkspaceDetection({ ...run, run_id: run.id }, bell, "原页面");
   }
 
@@ -152,7 +147,7 @@
     }
   }
 
-  async function poll() {
+  async function poll(snapshot) {
     window.clearTimeout(timer);
     if (document.visibilityState === "hidden") return;
     if (polling) {
@@ -161,7 +156,7 @@
     }
     polling = true;
     try {
-      const summary = await request(endpoint + "/summary");
+      const summary = snapshot ?? await request(endpoint + "/summary");
       if (summary.latest_id !== latest) window.relaygaugeDesktop?.seen(summary.latest_id);
       if (summary.latest_id !== latest || summary.unread !== unread || summary.judged !== judged) refreshNeeded = true;
       judged = summary.judged;
@@ -188,7 +183,10 @@
       // Keep the last known count and list. Retry on the next visible tick.
     } finally {
       polling = false;
-      if (document.visibilityState !== "hidden") timer = window.setTimeout(poll, pending ? 0 : 5000);
+      // The groups page already receives a counter snapshot in its change check.
+      if (document.visibilityState !== "hidden" && (pending || !watchingGroups())) {
+        timer = window.setTimeout(poll, pending ? 0 : 5000);
+      }
       pending = false;
     }
   }
@@ -221,7 +219,10 @@
       bell.focus();
     }
   });
-  document.addEventListener("visibilitychange", poll);
+  window.relaygaugeBellUpdate = poll;
+  document.addEventListener("visibilitychange", () => {
+    if (!watchingGroups() || !workVersions?.notifications) void poll();
+  });
   window.addEventListener("hashchange", openLinkedNotification);
   void openLinkedNotification();
   void poll();

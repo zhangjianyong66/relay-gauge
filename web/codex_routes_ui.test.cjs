@@ -246,7 +246,11 @@ async function routePage({
           return Response.json({node:"fixture", nodes:[], sites:state.stations.map(s => ({station_id:s.id,
             station_name:s.name, mode:s.id === 2 ? outletMode : "direct", current:"direct",config_version:0,routes:{}}))});
         }
-        case "/api/state": return Response.json(state);
+        case "/api/workbench/config": return Response.json({stations: state.stations, config: JSON.stringify(state.stations)});
+        case "/api/workbench/changes": return Response.json({config: JSON.stringify(state.stations), reviews: JSON.stringify(state.detection_conclusions), works: 0, runs: []});
+        case "/api/workbench/filter": return Response.json({failed: []});
+        case "/api/workbench/summary": return Response.json({runs: [], detection_conclusions: state.detection_conclusions});
+        case "/api/workbench/history": return Response.json({runs: [], cursor: ""});
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": {
           if (failRead && !byId("page-models").hidden) {
@@ -256,7 +260,7 @@ async function routePage({
           const groups = state.stations.flatMap(station => station.groups.filter(group => group.codex_routable)
             .map(group => ({ id: group.id, station_id: station.id, station: station.name,
               name: group.name, models: group.models })));
-          const route_channels = quality && Object.fromEntries([...routes].map(([model, id]) => [model, [id]]));
+          const route_channels = Object.fromEntries([...routes].map(([model, id]) => [model, [id]]));
           return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups, route_channels });
         }
         case "/api/group-rankings": {
@@ -304,6 +308,11 @@ async function routePage({
               quality_status: quality.policy === "strict" ? "paused" : "fail", strict_paused: true,
               channels: [{ station_id: 1, station_name: "主站", group_id: primaryGroup.id, group_name: primaryGroup.name,
                 judgment: "fail", status: "available", recovery }] }] });
+          }
+          if (!options.method) {
+            const items = [...routes].map(([model, group_id]) => ({model, group_id,
+              quality_status: state.detection_conclusions.find(c => c.group_id === group_id && c.model === model)?.judgment || "pending"}));
+            return Response.json({quality: {policy: "notify_only"}, routes: items});
           }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
@@ -804,6 +813,7 @@ test("adding or editing a route without passing candidates visits matching group
 
     if (entry === "add") {
       firstGroup.querySelector(".history-group-detect").click();
+      await settle();
     } else {
       firstGroup.querySelector(".history-toggle").click();
       assert.equal(firstGroup.querySelector(".history-row").querySelector(".history-model").value, unreviewedModel);

@@ -157,6 +157,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
   let activeRequestResponse;
   let overviewResponse;
   let minuteResponse = { requests: [] };
+  let periodStats = {};
   let cacheResponse = { as_of: "2026-12-11T06:26:27.123456Z", from: "2026-12-11T06:11:27.123456Z",
     summary: emptyCacheMetrics(), trend: [], combinations: [], total: 0, page: 1, page_size: 3,
     models: [], stations: [], groups: [] };
@@ -237,27 +238,27 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
         if (configured instanceof Error) throw configured;
         return typeof configured === "function" ? configured(url, options?.signal) : configured;
       }
-      reads.push({ url, signal: options?.signal });
+      reads.push({ url, signal: options?.signal, refresh: options?.refresh });
       if (url.pathname === "/api/codex/channel-stats" || url.pathname === "/api/codex/channel-requests") {
         return readChannels(url, options);
       }
       const data = {
-        "/api/codex/overview": overviewResponse ?? ((url) => {
-          const rows = response.filter((item) => !url.searchParams.has("status") || item.status === "error");
-          return { as_of: "2026-12-11T06:26:27.123456789Z", total: response.length, active: 0, rpm: 0, tpm: 0, trend: [], requests: rows.slice(0, 10) };
-        }),
-        "/api/codex/overview/latency": { samples: 0, average_ms: null, minutes: 5, requests: [] },
+        "/api/codex/overview/live": overviewResponse ?? liveOverview,
+        "/api/codex/overview/trend": { as_of: (overviewResponse ?? liveOverview).as_of, trend: (overviewResponse ?? liveOverview).trend },
+        "/api/codex/overview/latency": { as_of: liveOverview.as_of, samples: 0, average_ms: null, minutes: 5, requests: [] },
         "/api/codex/overview/period": ((url) => {
           const selectedPeriod = url.searchParams.get("period");
           return {
-            period: selectedPeriod,
+            period: selectedPeriod, as_of: liveOverview.as_of,
             requests: { total: 0, success: 0, error: 0, disconnected: 0, interrupted: 0, running: 0 },
             input_tokens: { known_sum: "0", known_count: 0, missing_count: 0 },
             output_tokens: { known_sum: "0", known_count: 0, missing_count: 0 },
             total_tokens: { known_sum: "0", known_count: 0, missing_count: 0 },
             estimated_requests: 0, unestimated_requests: 0, estimates: [], estimate_reasons: [], trend: [], granularity: "minute",
+            ...periodStats,
           };
         }),
+        "/api/codex/overview/period/requests": { requests: [], total: 0 },
         "/api/codex/overview/minute": minuteResponse,
         "/api/codex/requests": response instanceof Error ? response : (() => {
           const rows = response.filter((item) => !url.searchParams.has("status") || item.status === "error");
@@ -271,6 +272,10 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
       const result = typeof data === "function" ? await data(url, options?.signal) : data;
       if (url.pathname === "/api/codex/overview/minute" && Array.isArray(result?.requests) && result.total === undefined) {
         return { ...result, total: result.requests.length };
+      }
+      if (url.pathname === "/api/codex/overview/live") {
+        const { as_of, rpm, tpm, cache_rate, output_tps, duration } = result;
+        return { as_of, rpm, tpm, cache_rate, output_tps, duration };
       }
       return result;
     },
@@ -298,6 +303,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     activeRequested: activeReads,
     eventSources,
     get cacheReads() { return cacheReads; },
+    setPeriod(data) { periodStats = data; },
     setCache(data) { cacheResponse = data; },
     setCacheRequests(data) { cacheRequestResponse = data; },
     timers,
@@ -397,7 +403,7 @@ test("the overview shows local in-flight requests while request statistics keeps
   await settle();
   assert.equal(requestButtons(page.list).length, 10);
   assert.match(text(page.list), /1–10 \/ 共 23 条/);
-  assert.equal(page.reads, 7);
+  assert.equal(page.requested.filter(read => read.url.pathname === "/api/codex/requests").length, 3);
   page.setResponse(new Error("暂时不可用"));
   click(page.list, "刷新");
   await settle();
@@ -993,7 +999,8 @@ test("request cache rate, omitted reasoning effort, partial routes, and time pre
 const chartMinutes = ["2026-12-11T06:24:00Z", "2026-12-11T06:25:00Z", "2026-12-11T06:26:00Z"];
 const liveOverview = {
   as_of: "2026-12-11T06:26:27.123456789Z",
-  total: 10248, active: 3, rpm: 8, tpm: 16490, requests: [recordedRequest],
+  rpm: 8, tpm: 16490, cache_rate: 0.3,
+  output_tps: { samples: 3, average_tps: 20 }, duration: { samples: 2, average_ms: 7300 },
   trend: chartMinutes.map((minute, index) => ({ minute, rpm: index === 1 ? 4 : 0, tpm: index === 1 ? 23 : 0 })),
 };
 
@@ -1028,7 +1035,7 @@ test("overview countdown tracks refreshes, failures, navigation, and background 
   page.advance(1000);
   page.runCountdown();
   assert.match(updated.textContent, /14 秒/);
-  const overviewReads = () => page.requested.filter((item) => item.url.pathname === "/api/codex/overview").length;
+  const overviewReads = () => page.requested.filter((item) => item.url.pathname === "/api/codex/overview/live").length;
   assert.equal(overviewReads(), 1, "the one second countdown does not fetch overview data");
   page.runTimer();
   await settle();
@@ -1075,7 +1082,7 @@ test("overview uses the current scope, disregards stale responses, and refreshes
   let finishAll;
   const pendingAll = new Promise((resolve) => { finishAll = resolve; });
   page.setOverview(() => pendingAll);
-  const overviewReads = () => page.requested.filter((item) => item.url.pathname === "/api/codex/overview");
+  const overviewReads = () => page.requested.filter((item) => item.url.pathname === "/api/codex/overview/live");
   page.showPage("overview");
   const headings = nodes(page.overview).filter((node) => node.tagName === "h2").map((node) => node.textContent);
   assert.deepEqual(headings, ["实时状态", "正在请求", "时段统计"]);
@@ -1302,6 +1309,7 @@ test("cache combination dialogs refresh their page, filters and size, then clamp
 
   const refreshed = page.cacheReads.at(-1).url;
   assert.equal(refreshed.pathname, "/api/codex/overview/cache");
+  assert.equal(refreshed.searchParams.get("view"), "combinations");
   assert.equal(refreshed.searchParams.get("as_of"), asOf);
   assert.equal(refreshed.searchParams.get("minutes"), "5");
   assert.equal(refreshed.searchParams.get("model"), "gpt-5");
@@ -1311,6 +1319,9 @@ test("cache combination dialogs refresh their page, filters and size, then clamp
   assert.equal(refreshed.searchParams.get("page"), "2");
   assert.equal(refreshed.searchParams.get("page_size"), "20");
   assert.match(text(page.dialog), /1–12 \/ 共 12 条/);
+  nodes(page.dialog).find(node => node.tagName === "tr" && node.role === "button").click();
+  await settle();
+  assert.equal(page.cacheReads.at(-1).url.searchParams.get("as_of"), asOf);
 });
 
 test("cache request dialogs refresh the current page and filters after the window rolls", async () => {
@@ -1825,4 +1836,69 @@ test("history and period scopes are independent from the local stream", async ()
   setScope(page.list, "历史节点范围", "current");
   await settle();
   assert.equal(page.requested.at(-1).url.searchParams.get("scope"), "current");
+});
+
+test("visible overview reads each summary once per round and loads analyses only on demand", async () => {
+  const page = fixture();
+  const round = ["/api/codex/overview/live?scope=current&minutes=5", "/api/codex/overview/period?scope=all&period=today&granularity=auto"];
+  const paths = () => page.requested.map(({ url }) => url.pathname + url.search);
+  page.showPage("overview");
+  await settle();
+  await page.controller.refreshRequests();
+  assert.deepEqual(paths(), round);
+  assert.equal(page.cacheReads.length, 0);
+  assert.match(text(metricCard(page.overview, "缓存命中率")), /30%/);
+  assert.match(text(metricCard(page.overview, "平均输出速度")), /20.*有效 3 笔/);
+  assert.match(text(metricCard(page.overview, "平均完整耗时")), /7.3 秒.*有效 2 笔/);
+  page.runTimer();
+  await settle();
+  assert.deepEqual(paths(), [...round, ...round]);
+  assert.equal(page.cacheReads.length, 0);
+  click(page.overview, "立即刷新");
+  await settle();
+  assert.deepEqual(paths().slice(4), round);
+  assert.ok(page.requested.slice(4).every(read => read.refresh));
+  await openMetricAnalysis(page, "平均完整耗时");
+  assert.equal(paths().at(-1), "/api/codex/overview/latency?scope=current&kind=duration&minutes=5");
+  click(page.dialog, "关闭");
+  await openMetricAnalysis(page, "RPM");
+  assert.equal(paths().at(-1), "/api/codex/overview/trend?scope=current");
+  click(page.dialog, "关闭");
+  await openMetricAnalysis(page, "TPM");
+  assert.equal(paths().filter(path => path.includes("/trend?")).length, 1);
+  click(page.dialog, "关闭");
+  await openMetricAnalysis(page, "缓存命中率");
+  assert.equal(page.cacheReads.length, 1);
+  page.background();
+  const count = page.reads;
+  await page.controller.refreshRequests();
+  assert.equal(page.reads, count);
+  assert.equal(page.timers.size, 0);
+  page.foreground();
+  await settle();
+  assert.equal(page.cacheReads.length, 2);
+  click(page.dialog, "关闭");
+  page.runTimer();
+  await settle();
+  assert.equal(page.cacheReads.length, 2);
+  assert.deepEqual(paths().slice(count), [...round, ...round]);
+});
+
+test("period drilldown pins the displayed bounds and reports changed counts", async () => {
+  const page = fixture();
+  const from = "2026-12-10T16:00:00Z", to = liveOverview.as_of;
+  page.setPeriod({ from, to, requests: { total: 1, success: 1, error: 0, disconnected: 0, interrupted: 0, running: 0 },
+    estimate_reasons: [{ code: "usage_missing", requests: 1, ratio: 1 }], trend: [{ from, to, requests: 1 }] });
+  page.showPage("overview");
+  await settle();
+  assert.match(text(page.overview), /时段更新/);
+  for (const [selector, reason] of [["relay-period-reason", "usage_missing"], ["relay-period-bar", null]]) {
+    nodes(page.overview).find(node => node.classList?.contains(selector)).click();
+    await settle();
+    const { pathname, searchParams } = page.requested.at(-1).url;
+    assert.equal(pathname, "/api/codex/overview/period/requests");
+    assert.deepEqual(["scope", "period", "from", "to", "reason"].map(key => searchParams.get(key)), ["all", "bucket", from, to, reason]);
+    assert.match(text(page.dialog), /记录已变化/);
+    click(page.dialog, "关闭");
+  }
 });

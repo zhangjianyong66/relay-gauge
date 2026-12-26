@@ -52,13 +52,15 @@ type notificationStore interface {
 	markNotificationsRead(id int64, all bool) error
 }
 
+const notificationSummarySQL = `SELECT (SELECT COALESCE(MAX(id),0) FROM workspace_notifications) AS latest,
+			COUNT(*) AS unread,(SELECT COUNT(judgment) FROM run_detection) AS judged FROM workspace_notifications n
+			LEFT JOIN run_detection d ON d.run_id=n.source_id
+			WHERE n.read_at IS NULL AND (n.outcome<>'success' OR d.judgment IS NULL)`
+
 func (s *store) notificationSummary() (notificationSummary, error) {
 	var summary notificationSummary
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT (SELECT COALESCE(MAX(id),0) FROM workspace_notifications),
-			COUNT(*),(SELECT COUNT(judgment) FROM run_detection) FROM workspace_notifications n
-			LEFT JOIN run_detection d ON d.run_id=n.source_id
-			WHERE n.read_at IS NULL AND (n.outcome<>'success' OR d.judgment IS NULL)`).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
+		return tx.QueryRowContext(ctx, notificationSummarySQL).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
 	})
 	return summary, err
 }

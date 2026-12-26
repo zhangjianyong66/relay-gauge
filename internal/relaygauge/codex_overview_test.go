@@ -3,7 +3,6 @@ package relaygauge
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -411,6 +410,8 @@ func TestCodexOverviewHTTPValidation(t *testing.T) {
 	h := newHandler(nil, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	for _, path := range []string{
+		"/api/codex/overview/live?minutes=1",
+		"/api/codex/overview/live?minutes=5&minutes=15",
 		"/api/codex/overview?scope=bad",
 		"/api/codex/overview?scope=all&scope=current",
 		"/api/codex/overview?status=success",
@@ -462,13 +463,136 @@ func codexOverviewTokens(value int64) *int64 {
 func TestRealtimeRejectsAllNodes(t *testing.T) {
 	h := newHandler(nil, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
-	for _, path := range []string{"active-requests", "overview", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
+	for _, path := range []string{"active-requests", "overview", "overview/live", "overview/trend", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/codex/"+path+"?scope=all", nil)
-		ctx, cancel := context.WithCancel(req.Context())
-		cancel()
-		res := callWeb(h, req.WithContext(ctx), cookie)
+		res := callWeb(h, req, cookie)
 		if res.Code != 400 || !strings.Contains(res.Body.String(), "不支持") {
 			t.Errorf("%s: expected unsupported scope, got %d", path, res.Code)
 		}
+	}
+}
+
+func TestCodexLiveSummaryMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	a, b, _ := testNodePair(t)
+	now := time.Now().UTC().Add(-time.Second)
+	add := func(id, status string, ago, duration time.Duration, output, cached *int64, state string) {
+		t.Helper()
+		end := now.Add(-ago)
+		valid := "valid"
+		if err := a.recordCodexRequest(responses.RequestRecord{
+			ID: id, Protocol: "responses", Model: "gpt-5", StartedAt: end.Add(-duration), FinishedAt: end,
+			Status: status, InputTokens: codexOverviewTokens(100), OutputTokens: output, CachedTokens: cached,
+			InputUsageStatus: &valid, CachedUsageStatus: &state, TotalTokens: output,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("hit", "success", 0, 2*time.Second, codexOverviewTokens(20), codexOverviewTokens(120), "valid")
+	add("missing", "success", 0, 0, nil, nil, "missing")
+	add("bad", "success", 2*time.Minute, time.Second, nil, nil, "invalid")
+	add("older", "success", 10*time.Minute, time.Second, nil, codexOverviewTokens(30), "valid")
+	add("failed", "error", 0, time.Second, codexOverviewTokens(1), nil, "missing")
+	codexOverviewFixture(t, b, "other", now.Add(-time.Second), now, "success", codexOverviewTokens(99))
+	codexOverviewFixture(t, a, "running", now, time.Time{}, "running", nil)
+	h := newHandler(a, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	read := func(path string, fresh bool) []byte {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/codex/overview/"+path, nil)
+		if fresh {
+			req.Header.Set("Cache-Control", "no-cache")
+		}
+		w := callWeb(h, req, cookie)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: HTTP %d", path, w.Code)
+		}
+		return w.Body.Bytes()
+	}
+	const live = "live?scope=current&minutes=5"
+	body := read(live, false)
+	var summary struct {
+		AsOf      time.Time `json:"as_of"`
+		RPM, TPM  int
+		CacheRate *float64           `json:"cache_rate"`
+		Output    codexLatencyResult `json:"output_tps"`
+		Duration  codexLatencyResult
+	}
+	if json.Unmarshal(body, &summary) != nil || summary.AsOf.Before(now) || summary.RPM != 2 || summary.TPM != 20 ||
+		summary.CacheRate == nil || *summary.CacheRate != 0.5 || summary.Output.Samples != 2 || summary.Output.AverageTPS == nil || *summary.Output.AverageTPS != 7 ||
+		summary.Duration.Samples != 3 || summary.Duration.Average == nil || *summary.Duration.Average != 1000 {
+		t.Fatalf("unexpected current-node aggregates: %+v", summary)
+	}
+	for _, key := range []string{"active", "total", "requests", "trend", "combinations", "models"} {
+		if bytes.Contains(body, []byte(`"`+key+`":`)) {
+			t.Errorf("unexpected %s in live summary", key)
+		}
+	}
+	var latency codexLatencyResult
+	if json.Unmarshal(read("latency?kind=output_tps&scope=current&minutes=5", false), &latency) != nil || latency.AsOf.Before(now) || latency.Samples != 2 || latency.AverageTPS == nil || *latency.AverageTPS != 7 || len(latency.Requests) != 2 || latency.Requests[0].ID != "hit" {
+		t.Fatal("output speed detail and summary differ")
+	}
+	var trend codexOverview
+	if json.Unmarshal(read("trend?scope=current", false), &trend) != nil || len(trend.Trend) != 60 {
+		t.Fatal("missing hourly trend")
+	}
+	var rpm int64
+	for _, point := range trend.Trend {
+		rpm += point.RPM
+	}
+	if rpm != 4 {
+		t.Fatalf("trend included another node or non-success: %d", rpm)
+	}
+	codexOverviewFixture(t, a, "late", now.Add(-time.Second), now, "success", nil)
+	if !bytes.Equal(body, read(live, false)) || json.Unmarshal(read(live, true), &summary) != nil || summary.RPM != 3 {
+		t.Fatal("manual refresh did not bypass the live cache")
+	}
+}
+
+func TestCodexPeriodSnapshotMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
+	a, b, db := testNodePair(t)
+	start := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	codexOverviewFixture(t, a, "previous", start.Add(-time.Microsecond), start, "success", codexOverviewTokens(9))
+	codexOverviewFixture(t, a, "free", start, start, "success", codexOverviewTokens(0))
+	codexOverviewFixture(t, a, "bad", start, start, "error", nil)
+	codexOverviewFixture(t, a, "stopped", start, start, "disconnected", nil)
+	codexOverviewFixture(t, a, "active", start, time.Time{}, "running", nil)
+	codexOverviewFixture(t, b, "tiny", start.Add(15*time.Minute), start.Add(16*time.Minute), "success", codexOverviewTokens(18))
+	codexOverviewFixture(t, b, "large", start, start, "success", codexOverviewTokens(9223372036854775807))
+	for _, query := range []string{
+		`INSERT INTO codex_relay_interruptions(request_id) VALUES ('stopped')`,
+		`UPDATE codex_relay_requests SET finished_at=NULL WHERE id='stopped'`,
+		`UPDATE codex_relay_request_details SET input_tokens=3,cached_tokens=4 WHERE request_id='bad'`,
+		`INSERT INTO codex_relay_request_costs(request_id,currency,estimate_amount) VALUES ('free','CNY','0'),('tiny','USD','0.000000000000000000000000000001'),('large','USD','123456789012345678901234567890123456'),('bad','CNY','invalid') ON DUPLICATE KEY UPDATE currency=VALUES(currency),estimate_amount=VALUES(estimate_amount)`,
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := start.Add(30 * time.Minute)
+	period, err := a.codexPeriod(t.Context(), "", "today", "auto", "", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if period.From == nil || !period.From.Equal(start) || period.Requests != (codexRequestSummary{Total: 5, Success: 3, Error: 1, Interrupted: 1}) || len(period.Trend) != 2 || period.Trend[0].Requests != 4 || period.Trend[1].Requests != 1 {
+		t.Fatalf("wrong period snapshot: %+v", period.Requests)
+	}
+	if period.Total.KnownSum == nil || *period.Total.KnownSum != "9223372036854775825" || period.Total.Missing != 2 || period.Output.KnownSum != nil || period.Output.Missing != 5 {
+		t.Fatal("missing or overflowing tokens")
+	}
+	if period.Estimated != 3 || period.Unestimated != 2 || !slices.Equal(period.Estimates, []codexPeriodEstimate{{"CNY", "0", 1}, {"USD", "123456789012345678901234567890123456.000000000000000000000000000001", 2}}) {
+		t.Fatalf("wrong estimates: %+v", period.Estimates)
+	}
+	if len(period.Reasons) != 4 || period.Reasons[0].Requests != 5 || period.Reasons[3].Requests != 1 {
+		t.Fatalf("wrong coverage: %+v", period.Reasons)
+	}
+	month, err := a.codexPeriod(t.Context(), "", "custom", "1mo", "2026-12-01T00:00:00+08:00", "2027-02-01T00:00:00+08:00", now)
+	if err != nil || len(month.Trend) != 2 || month.Trend[0].Requests != 6 || month.Trend[1].Requests != 0 {
+		t.Fatalf("month boundaries: %+v, %v", month.Trend, err)
+	}
+	items, err := a.codexPeriodRequestsPage(t.Context(), a.nodeID, "bucket", period.From.Format(time.RFC3339Nano), period.To.Format(time.RFC3339Nano), "official_price_missing", 1, 10, 0, now)
+	if err != nil || items.Total != 3 || len(items.Requests) != 3 {
+		t.Fatalf("current-node coverage drilldown: %d, %v", items.Total, err)
 	}
 }

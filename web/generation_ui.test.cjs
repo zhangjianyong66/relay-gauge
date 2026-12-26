@@ -224,7 +224,54 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     conclusions = updatedConclusions;
     groups = updatedGroups;
   }
-  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions, pelican_demands: demands });
+  const ordered = () => [...runs].sort((a,b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id);
+  const active = work => ["running", "queued"].includes(work.status);
+  const state = () => Response.json({
+    config: JSON.stringify(groups), works: JSON.stringify(runs.map(({id,status}) => [id,status])),
+    reviews: JSON.stringify([conclusions,runs.map(w => w.judgment)]), runs: runs.filter(active), pelican_demands: demands,
+  });
+  function workbench(path) {
+    const { pathname, searchParams: q } = new URL(path, window.location.origin);
+    const ids = [...new Set(runs.map(w => w.group_id))];
+    const history = id => ordered().filter(w => w.group_id === id);
+    const judgments = ids.map(group_id => {
+      const success = history(group_id).filter(w => w.status === "success");
+      return {group_id, judgment: success.find(w => w.judgment)?.judgment, pending: !success[0]?.judgment};
+    });
+    switch (pathname) {
+      case "/api/workbench/config": return Response.json({stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", config: JSON.stringify(groups)});
+      case "/api/workbench/changes": {
+        const read = nextRead;
+        nextRead = undefined;
+        return read?.promise ?? state();
+      }
+      case "/api/workbench/filter": return Response.json({
+        failed: judgments.filter(w => w.judgment === "fail").map(w => w.group_id), models: runs.map(w => w.model),
+        archived: ids.filter(id => !groups.some(g => g.id === id)).map(id => history(id)[0]),
+      });
+      case "/api/workbench/summary": {
+        const targets = q.get("groups").split(",").map(Number);
+        const selected = targets.map(id => {
+          const works = history(id).filter(w => !active(w) && (!q.get("model") || q.get("model") === w.model));
+          return works.find(w => w.status === "success") || works[0];
+        });
+        return Response.json({runs: selected.filter(Boolean), groups: judgments.filter(w => targets.includes(w.group_id)),
+          detection_conclusions: conclusions.filter(w => targets.includes(w.group_id))});
+      }
+      case "/api/workbench/history": {
+        const items = history(Number(q.get("group_id")));
+        const offset = q.has("anchor") ? items.findIndex(w => w.id === Number(q.get("anchor"))) : Number(q.get("cursor"));
+        return Response.json({runs: items.slice(offset, offset + 4), cursor: offset + 4 < items.length ? String(offset + 4) : ""});
+      }
+      case "/api/workbench/review": {
+        const current = runs.find(w => w.id === Number(q.get("id")));
+        const items = history(current?.group_id).filter(w => w.status === "success");
+        const i = items.indexOf(current);
+        return Response.json({current, previous: items[i-1], next: items[i+1], pending: items.slice(i+1).find(w => !w.judgment)});
+      }
+      default: throw new Error("unknown workbench read");
+    }
+  }
 
   const context = vm.createContext({
     createOfficialPrices: () => ({ open() {}, leave() {} }),
@@ -246,13 +293,12 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
       if (path.startsWith("/api/group-rankings/requests?")) {
         return relayRequests(new URLSearchParams(path.split("?")[1]), options);
       }
-      if (path.startsWith("/api/codex/overview?")) return Response.json({ requests: [], trend: [] });
+      if (path.startsWith("/api/workbench/")) return workbench(path);
+      if (path.startsWith("/api/codex/overview/live?")) return Response.json({
+        as_of: "2026-12-11T06:26:27Z", rpm: 0, tpm: 0, cache_rate: null,
+        output_tps: { samples: 0, average_tps: null }, duration: { samples: 0, average_ms: null },
+      });
       switch (path) {
-        case "/api/state": {
-          const read = nextRead;
-          nextRead = undefined;
-          return read?.promise ?? state();
-        }
         case "/api/detection/runs": {
           const response = deferred();
           submissions.push({ body: JSON.parse(options.body), ...response });
@@ -316,13 +362,16 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   vm.runInContext(detectionSource, context);
   vm.runInContext(relaySource, context);
   vm.runInContext(workspaceSource, context);
-  vm.runInContext("workspaceDataPage = 'groups'", context);
+  await settle();
+  const startupRequests = [...requests];
+  vm.runInContext("setWorkspaceDataPage('groups')", context);
   await settle();
   const workbenchTimers = () => [...timers].filter(([, timer]) => timer.callback.name === "loadState");
   const historyRow = (group) => vm.runInContext(
     `historyGroups.get(historyGroupKey(${JSON.stringify({ station_id: group.station_id ?? station.id, group_id: group.id })}))?.row`, context,
   );
   return {
+    startupRequests,
     submissions,
     defaultSaves,
     workspaceSettings,
@@ -369,6 +418,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     },
     updateState,
     async refresh(...updatedState) {
+      await settle();
       updateState(...updatedState);
       document.visibilityState = "visible";
       document.dispatchEvent(new Event("visibilitychange"));
@@ -418,6 +468,7 @@ test("作品预览可发起并取消活动模型指纹运行", async () => {
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(4).preview.click();
   await settle();
   const panel = page.node("preview-fingerprint");
@@ -603,6 +654,7 @@ test("history cards open request details and use the saved model in the preview 
   const page = await generationPage([item], [primary]);
   page.navigation("groups").click(); await settle();
   page.openRow(primary);
+  await settle();
   const card = page.node("history").querySelector(".history-card");
   card.querySelector("button").click(); await settle();
   assert.equal(page.node("run-detail-dialog").open, true);
@@ -648,7 +700,7 @@ test("group rankings show one entry per site and group with the selected scope, 
   };
   page.navigation("groups").click();
   await settle();
-  assert.equal(page.requests.at(-1), "/api/group-rankings?period=7d");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=7d");
   assert.deepEqual(groupList().map((group) => group.querySelector(".history-station").textContent), [station.name, station.name, otherSite.station_name]);
   assert.deepEqual(groupList().map((group) => value(group, "value")), ["×0", "×1", "—"]);
   assert.deepEqual(groupList().map((group) => value(group, "source")), ["计算倍率 · 80% 基准", "计算倍率 · 80% 基准 · 样本缓存率 90%", "缺少报价"]);
@@ -657,11 +709,12 @@ test("group rankings show one entry per site and group with the selected scope, 
   assert.ok(node("history-ranking-model").children.some((option) => option.value === "gpt-5.1"));
 
   await setFilter("history-ranking-period", "30d");
-  assert.equal(page.requests.at(-1), "/api/group-rankings?period=30d");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=30d");
   await setFilter("history-ranking-model", historical.model);
-  assert.equal(page.requests.at(-1), "/api/group-rankings?period=30d&model=openai%2Fgpt-4.1");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=30d&model=openai%2Fgpt-4.1");
   assert.deepEqual(groupList().map((group) => value(group, "value")), ["×0.25", "×2"]);
   const row = page.openRow(primary);
+  await settle();
   assert.equal(page.historyRow(primary).model.value, primary.model);
   const cards = row.querySelectorAll(".history-card");
   assert.deepEqual(cards.map((card) => card.querySelector(".run-model").textContent), [primary.model, historical.model]);
@@ -673,9 +726,9 @@ test("group rankings show one entry per site and group with the selected scope, 
   await settle();
   assert.deepEqual(groupList().map((group) => value(group, "value")), ["×0.25", "×2"]);
   await setFilter("history-ranking-period", "all");
-  assert.equal(page.requests.at(-1), "/api/group-rankings?period=all&model=openai%2Fgpt-4.1");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=all&model=openai%2Fgpt-4.1");
   await setFilter("history-ranking-model", "");
-  assert.equal(page.requests.at(-1), "/api/group-rankings?period=all");
+  assert.equal(page.requests.findLast(path => path.startsWith("/api/group-rankings?")), "/api/group-rankings?period=all");
   assert.equal(page.historyRow(primary).model.value, primary.model);
 });
 
@@ -735,11 +788,16 @@ test("exclude failed targets but keep unreviewed groups and prior passes", async
   checkbox.checked = true;
   checkbox.dispatchEvent(new Event("change"));
   await settle();
-  assert.equal(groups().length, 2);
-  assert.equal(groups().find(group => group.textContent.includes(secondary.name)).querySelector(".history-toggle").disabled, false);
-  assert.match(groups().find(group => group.textContent.includes(primary.name)).textContent, /上次过关 · 新作品待判断/);
-  const cards = page.openRow(primary).querySelectorAll(".history-card");
-  assert.deepEqual(cards.map((card) => card.querySelector(".run-model").textContent), [primary.model, otherModel.model, primary.model]);
+  assert.equal(groups().length, 1);
+  assert.match(groups()[0].textContent, /备用分组/);
+  checkbox.checked = false;
+  checkbox.dispatchEvent(new Event("change"));
+  await settle();
+  assert.match(groups().find(group => group.textContent.includes(primary.name)).textContent, /上次不过关 · 新作品待判断/);
+  page.openRow(primary);
+  await settle();
+  assert.deepEqual(page.row(primary).querySelectorAll(".history-card").map(card => card.querySelector(".run-model").textContent), [primary.model, otherModel.model, primary.model]);
+  checkbox.checked = true;
   model.value = otherModel.model;
   model.dispatchEvent(new Event("change"));
   await settle();
@@ -747,10 +805,10 @@ test("exclude failed targets but keep unreviewed groups and prior passes", async
   assert.match(groups()[0].textContent, /备用分组/);
   checkbox.checked = false;
   checkbox.dispatchEvent(new Event("change"));
-  assert.equal(groups().length, 2);
+  assert.equal(groups().length, 3);
 });
 
-test("an unjudged historical request keeps a failed-only catalog visible for its period", async () => {
+test("historical requests cannot override the latest group failure", async () => {
   const failed = { ...run(1, primary), judgment: "fail" };
   const page = await generationPage([failed], [primary], query => {
     const include = query.get("period") === "30d" && !query.has("model");
@@ -772,8 +830,7 @@ test("an unjudged historical request keeps a failed-only catalog visible for its
   period.value = "30d";
   period.dispatchEvent(new Event("change"));
   await settle();
-  assert.equal(page.node("history-count").textContent, "1");
-  assert.equal(page.node("history").querySelector(".history-toggle").disabled, false);
+  assert.equal(page.node("history-count").textContent, "0");
   const model = page.node("history-ranking-model");
   model.value = primary.model;
   model.dispatchEvent(new Event("change"));
@@ -812,8 +869,9 @@ test("a ranked group shows its request metrics and opens its latest successful w
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   assert.equal(row.querySelector(".history-card"), null);
   toggle.click();
+  await settle();
   const history = row.querySelector(".history-track");
-  assert.equal(history.querySelectorAll(".history-card").length, 6);
+  assert.equal(history.querySelectorAll(".history-card").length, 4);
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   assert.equal(row.querySelector(".history-detect"), null);
   assert.equal(row.querySelector(".history-generate").textContent, "生成");
@@ -832,13 +890,16 @@ test("group history is lazy, expands independently, survives polling and resets 
   assert.equal(page.node("history-count").textContent, "2");
   assert.equal(cards().length, 0);
   a.click();
+  await settle();
   const firstCard = cards()[0];
   b.click();
+  await settle();
   assert.equal(cards().length, 2);
   await page.refresh([first, second, run(3, secondary)]);
   assert.equal(cards()[0], firstCard);
   assert.equal(cards().length, 3);
   b.click();
+  await settle();
   assert.equal(cards().length, 1);
   assert.equal(a.getAttribute("aria-expanded"), "true");
   assert.equal(b.getAttribute("aria-expanded"), "false");
@@ -868,14 +929,16 @@ test("one group track keeps both models' cards and judgments when the generation
   page.navigation("groups").click();
   await settle();
   page.openRow(group);
+  await settle();
   const row = page.historyRow(group);
   const previewURLs = () => row.track.querySelectorAll("iframe").map((frame) => frame.src);
   const judgments = () => row.track.querySelectorAll(".run-judgment").map((label) => label.textContent);
   assert.deepEqual(previewURLs(), [6, 5, 4, 3].map((id) => `/api/runs/${id}/preview`));
   assert.deepEqual(judgments(), ["待判断", "待判断", "不过关", "过关"]);
   assert.match(row.conclusion.textContent, /上次过关/);
-  assert.match(row.more.textContent, /剩 2 条/);
+  assert.match(row.more.textContent, /显示更早记录/);
   row.more.click();
+  await settle();
   assert.deepEqual(previewURLs(), [6, 5, 4, 3, 2, 1].map((id) => `/api/runs/${id}/preview`));
 
   const oldFrame = row.cards.get(1).node.querySelector("iframe");
@@ -900,6 +963,7 @@ test("generation picker opens the full group list and filters only while typing"
   page.navigation("groups").click();
   await settle();
   page.openRow(group);
+  await settle();
   const { model, options, generate } = page.historyRow(group);
   const visible = () => options.children.filter(item => !item.hidden).map(item => item.textContent);
   const key = key => model.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key }));
@@ -937,6 +1001,7 @@ test("generation picker opens the full group list and filters only while typing"
 test("only thumbnails suppress scrolling and retain their sandbox", async () => {
   const page = await generationPage([run(1, primary)]);
   page.openRow(primary);
+  await settle();
   const frames = page.node("history").querySelectorAll("iframe");
   assert.equal(frames.length, 2);
   for (const frame of frames) {
@@ -955,7 +1020,9 @@ test("only saving changes the selected group default", async () => {
   page.navigation("groups").click();
   await settle();
   page.openRow(group);
+  await settle();
   page.openRow(secondary);
+  await settle();
   const row = page.historyRow(group);
   const otherRow = page.historyRow(secondary);
   assert.equal(row.model.value, primary.model);
@@ -991,6 +1058,7 @@ test("only saving changes the selected group default", async () => {
   freshPage.navigation("groups").click();
   await settle();
   freshPage.openRow(syncedGroup);
+  await settle();
   assert.equal(freshPage.historyRow(syncedGroup).model.value, manual);
   assert.equal(freshPage.historyRow(syncedGroup).defaultNote.hidden, false);
   assert.match(freshPage.historyRow(syncedGroup).defaultNote.textContent, /未找到/);
@@ -1003,6 +1071,7 @@ test("a rejected save retains the temporary model and leaves the saved default i
   page.navigation("groups").click();
   await settle();
   page.openRow(group);
+  await settle();
   const row = page.historyRow(group);
   page.selectModel(group, "gpt-5.2");
   page.rejectDefault("暂时无法保存。");
@@ -1032,7 +1101,7 @@ test("group detection expands the model selector without submitting", async () =
   const detect = group.querySelector(".history-group-detect");
   assert.equal(count.textContent, "1 个模型过关");
   assert.equal(count.hidden, false);
-  assert.equal(judgment.textContent, "待判断");
+  assert.equal(judgment.textContent, "上次过关 · 新作品待判断");
   assert.equal(detect.textContent, "检测");
   assert.equal(group.querySelector(".history-group-models").hidden, true);
   detect.click();
@@ -1042,13 +1111,14 @@ test("group detection expands the model selector without submitting", async () =
   assert.equal(page.historyRow(primary).model.value, primary.model);
   assert.equal(page.submissions.length, 0);
   page.openRow(primary);
+  await settle();
   page.selectModel(primary, secondary.model);
   const model = page.node("history-ranking-model");
   model.value = primary.model;
   model.dispatchEvent(new Event("change"));
   await settle();
   assert.equal(count.hidden, true);
-  assert.equal(judgment.textContent, "过关");
+  assert.equal(judgment.textContent, "上次过关 · 新作品待判断");
   detect.click();
   assert.equal(page.historyRow(primary).model.value, secondary.model);
   assert.equal(page.submissions.length, 0);
@@ -1141,7 +1211,7 @@ test("opening a group's request details returns to the same reviewed ranking and
 });
 
 test("a first failure refreshes filtered rankings and the request filter travels on each page", async () => {
-  const reviewed = { ...run(1, primary), judgment: "pass" };
+  const reviewed = { ...run(3, primary), judgment: "pass" };
   const next = run(2, { ...primary, model: secondary.model });
   const conclusion = (work, judgment) => ({
     station_id: station.id, group_id: primary.id, model: work.model,
@@ -1303,16 +1373,14 @@ test("the workbench exposes import, direct routing and generation controls witho
 
   const page = await generationPage([run(1, primary)]);
   assert.equal(page.navigation("detection"), undefined);
+  assert.deepEqual(page.startupRequests.filter(path => path.startsWith("/api/workbench/")), ["/api/workbench/config"]);
+  for (const name of ["overview/live", "overview/period", "active-requests", "relay-settings"]) {
+    assert.equal(page.startupRequests.filter(path => path.split("?")[0] === `/api/codex/${name}`).length, 1);
+  }
   const row = page.openRow(primary);
-  assert.deepEqual(page.requests, [
-    "/api/state",
-    "/api/codex/overview?scope=current",
-    "/api/codex/overview/latency?scope=current&kind=output_tps&minutes=5",
-    "/api/codex/overview/latency?scope=current&kind=duration&minutes=5",
-    "/api/codex/overview/period?scope=all&period=today&granularity=auto",
-    "/api/codex/active-requests?scope=current",
-    "/api/codex/relay-settings",
-  ]);
+  await settle();
+  assert.equal(page.requests.includes("/api/state"), false);
+  assert.equal(page.requests.filter(p => p === "/api/workbench/config").length, 1);
   assert.equal(row.querySelector(".history-generate").hidden, false);
   assert.equal(row.querySelector(".history-preview").querySelector("iframe").src, "/api/runs/1/preview");
   assert.doesNotMatch(row.textContent, /切到此分组|使用中/);
@@ -1349,8 +1417,10 @@ test("generation opens the first card immediately and keeps that card and both s
   const history = [run(2, primary), run(1, primary), run(4, secondary), run(3, secondary)];
   const page = await generationPage(history, [primary, secondary]);
   const row = page.openRow(primary);
+  await settle();
   const track = row.querySelector(".history-track");
   const otherTrack = page.openRow(secondary).querySelector(".history-track");
+  await settle();
   const oldCard = track.firstElementChild;
   const generate = row.querySelector(".history-generate");
   track.scrollLeft = 240;
@@ -1402,6 +1472,7 @@ test("generation opens the first card immediately and keeps that card and both s
 test("an empty row shows the first submission and restores the empty state after rejection", async () => {
   const page = await generationPage();
   const row = page.openRow(primary);
+  await settle();
   const track = row.querySelector(".history-track");
   const empty = row.querySelector(".history-empty");
   const generate = row.querySelector(".history-generate");
@@ -1428,6 +1499,7 @@ test("an empty row shows the first submission and restores the empty state after
 test("an accepted generation displays the failure reason on the same card", async () => {
   const page = await generationPage();
   const row = page.openRow(primary);
+  await settle();
   const track = row.querySelector(".history-track");
   row.querySelector(".history-generate").click();
   const card = track.firstElementChild;
@@ -1457,10 +1529,11 @@ test("streaming cards show receipt and advance local timing during silent polls"
   };
   const page = await generationPage([old]);
   const track = page.openRow(primary).querySelector(".history-track");
+  await settle();
   const oldPreview = track.firstElementChild.querySelector("iframe");
   assert.equal(track.firstElementChild.querySelector(".run-metrics").hidden, true);
   page.setNow(started + 1000);
-  await page.poll([waiting, old], 5000);
+  await page.poll([waiting, old], 30000);
 
   const card = track.firstElementChild;
   const metrics = card.querySelector(".run-metrics");
@@ -1504,6 +1577,7 @@ test("a state read that sees the new run before the submission response keeps on
   const history = run(1, primary);
   const page = await generationPage([history]);
   const row = page.openRow(primary);
+  await settle();
   const track = row.querySelector(".history-track");
   row.querySelector(".history-generate").click();
   const card = track.firstElementChild;
@@ -1530,6 +1604,7 @@ test("a state read that sees the new run before the submission response keeps on
 test("a conflicting submission reports rejection and shows the active run from the workbench state", async () => {
   const page = await generationPage();
   const row = page.openRow(primary);
+  await settle();
   const track = row.querySelector(".history-track");
   const generate = row.querySelector(".history-generate");
   generate.click();
@@ -1559,6 +1634,7 @@ test("waiting pelican demand shows merged reasons without blocking manual genera
   assert.equal(page.jobList.children.length, 1);
   assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*检测过期.*请求量达标/);
   assert.equal(page.openRow(primary).querySelector(".history-generate").disabled, false);
+  await settle();
   await page.refresh([]);
   assert.equal(page.progress.hidden, true);
 });
@@ -1566,7 +1642,9 @@ test("waiting pelican demand shows merged reasons without blocking manual genera
 test("separate workbench sessions follow the same queued run through completion", async () => {
   const pages = await Promise.all([generationPage(), generationPage()]);
   const tracks = pages.map(page => page.openRow(primary).querySelector(".history-track"));
+  await settle();
   for (const page of pages) page.openRow(primary).querySelector(".history-generate").click();
+  await settle();
   const cards = tracks.map(track => track.firstElementChild);
   const queued = [run(1, primary, "queued")];
   const releases = pages.map(page => page.delayState());
@@ -1580,6 +1658,7 @@ test("separate workbench sessions follow the same queued run through completion"
     const track = tracks[index];
     const card = track.firstElementChild;
     const generate = page.openRow(primary).querySelector(".history-generate");
+  await settle();
     assert.equal(track.children.length, 1);
     if (index === 0) assert.equal(card, cards[0]);
     else assert.notEqual(card, cards[1]);
@@ -1611,16 +1690,18 @@ test("an idle page discovers remote runs and preserves visible cards and scroll 
   const history = [run(4, primary), run(3, primary), run(2, primary), run(1, primary), run(5, secondary)];
   const page = await generationPage(history, [primary, secondary]);
   const row = page.openRow(primary);
+  await settle();
   const generate = row.querySelector(".history-generate");
   const track = row.querySelector(".history-track");
   const otherTrack = page.openRow(secondary).querySelector(".history-track");
+  await settle();
   const previews = track.querySelectorAll("iframe");
   track.scrollLeft = 243;
   otherTrack.scrollLeft = 65;
 
   const failedRun = run(6, primary, "running");
   const successfulRun = run(7, secondary, "queued");
-  await page.poll([failedRun, successfulRun, ...history], 5000);
+  await page.poll([failedRun, successfulRun, ...history], 30000);
   const card = track.firstElementChild;
   const otherCard = otherTrack.firstElementChild;
   assert.equal(card.querySelector(".run-status").textContent, "生成中");
@@ -1643,7 +1724,7 @@ test("an idle page discovers remote runs and preserves visible cards and scroll 
   assert.equal(otherTrack.scrollLeft, 65);
   assert.equal(generate.disabled, false);
 
-  await page.poll([run(8, primary, "queued"), failed, successful, ...history], 5000);
+  await page.poll([run(8, primary, "queued"), failed, successful, ...history], 30000);
   assert.equal(track.firstElementChild.querySelector(".run-status").textContent, "排队中");
   assert.equal(generate.disabled, true);
 
@@ -1657,6 +1738,7 @@ test("a conflicting older-model run appears in the same group track and locks it
   const olderModel = { ...primary, model: "gpt-4.1" };
   const page = await generationPage();
   const row = page.openRow(primary);
+  await settle();
   const track = row.querySelector(".history-track");
   row.querySelector(".history-generate").click();
 
@@ -1696,7 +1778,9 @@ test("failed and timed-out cards retry their original model in place and respect
   page.navigation("groups").click();
   await page.refresh([old, retest, first, active], conclusion);
   page.openRow(secondary);
+  await settle();
   page.openRow(primary);
+  await settle();
   const firstRow = page.historyRow(secondary);
   const retestRow = page.historyRow(primary);
   const preview = retestRow.cards.get(old.id).preview.querySelector("iframe");
@@ -1784,6 +1868,7 @@ test("opening and changing a historical review keeps the newer conclusion and fo
   const node = page.node;
   page.navigation("groups").click();
   const row = page.openRow(primary);
+  await settle();
   assert.match(page.historyRow(primary).conclusion.textContent, /上次过关 · 新作品待判断/);
   row.querySelectorAll(".history-card")
     .find((card) => card.querySelector("iframe")?.src === "/api/runs/1/preview")
@@ -1813,7 +1898,9 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
   page.navigation("groups").click();
   await settle();
   page.openRow(group);
+  await settle();
   page.historyRow(group).cards.get(3).preview.click();
+  await settle();
   assert.equal(page.node("single-preview").src, "/api/runs/3/preview");
   assert.equal(page.node("preview-previous").disabled, true);
   assert.equal(page.node("preview-next").disabled, false);
@@ -1827,6 +1914,7 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
   assert.match(page.node("preview-judgment").textContent, /待判断/);
 
   page.node("preview-next").click();
+  await settle();
   assert.equal(page.node("single-preview").src, "/api/runs/1/preview");
   assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass" }]);
   page.node("preview-previous").click();
@@ -1840,6 +1928,7 @@ test("没有更多待判断作品时保留当前预览并明确提示", async ()
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(2).preview.click();
   page.node("preview-pass").click();
   await settle();
@@ -1861,6 +1950,7 @@ test("保存判断失败时不切换预览作品", async () => {
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(1).preview.click();
   page.node("preview-pass").click();
   await settle();
@@ -2127,6 +2217,7 @@ async function fingerprintPreview(history) {
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(8).preview.click();
   await settle();
   return page;
@@ -2256,6 +2347,7 @@ test("作品预览旁证默认只读历史，明确点击后才提交", async ()
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(8).preview.click();
   await settle();
   assert.equal(submissions.length, 0);
@@ -2283,6 +2375,7 @@ test("作品预览旁证显示运行中的当前题次和已记录事实", async
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(8).preview.click();
   await settle();
   assert.match(page.node("preview-fingerprint-status").textContent, /采样中/);
@@ -2313,6 +2406,7 @@ test("作品预览旁证可以取消排队中的运行", async () => {
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
+  await settle();
   page.historyRow(primary).cards.get(8).preview.click();
   await settle();
   page.node("preview-fingerprint-start").click();
@@ -2322,4 +2416,146 @@ test("作品预览旁证可以取消排队中的运行", async () => {
   await settle();
   assert.deepEqual(writes, [{ id: 11, work_id: 8 }]);
   assert.equal(page.node("preview-fingerprint-cancel").hidden, true);
+});
+
+test("分组只读取当前页，游标和跨页评审不依赖全量状态，空闲和重复展开复用结果", async () => {
+  const history = Array.from({length: 13}, (_, i) => run(i + 1, primary));
+  const groups = [primary, ...Array.from({length: 12}, (_, i) => ({...secondary, id: 100 + i}))];
+  const page = await generationPage(history, groups);
+  page.navigation("groups").click();
+  await settle();
+  const calls = name => page.requests.filter(path => path.startsWith(`/api/workbench/${name}`));
+  assert.ok(!page.requests.includes("/api/state"));
+  assert.equal(calls("history").length, 0);
+  assert.equal(new URLSearchParams(calls("summary").at(-1).split("?")[1]).get("groups").split(",").length, 10);
+  page.openRow(primary);
+  await settle();
+  const row = page.historyRow(primary);
+  assert.equal(row.cards.size, 4);
+  const toggle = row.node.parent.parent.querySelector(".history-toggle");
+  toggle.click(); toggle.click();
+  await settle();
+  assert.equal(calls("history").length, 1);
+  const count = page.requests.length;
+  await page.poll(history, 30000);
+  assert.deepEqual(page.requests.slice(count), ["/api/workbench/changes"]);
+  row.cards.get(10).preview.click();
+  await settle();
+  page.node("preview-pass").click();
+  await settle();
+  assert.equal(page.node("single-preview").src, "/api/runs/9/preview");
+  page.node("preview-dialog").close();
+  row.more.click();
+  await settle();
+  assert.ok(calls("history").some(path => path.includes("&cursor=")));
+  assert.equal(row.cards.size, 8);
+  const before = calls("config").length;
+  page.node("history-refresh").click();
+  await settle();
+  assert.equal(calls("config").length, before + 1);
+  await page.context.focusGroupDetectionTarget({...history[0], run_id: 1});
+  assert.ok(calls("history").some(path => path.includes("&anchor=1")));
+  assert.ok(row.cards.has(1));
+  page.hide();
+});
+
+test("隐藏中止在途历史，恢复后补读；游标过期不拼接旧页", async () => {
+  const history = Array.from({ length: 9 }, (_, i) => run(i + 1, primary));
+  const page = await generationPage(history, [primary]);
+  page.navigation("groups").click();
+  await settle();
+  const original = page.context.fetch;
+  const held = deferred();
+  const reads = [];
+  page.context.fetch = (path, options) => {
+    if (path.startsWith("/api/workbench/history?")) {
+      reads.push(options.signal);
+      if (reads.length === 1) return held.promise;
+      if (reads.length === 3) return Response.json({ error: "历史已变化" }, { status: 409 });
+    }
+    return original(path, options);
+  };
+  page.openRow(primary);
+  const row = page.historyRow(primary);
+  page.hide();
+  assert.equal(reads[0].aborted, true);
+  await page.refresh(history);
+  held.resolve(Response.json({runs: []}));
+  await settle();
+  assert.equal(row.cards.size, 4);
+  row.more.click();
+  await settle();
+  assert.equal(reads.length, 4);
+  assert.equal(row.cards.size, 4);
+  row.more.click();
+  await settle();
+  assert.equal(row.cards.size, 8);
+});
+
+test("收起分组取消历史，关闭评审中止导航和旁证读取", async () => {
+  const page = await generationPage([run(1, primary)], [primary]);
+  page.navigation("groups").click();
+  await settle();
+  const original = page.context.fetch;
+  const held = deferred();
+  const signals = [];
+  page.context.fetch = (path, options) => {
+    if ((path.includes("/history?") && !signals.length) || path.includes("/review?") || path.includes("/model-fingerprint/")) {
+      signals.push(options.signal);
+      return held.promise;
+    }
+    return original(path, options);
+  };
+  page.openRow(primary);
+  const row = page.historyRow(primary);
+  const toggle = row.node.parent.parent.querySelector(".history-toggle");
+  toggle.click();
+  assert.equal(signals[0].aborted, true);
+  toggle.click();
+  await settle();
+  row.cards.get(1).preview.click();
+  page.node("preview-dialog").close();
+  assert.equal(signals.length, 4);
+  assert.ok(signals.every(signal => signal.aborted));
+  held.resolve(Response.json({runs: []}));
+  await settle();
+});
+
+test("异常通知可定位被筛掉的旧作，重试沿用原模型，返回最近作品恢复四条", async () => {
+  const timeout = run(1, { ...primary, model: secondary.model }, "timeout");
+  const history = [timeout, ...Array.from({ length: 8 }, (_, i) => run(i + 2, primary))];
+  history.at(-1).judgment = "fail";
+  const page = await generationPage(history, [primary, secondary]);
+  page.navigation("groups").click();
+  const hide = page.node("history-passed-only");
+  hide.checked = true;
+  hide.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(page.node("history-count").textContent, "1");
+  const original = page.context.fetch;
+  page.context.fetch = (path, options) => {
+    if (path === "/api/notifications/summary") return Response.json({ latest_id: 1, unread: 0 });
+    if (path.startsWith("/api/notifications?")) return Response.json({ items: [
+      { id: 1, event: "manual_failed", run: timeout, result: "timeout", read: true, created_ms: Date.now() },
+    ] });
+    return original(path, options);
+  };
+  page.node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), page.context);
+  page.node("notification-bell").click();
+  await settle();
+  page.node("notification-list").children[0].click();
+  await settle();
+  const row = page.historyRow(primary);
+  assert.equal(hide.checked, false);
+  assert.equal(page.node("history-count").textContent, "2");
+  assert.ok(row.cards.has(1));
+  assert.equal(row.collapse.textContent, "返回最近作品");
+  row.cards.get(1).retry.click();
+  assert.equal(page.submissions[0].body.model, timeout.model);
+  page.submissions[0].resolve(Response.json({ error: "合成拒绝" }, { status: 400 }));
+  await settle();
+  row.collapse.click();
+  await settle();
+  assert.deepEqual([...row.cards.keys()], [9, 8, 7, 6]);
 });

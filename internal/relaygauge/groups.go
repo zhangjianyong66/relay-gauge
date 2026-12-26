@@ -211,7 +211,7 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 		station.Model = strings.TrimSpace(groups[0].Model)
 	}
 
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		baseURLChanged := false
 		if input.ID == nil {
 			result, err := tx.ExecContext(ctx, `INSERT INTO stations (name, base_url, model, api_key)
@@ -532,7 +532,7 @@ func loadGroupModelCache(ctx context.Context, tx *sql.Tx, groupID int64, baseURL
 }
 
 func (s *store) saveGroupModels(stationID, groupID int64, baseURL, queriedKey string, models []string) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		key, _, err := s.readGroupCredentials(ctx, tx, stationID, groupID, baseURL)
 		if err != nil {
 			return err
@@ -657,7 +657,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	timeouts := defaultDetectionTimeoutSettings
 	var autoRetries int
 	var autoGeneration uint64
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}

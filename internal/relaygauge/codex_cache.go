@@ -16,6 +16,7 @@ import (
 const codexCacheUsageJoin = ` LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id`
 
 const (
+	codexCacheSample      = `(input_status = 'valid' AND input_tokens > 0 AND cached_status IN ('valid', 'missing'))`
 	codexCacheInputStatus = `COALESCE(u.input_status, CASE
 		WHEN d.input_tokens IS NULL THEN 'missing'
 		WHEN d.input_tokens < 0 THEN 'invalid'
@@ -38,24 +39,31 @@ const (
 )
 
 type codexCacheFilter struct {
-	node      string
-	minutes   int
-	model     string
-	stationID *int64
-	groupID   *int64
-	protocol  string
-	asOf      time.Time
-	minute    *time.Time
-	page      int
-	pageSize  int
+	node             string
+	combinationsOnly bool
+	minutes          int
+	model            string
+	stationID        *int64
+	groupID          *int64
+	protocol         string
+	asOf             time.Time
+	minute           *time.Time
+	page             int
+	pageSize         int
 }
 
 func parseCodexCacheFilter(query url.Values, details bool) (codexCacheFilter, error) {
 	filter := codexCacheFilter{minutes: 15, page: 1, pageSize: 3}
-	for _, name := range []string{"scope", "minutes", "model", "station_id", "group_id", "protocol", "as_of", "minute", "page", "page_size"} {
+	for _, name := range []string{"scope", "view", "minutes", "model", "station_id", "group_id", "protocol", "as_of", "minute", "page", "page_size"} {
 		if len(query[name]) > 1 {
 			return filter, validationError("缓存统计筛选参数重复。")
 		}
+	}
+	if query.Has("view") {
+		if details || query.Get("view") != "combinations" {
+			return filter, validationError("缓存统计视图无效。")
+		}
+		filter.combinationsOnly = true
 	}
 	if raw := query.Get("minutes"); raw != "" {
 		minutes, err := strconv.Atoi(raw)
@@ -167,18 +175,22 @@ type codexCacheGroupOption struct {
 	Name      string `json:"name"`
 }
 
+type codexCachePage struct {
+	AsOf         time.Time               `json:"as_of"`
+	From         time.Time               `json:"from"`
+	Combinations []codexCacheCombination `json:"combinations"`
+	Total        int64                   `json:"total"`
+	Page         int                     `json:"page"`
+	PageSize     int                     `json:"page_size"`
+}
+
 type codexCacheResult struct {
-	AsOf         time.Time                 `json:"as_of"`
-	From         time.Time                 `json:"from"`
-	Summary      codexCacheMetrics         `json:"summary"`
-	Trend        []codexCacheMinute        `json:"trend"`
-	Combinations []codexCacheCombination   `json:"combinations"`
-	Total        int64                     `json:"total"`
-	Page         int                       `json:"page"`
-	PageSize     int                       `json:"page_size"`
-	Models       []string                  `json:"models"`
-	Stations     []codexCacheStationOption `json:"stations"`
-	Groups       []codexCacheGroupOption   `json:"groups"`
+	codexCachePage
+	Summary  codexCacheMetrics         `json:"summary"`
+	Trend    []codexCacheMinute        `json:"trend"`
+	Models   []string                  `json:"models"`
+	Stations []codexCacheStationOption `json:"stations"`
+	Groups   []codexCacheGroupOption   `json:"groups"`
 }
 
 type codexCacheRequestPage struct {
@@ -209,6 +221,10 @@ func (h *benchmarkHandler) getCodexCache(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	result, err := h.workspace.codexCacheStats(r.Context(), filter)
+	if filter.combinationsOnly {
+		writeStoreResult(w, http.StatusOK, result.codexCachePage, err)
+		return
+	}
 	writeStoreResult(w, http.StatusOK, result, err)
 }
 
@@ -240,37 +256,14 @@ func (f codexCacheFilter) conditions(node string, omit string) (string, []any) {
 	return " WHERE " + strings.Join(conditions, " AND "), args
 }
 
-func (f codexCacheFilter) sampleConditions() (string, []any) {
-	conditions := []string{"status = 'success'", "finished_at >= ?", "finished_at <= ?"}
-	args := []any{f.asOf.Add(-time.Duration(f.minutes) * time.Minute), f.asOf}
-	if f.node != "" {
-		conditions = append(conditions, "EXISTS (SELECT 1 FROM codex_relay_request_nodes n WHERE n.request_id=samples.id AND n.node_id=?)")
-		args = append(args, f.node)
-	}
-	if f.model != "" {
-		conditions = append(conditions, "CAST(model AS BINARY) = CAST(? AS BINARY)")
-		args = append(args, []byte(f.model))
-	}
-	if f.protocol != "" {
-		conditions = append(conditions, "protocol = ?")
-		args = append(args, f.protocol)
-	}
-	if f.stationID != nil {
-		conditions = append(conditions, "station_id = ?")
-		args = append(args, *f.stationID)
-	}
-	if f.groupID != nil {
-		conditions = append(conditions, "group_id = ?")
-		args = append(args, *f.groupID)
-	}
-	return " WHERE " + strings.Join(conditions, " AND "), args
-}
-
 func (s *store) codexCacheStats(ctx context.Context, filter codexCacheFilter) (codexCacheResult, error) {
 	result := codexCacheResult{
-		AsOf: filter.asOf, From: filter.asOf.Add(-time.Duration(filter.minutes) * time.Minute),
-		Trend: []codexCacheMinute{}, Combinations: []codexCacheCombination{}, Models: []string{},
-		Stations: []codexCacheStationOption{}, Groups: []codexCacheGroupOption{}, Page: filter.page, PageSize: filter.pageSize,
+		codexCachePage: codexCachePage{
+			AsOf: filter.asOf, From: filter.asOf.Add(-time.Duration(filter.minutes) * time.Minute),
+			Page: filter.page, PageSize: filter.pageSize, Combinations: []codexCacheCombination{},
+		},
+		Trend: []codexCacheMinute{}, Models: []string{},
+		Stations: []codexCacheStationOption{}, Groups: []codexCacheGroupOption{},
 	}
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
@@ -279,63 +272,30 @@ func (s *store) codexCacheStats(ctx context.Context, filter codexCacheFilter) (c
 		return result, err
 	}
 	defer tx.Rollback()
-	where, args := filter.sampleConditions()
+	where, args := filter.conditions(filter.node, "")
 	base := `WITH base AS (
-		SELECT r.id, CAST(r.model AS BINARY) AS model, r.group_name, r.finished_at, r.status, ` + codexCacheStationID + ` AS station_id,
+		SELECT CAST(r.model AS BINARY) AS model, r.group_name, r.finished_at, ` + codexCacheStationID + ` AS station_id,
 			` + codexCacheStationName + ` AS station_name, ` + codexRequestGroupID + ` AS group_id,
-			COALESCE(NULLIF(d.protocol, ''), 'responses') AS protocol, d.input_tokens, d.cached_tokens,
+			d.input_tokens, d.cached_tokens,
 			` + codexCacheInputStatus + ` AS input_status, ` + codexCacheCachedStatus + ` AS cached_status
-		` + codexRequestJoins + codexCacheUsageJoin + `
+		` + codexMetricJoins + codexCacheUsageJoin + where + `
 	), samples AS (
-		SELECT base.*, (input_status = 'valid' AND input_tokens > 0 AND cached_status IN ('valid', 'missing')) AS cache_sample,
+		SELECT base.*, ` + codexCacheSample + ` AS cache_sample,
 			(input_status = 'invalid' OR cached_status = 'invalid') AS invalid_usage
 		FROM base
 	)`
 	joins := base + ` SELECT `
-	if err := scanCodexCacheMetrics(tx.QueryRowContext(ctx, joins+cacheMetricsSQL+` FROM samples`+where, args...), &result.Summary); err != nil {
-		return result, err
-	}
-	// A missing cached_tokens field is a zero-hit sample when input_tokens is usable.
-	result.Summary.CacheRate = cacheRate(result.Summary.CachedTokens, result.Summary.InputTokens)
-	startMinute := result.From.Truncate(time.Minute)
-	endMinute := result.AsOf.Truncate(time.Minute)
-	for minute := startMinute; !minute.After(endMinute); minute = minute.Add(time.Minute) {
-		result.Trend = append(result.Trend, codexCacheMinute{Minute: minute, codexCacheMetrics: codexCacheMetrics{CachedTokens: "0", InputTokens: "0"}})
-	}
-	rows, err := tx.QueryContext(ctx, joins+`DATE_FORMAT(finished_at, '%Y-%m-%d %H:%i:00') AS minute, `+
-		cacheMetricsSQL+` FROM samples`+where+` GROUP BY minute ORDER BY minute`, args...)
-	if err != nil {
-		return result, err
-	}
-	for rows.Next() {
-		var minuteValue string
-		var metrics codexCacheMetrics
-		if err := scanCodexCacheMetrics(rows, &metrics, &minuteValue); err != nil {
-			rows.Close()
+	if !filter.combinationsOnly {
+		if err := readCodexCacheTrend(ctx, tx, joins, args, &result); err != nil {
 			return result, err
 		}
-		minute, err := time.ParseInLocation("2006-01-02 15:04:00", minuteValue, time.UTC)
-		if err != nil {
-			rows.Close()
+		if err := cacheDimensionOptions(ctx, tx, filter, &result); err != nil {
 			return result, err
 		}
-		metrics.CacheRate = cacheRate(metrics.CachedTokens, metrics.InputTokens)
-		index := int(minute.Sub(startMinute) / time.Minute)
-		if index >= 0 && index < len(result.Trend) {
-			result.Trend[index].codexCacheMetrics = metrics
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return result, err
-	}
-	if err := rows.Close(); err != nil {
-		return result, err
 	}
 	groupQuery := joins + `model, station_id, MAX(station_name), group_id, MAX(group_name), ` + cacheMetricsSQL +
-		` FROM samples` + where + ` GROUP BY model, station_id, group_id ORDER BY COUNT(*) DESC, model, MAX(station_name), MAX(group_name), station_id, group_id`
-	countQuery := base + ` SELECT COUNT(*) FROM (SELECT model, station_id, group_id FROM samples` + where +
-		` GROUP BY model, station_id, group_id) combinations`
+		` FROM samples GROUP BY model, station_id, group_id ORDER BY COUNT(*) DESC, model, MAX(station_name), MAX(group_name), station_id, group_id`
+	countQuery := base + ` SELECT COUNT(*) FROM (SELECT model, station_id, group_id FROM samples GROUP BY model, station_id, group_id) combinations`
 	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
@@ -370,10 +330,36 @@ func (s *store) codexCacheStats(ctx context.Context, filter codexCacheFilter) (c
 	if result.Total == 0 {
 		result.Page = 1
 	}
-	if err := cacheDimensionOptions(ctx, tx, filter, &result); err != nil {
-		return result, err
-	}
 	return result, tx.Commit()
+}
+
+func readCodexCacheTrend(ctx context.Context, tx *sql.Tx, joins string, args []any, result *codexCacheResult) error {
+	result.Summary = codexCacheMetrics{CachedTokens: "0", InputTokens: "0"}
+	startMinute := result.From.Truncate(time.Minute)
+	endMinute := result.AsOf.Truncate(time.Minute)
+	for minute := startMinute; !minute.After(endMinute); minute = minute.Add(time.Minute) {
+		result.Trend = append(result.Trend, codexCacheMinute{Minute: minute, codexCacheMetrics: codexCacheMetrics{CachedTokens: "0", InputTokens: "0"}})
+	}
+	rows, err := tx.QueryContext(ctx, joins+`TIMESTAMPDIFF(MINUTE, ?, finished_at) AS slot, `+
+		cacheMetricsSQL+` FROM samples GROUP BY slot WITH ROLLUP`, append(args, startMinute)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var slot sql.NullInt64
+		var metrics codexCacheMetrics
+		if err := scanCodexCacheMetrics(rows, &metrics, &slot); err != nil {
+			return err
+		}
+		metrics.CacheRate = cacheRate(metrics.CachedTokens, metrics.InputTokens)
+		if !slot.Valid {
+			result.Summary = metrics
+		} else {
+			result.Trend[slot.Int64].codexCacheMetrics = metrics
+		}
+	}
+	return rows.Err()
 }
 
 func cacheRate(cached, input json.Number) *float64 {
@@ -402,7 +388,7 @@ func scanCodexCacheMetrics(row cacheMetricScanner, metrics *codexCacheMetrics, p
 func cacheDimensionOptions(ctx context.Context, tx *sql.Tx, filter codexCacheFilter, result *codexCacheResult) error {
 	modelWhere, modelArgs := filter.conditions(filter.node, "model")
 	modelRows, err := tx.QueryContext(ctx, `SELECT DISTINCT CAST(r.model AS BINARY)`+
-		codexRequestJoins+codexCacheUsageJoin+modelWhere+` ORDER BY 1`, modelArgs...)
+		codexMetricJoins+modelWhere+` ORDER BY 1`, modelArgs...)
 	if err != nil {
 		return err
 	}
@@ -423,7 +409,7 @@ func cacheDimensionOptions(ctx context.Context, tx *sql.Tx, filter codexCacheFil
 	}
 	stationWhere, stationArgs := filter.conditions(filter.node, "station")
 	stationRows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+codexCacheStationID+`, `+codexCacheStationName+
-		codexRequestJoins+codexCacheUsageJoin+stationWhere+` ORDER BY 2, 1`, stationArgs...)
+		codexMetricJoins+stationWhere+` ORDER BY 2, 1`, stationArgs...)
 	if err != nil {
 		return err
 	}
@@ -444,7 +430,7 @@ func cacheDimensionOptions(ctx context.Context, tx *sql.Tx, filter codexCacheFil
 	}
 	groupWhere, groupArgs := filter.conditions(filter.node, "group")
 	groupRows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+codexRequestGroupID+`, `+codexCacheStationID+`, r.group_name`+
-		codexRequestJoins+codexCacheUsageJoin+groupWhere+` ORDER BY 2, 3, 1`, groupArgs...)
+		codexMetricJoins+groupWhere+` ORDER BY 2, 3, 1`, groupArgs...)
 	if err != nil {
 		return err
 	}
@@ -493,7 +479,7 @@ func (s *store) codexCacheRequests(ctx context.Context, filter codexCacheFilter)
 			args = append(args, minuteTo)
 		}
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)`+codexRequestJoins+codexCacheUsageJoin+where, args...).Scan(&result.Total); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)`+codexMetricJoins+where, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
 	if result.Total > 0 {

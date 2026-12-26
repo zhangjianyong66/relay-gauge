@@ -115,6 +115,7 @@ func (s *store) dispatchNextGeneration() bool {
 	if err != nil || task.id == 0 {
 		return false
 	}
+	s.signalWorkbench()
 	delete(s.pendingTasks, task.id)
 	s.group.Go(func() { s.completeRun(task) })
 	return true
@@ -147,13 +148,21 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 	if err := notifyInterruptedRuns(ctx, tx, instance); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE generation_jobs SET phase = 'finished'
+	result, err := tx.ExecContext(ctx, `UPDATE generation_jobs SET phase = 'finished'
 		WHERE instance_id = ? AND phase IN ('queued', 'running')`, instance)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n > 0 {
+		_, err = tx.ExecContext(ctx, worksChanged)
+	}
 	return err
 }
 
 func (s *store) reapStoppedInstances() error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	var changed bool
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT instance_id FROM (SELECT instance_id FROM generation_jobs WHERE phase IN ('queued', 'running')
 			UNION SELECT accepted_instance FROM model_fingerprint_runs WHERE status IN ('queued','running')) owners
             WHERE IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), instance_id)) = 1`, instanceLockPrefix)
@@ -178,6 +187,7 @@ func (s *store) reapStoppedInstances() error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
+		changed = true
 		for _, instance := range stopped {
 			if err := failInstanceRuns(ctx, tx, instance); err != nil {
 				return err
@@ -185,4 +195,8 @@ func (s *store) reapStoppedInstances() error {
 		}
 		return nil
 	})
+	if err == nil && changed {
+		s.signalWorkbench()
+	}
+	return err
 }

@@ -47,7 +47,7 @@ func (s *store) saveGroupDefaultGenerationModel(target detectionTarget) error {
 	if err := validateGPTModel(target.Model); err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var groupID int64
 		var unavailable bool
 		err := tx.QueryRowContext(ctx, `SELECT g.id, COALESCE(b.unavailable, 0) FROM station_groups g
@@ -76,7 +76,7 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 	if !validJudgment(judgment) {
 		return validationError("请选择过关或不过关。")
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.workbenchWrite(context.Background(), reviewsChanged, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
@@ -135,7 +135,10 @@ func loadDetectionTargets(ctx context.Context, tx *sql.Tx, scope detectionTarget
 
 func loadDetectionConclusions(ctx context.Context, tx *sql.Tx, scope detectionTarget, includePending bool) ([]detectionConclusion, error) {
 	// All-model rankings also need to know about models with unreviewed works.
-	query := `SELECT r.id, r.station_id, g.id, r.model, r.created_at, d.judgment
+	query := `SELECT id,station_id,group_id,model,created_at,judgment FROM (
+        SELECT r.id, r.station_id, g.id AS group_id, r.model, r.created_at, d.judgment,
+        ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model ORDER BY ` + workTimeSQL + ` DESC,r.id DESC) AS latest,
+        ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model ORDER BY d.judgment IS NULL,` + workTimeSQL + ` DESC,r.id DESC) AS judged
 		FROM runs r JOIN run_groups rg ON rg.run_id = r.id
 		JOIN station_groups g ON g.id = rg.group_id AND g.station_id = r.station_id
 		LEFT JOIN run_detection d ON d.run_id = r.id
@@ -152,6 +155,7 @@ func loadDetectionConclusions(ctx context.Context, tx *sql.Tx, scope detectionTa
 		query += " AND BINARY r.model = ?"
 		args = append(args, scope.Model)
 	}
+	query += ") evidence WHERE latest=1 OR (judged=1 AND judgment IS NOT NULL)"
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

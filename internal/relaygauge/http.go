@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
@@ -258,6 +259,8 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		h.streamCodexActiveRequests(w, r)
 	case "/api/codex/overview", "/api/codex/overview/minute":
 		h.getCodexOverview(w, r, path == "/api/codex/overview/minute")
+	case "/api/codex/overview/live", "/api/codex/overview/trend":
+		h.getCodexLive(w, r, path == "/api/codex/overview/trend")
 	case "/api/codex/overview/latency":
 		h.getCodexLatency(w, r)
 	case "/api/codex/overview/period":
@@ -304,6 +307,10 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		h.feishuSettings(w, r, nil)
 	case "/api/notifications/browser":
 		h.browserNotifications(w, r)
+	case "/api/workbench/events":
+		h.workbenchEvents(w, r)
+	case "/api/workbench/changes", "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary", "/api/workbench/history", "/api/workbench/review":
+		h.getWorkbench(w, r)
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
@@ -380,23 +387,30 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		previewPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
 		id, hasSuffix := strings.CutSuffix(previewPath, "/preview")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {
-			h.preview(w, id)
+			h.preview(w, r, id)
 			return
 		}
 		detailID, detailPath := strings.CutSuffix(previewPath, "/details")
 		if hasPrefix && detailPath && strings.Trim(detailID, "0123456789") == "" && detailID != "" {
-			state, err := h.store.state()
+			id, err := strconv.ParseInt(detailID, 10, 64)
+			if err != nil || id <= 0 {
+				writeError(w, http.StatusNotFound, "检测请求不存在。")
+				return
+			}
+			if h.workspace == nil {
+				writeError(w, http.StatusServiceUnavailable, "检测详情暂不可用。")
+				return
+			}
+			current, err := h.workspace.workbenchRead(r, func(ctx context.Context, tx *sql.Tx) (any, error) {
+				var state benchmarkState
+				err := loadRunDetails(ctx, tx, &state, id)
+				return state.Runs, err
+			})
 			if err != nil {
 				writeStoreResult(w, http.StatusOK, nil, err)
 				return
 			}
-			current, ok := state.(benchmarkState)
-			if !ok {
-				writeError(w, http.StatusServiceUnavailable, "检测详情暂不可用。")
-				return
-			}
-			id, _ := strconv.ParseInt(detailID, 10, 64)
-			for _, run := range current.Runs {
+			for _, run := range current.([]runView) {
 				if run.ID == id {
 					writeJSON(w, http.StatusOK, struct {
 						runView
@@ -1046,13 +1060,26 @@ func (h *benchmarkHandler) models(w http.ResponseWriter, r *http.Request, data m
 	writeJSON(w, http.StatusOK, map[string][]string{"models": models})
 }
 
-func (h *benchmarkHandler) preview(w http.ResponseWriter, rawID string) {
+func (h *benchmarkHandler) preview(w http.ResponseWriter, r *http.Request, rawID string) {
 	id, err := strconv.ParseInt(rawID, 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusNotFound, "作品尚未生成或不存在。")
 		return
 	}
-	html, err := h.store.preview(id)
+	var html string
+	if h.workspace == nil {
+		html, err = h.store.preview(id)
+	} else {
+		var result any
+		result, err = h.workspace.workbenchRead(r, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			var body string
+			err := tx.QueryRowContext(ctx, "SELECT html FROM runs WHERE id = ? AND status = 'success'", id).Scan(&body)
+			return body, err
+		})
+		if err == nil {
+			html = result.(string)
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "作品尚未生成或不存在。")
 		return

@@ -93,7 +93,9 @@ func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "全部分组的倍率排名暂不可用。")
 		return
 	}
-	result, err := h.workspace.listGroupRankingsFiltered(r.Context(), since, model, passedOnly, excludeFailed)
+	result, err := h.workspace.shareWorkbenchRead(r, func(ctx context.Context, _ uint64) (any, error) {
+		return h.workspace.listGroupRankingsFiltered(ctx, since, model, passedOnly, excludeFailed)
+	})
 	writeStoreResult(w, http.StatusOK, result, err)
 }
 
@@ -270,18 +272,15 @@ func (g groupRanking) sortRate() float64 {
 // judged successful work across all models. Newer unjudged work does not replace
 // the latest judgment.
 func loadLatestFailedGroupJudgments(ctx context.Context, tx *sql.Tx) (map[detectionTarget]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT r.station_id, g.id, d.judgment
-		FROM runs r JOIN run_groups rg ON rg.run_id = r.id
-		JOIN station_groups g ON g.id = rg.group_id AND g.station_id = r.station_id
-		JOIN run_detection d ON d.run_id = r.id AND d.judgment IS NOT NULL
-		WHERE r.status = 'success'
-		ORDER BY r.station_id, g.id, r.created_at DESC, r.id DESC`)
+	rows, err := tx.QueryContext(ctx, `SELECT station_id,group_id,judgment FROM (
+  SELECT r.station_id,rg.group_id,d.judgment,ROW_NUMBER() OVER (PARTITION BY g.id ORDER BY `+workTimeSQL+` DESC,r.id DESC) AS position_in_group
+  `+workScopeSQL+`WHERE r.status='success' AND d.judgment IS NOT NULL) verdict WHERE position_in_group=1`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	failed := make(map[detectionTarget]bool)
-	seen := make(map[detectionTarget]bool)
+
 	for rows.Next() {
 		var target detectionTarget
 		var judgment string
@@ -289,10 +288,7 @@ func loadLatestFailedGroupJudgments(ctx context.Context, tx *sql.Tx) (map[detect
 			return nil, err
 		}
 		key := detectionTarget{StationID: target.StationID, GroupID: target.GroupID}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
+
 		failed[key] = judgment == "fail"
 	}
 	return failed, rows.Err()

@@ -1,0 +1,340 @@
+package relaygauge
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"relaygauge/internal/dbtraffic"
+)
+
+func TestWorkbenchMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	var inputs []GroupInput
+	for i := 1; i <= 10; i++ {
+		inputs = append(inputs, GroupInput{Name: fmt.Sprintf("组合 %d", i), Model: "gpt-5", APIKey: "synthetic"})
+	}
+	saved, err := s.saveStation(StationInput{Name: "演示", BaseURL: "https://fixture.example/v1", Groups: inputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	group, other := station.Groups[0].ID, station.Groups[1].ID
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	get := func(path string, status int, out any) {
+		t.Helper()
+		resp := callWeb(h, httptest.NewRequest(http.MethodGet, path, nil), cookie)
+		if resp.Code != status {
+			t.Fatalf("%s: status %d, want %d", path, resp.Code, status)
+		}
+		if out != nil {
+			if err := json.Unmarshal(resp.Body.Bytes(), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id := 1; id <= 10; id++ {
+		gid := group
+		if id == 10 {
+			gid = other
+		}
+		created := "2026-01-01T00:00:00.100Z"
+		if id == 9 {
+			created = "2026-01-01T01:00:00+08:00"
+		}
+		exec(`INSERT INTO runs(id,station_id,station_name,base_url,model,created_at,status,html) VALUES(?,?,'演示','',?,?,'success','synthetic')`, id, station.ID, fmt.Sprintf("gpt-5.%d", id%2), created)
+		exec(`INSERT INTO run_groups(run_id,group_id,group_name) VALUES(?,?,'组')`, id, gid)
+	}
+	exec(`INSERT INTO run_detection(run_id,judgment) VALUES (5,'pass'),(6,'fail'),(9,'pass')`)
+	var legacy, config benchmarkState
+	get("/api/state", 200, &legacy)
+	if len(legacy.Runs) != 10 || len(legacy.DetectionConclusions) != 3 || legacy.Runs[0].ID != 10 || legacy.Runs[9].ID != 1 || legacy.Prompt == "" {
+		t.Fatal("legacy history was truncated")
+	}
+	get("/api/workbench/config", 200, &config)
+	if len(config.Stations) != 1 || len(config.Stations[0].Groups) != 10 || config.Prompt == "" || config.Runs != nil || config.DetectionConclusions != nil {
+		t.Fatal("configuration must not fetch works")
+	}
+	var detail runView
+	get("/api/runs/5/details", 200, &detail)
+	if detail.ID != 5 || detail.Judgment == nil || *detail.Judgment != "pass" {
+		t.Fatal("missing historical details")
+	}
+	get("/api/runs/999/details", 404, nil)
+	get("/api/runs/999/preview", 404, nil)
+	for _, endpoint := range []string{"changes", "review?id=7", "summary?groups=1", "config", "history?group_id=1", "events", "filter"} {
+		if status := callWeb(h, httptest.NewRequest(http.MethodGet, "/api/workbench/"+endpoint, nil), nil).Code; status != 401 {
+			t.Fatalf("unauthenticated %s: %d", endpoint, status)
+		}
+	}
+
+	var summary struct {
+		benchmarkState
+		Groups []detectionConclusion `json:"groups"`
+	}
+	get(fmt.Sprintf("/api/workbench/summary?groups=%d", group), 200, &summary)
+	if len(summary.Runs) != 1 || summary.Runs[0].ID != 8 || len(summary.DetectionConclusions) != 2 || len(summary.Groups) != 1 {
+		t.Fatal("expected one current-page thumbnail and separate model conclusions")
+	}
+	c := summary.Groups[0]
+	if c.GroupID != group || c.Judgment == nil || *c.Judgment != "fail" || !c.Pending || c.LatestWorkID != 8 {
+		t.Fatal("group must retain latest manual result across models and offsets")
+	}
+	get("/api/workbench/summary?groups=0", 400, nil)
+	var filter struct {
+		Failed []int64 `json:"failed"`
+	}
+	get("/api/workbench/filter", 200, &filter)
+	if len(filter.Failed) != 1 || filter.Failed[0] != group {
+		t.Fatal("exclude only the group with latest failure")
+	}
+
+	type page struct {
+		Runs   []runView `json:"runs"`
+		Cursor string    `json:"cursor"`
+	}
+	path := fmt.Sprintf("/api/workbench/history?group_id=%d", group)
+	var first, second, last, linked page
+	get(path, 200, &first)
+	if len(first.Runs) != 4 || first.Runs[0].ID != 8 || first.Runs[3].ID != 5 || first.Cursor == "" {
+		t.Fatal("wrong first four works")
+	}
+	get(path+"&cursor="+first.Cursor, 200, &second)
+	if len(second.Runs) != 4 || second.Runs[0].ID != 4 || second.Runs[3].ID != 1 || second.Cursor == "" {
+		t.Fatal("wrong continuation across a timestamp tie")
+	}
+	get(path+"&cursor="+second.Cursor, 200, &last)
+	if len(last.Runs) != 1 || last.Runs[0].ID != 9 || last.Cursor != "" {
+		t.Fatal("incorrect UTC ordering or end cursor")
+	}
+	get(path+"&anchor=1", 200, &linked)
+	if len(linked.Runs) != 2 || linked.Runs[0].ID != 1 {
+		t.Fatal("did not locate old notification")
+	}
+	get(fmt.Sprintf("/api/workbench/history?group_id=%d&cursor=%s", other, first.Cursor), 400, nil)
+	get(path+"&cursor=invalid", 400, nil)
+	var nav struct{ Previous, Next, Pending *runView }
+	get("/api/workbench/review?id=7", 200, &nav)
+	if nav.Previous == nil || nav.Previous.ID != 8 || nav.Next == nil || nav.Next.ID != 6 || nav.Pending == nil || nav.Pending.ID != 4 {
+		t.Fatal("cross-page review targets missing")
+	}
+
+	type change struct {
+		Config, Works, Reviews int64
+		Runs                   []runView
+		Notifications          notificationSummary
+	}
+	var before, after change
+	get("/api/workbench/changes", 200, &before)
+	if before.Config == 0 || len(before.Runs) != 0 || before.Notifications.Judged != 3 {
+		t.Fatal("expected configuration marker, no finished works in progress")
+	}
+	// Meter only the HTTP reader, not fixture writes or background maintenance.
+	settings := preflightTestTarget(t, db)
+	settings.meter = new(dbtraffic.Meter)
+	pool, err := settings.openPool(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ranking, err := settings.openPool(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ranking.Close()
+	reader := &store{db: pool, rankingDB: ranking, ctx: s.ctx, target: s.target, cipher: s.cipher, nodeID: s.nodeID, instanceID: s.instanceID, leaseConnectionID: s.leaseConnectionID}
+	measured := newHandler(nil, false)
+	measured.workspace = reader
+	session := &http.Cookie{Name: sessionCookie, Value: measured.createSession()}
+	measure := func(name string, limit int64, paths ...string) int64 {
+		t.Helper()
+		settings.meter.Drain()
+		start := time.Now()
+		for _, path := range paths {
+			resp := callWeb(measured, httptest.NewRequest(http.MethodGet, path, nil), session)
+			if resp.Code != 200 {
+				t.Fatalf("%s: HTTP %d", name, resp.Code)
+			}
+		}
+		counts := settings.meter.Drain().Total
+		size := counts.Sent + counts.Received
+		t.Logf("%s: SQL=%d sent=%d received=%d elapsed=%v", name, counts.SQL, counts.Sent, counts.Received, time.Since(start))
+		if counts.SQL == 0 || size <= 0 || size > limit {
+			t.Errorf("%s: unexpected database traffic: %d bytes", name, size)
+		}
+		return size
+	}
+	changes := "/api/workbench/changes"
+	var groupIDs []string
+	for _, g := range station.Groups {
+		groupIDs = append(groupIDs, fmt.Sprint(g.ID))
+	}
+	pageReads := []string{changes, "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary?groups=" + strings.Join(groupIDs, ","), "/api/group-rankings?period=7d&exclude_failed=true", "/api/runs/8/preview", "/api/runs/10/preview"}
+	measure("cold page", 100000, pageReads...)
+	measure("unchanged", 5000, changes)
+	baseline := measure("warm page", 100000, pageReads...)
+
+	server := httptest.NewServer(h)
+	defer server.Close()
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/api/workbench/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(cookie)
+	client := http.Client{Timeout: 4 * time.Second}
+	response, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != 200 {
+		t.Fatal("event stream not available")
+	}
+	scanner := bufio.NewScanner(response.Body)
+	if !scanner.Scan() {
+		t.Fatal("stream did not open")
+	}
+	if err := s.saveDetectionJudgment(7, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "event: change") {
+	}
+	if !strings.HasPrefix(scanner.Text(), "event: change") {
+		t.Fatal("no local review event")
+	}
+	get(path+"&cursor="+first.Cursor, 409, nil)
+	get("/api/workbench/changes", 200, &after)
+	if after.Reviews <= before.Reviews || after.Config != before.Config || after.Notifications.Judged != 4 {
+		t.Fatal("review change not isolated")
+	}
+	get("/api/workbench/filter", 200, &filter)
+	if len(filter.Failed) != 0 {
+		t.Fatal("new review must be visible immediately")
+	}
+	exec(`UPDATE runs SET status='running' WHERE id=10`)
+	exec(`INSERT INTO generation_jobs(group_id,run_id,instance_id,phase) VALUES(?,10,?,'running')`, other, s.instanceID)
+	exec(`INSERT INTO run_generation_metrics(run_id,started_at_ms,character_count,failure_kind) VALUES(10,1,32,'')`)
+	get("/api/workbench/changes", 200, &after)
+	if len(after.Runs) != 1 || after.Runs[0].ID != 10 || after.Runs[0].Metrics == nil || after.Runs[0].Metrics.Characters != 32 {
+		t.Fatal("missing progress")
+	}
+
+	measure("progress", 10000, changes)
+	exec(`INSERT INTO runs(id,station_id,station_name,base_url,model,created_at,status,html)
+ WITH RECURSIVE n AS (SELECT 11 AS i UNION ALL SELECT i+1 FROM n WHERE i<310)
+ SELECT i,?,'演示','','gpt-5.0','2025-12-01T00:00:00Z','success',REPEAT('x',4096) FROM n`, station.ID)
+	exec(`INSERT INTO run_groups(run_id,group_id,group_name) SELECT id,?,'组' FROM runs WHERE id>10`, group)
+	get(path, 200, &first)
+	get(fmt.Sprintf("/api/workbench/summary?groups=%d", group), 200, &summary)
+	get("/api/state", 200, &legacy)
+	if len(first.Runs) != 4 || len(summary.Runs) != 1 || summary.Runs[0].ID != 8 || len(legacy.Runs) != 310 {
+		t.Fatal("history growth changed page bounds or truncated legacy works")
+	}
+
+	exec(`UPDATE runs SET status='success' WHERE id=10`)
+	exec(`UPDATE generation_jobs SET phase='finished' WHERE run_id=10`)
+	measure("grown page", baseline*12/10, pageReads...)
+	measure("grown history", 20000, path)
+
+	// Overlap two authenticated readers on a saturated isolated pool. The
+	// first leaving must not cancel the second or duplicate database work.
+	pool.SetMaxOpenConns(1)
+	blocker, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	sharedCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	firstCtx, drop := context.WithCancel(sharedCtx)
+	defer drop()
+	settings.meter.Drain()
+	startRead := func(ctx context.Context) <-chan int {
+		ch := make(chan int, 1)
+		go func() {
+			ch <- callWeb(measured, httptest.NewRequestWithContext(ctx, http.MethodGet, changes, nil), session).Code
+		}()
+		return ch
+	}
+	firstRead, secondRead := startRead(firstCtx), startRead(sharedCtx)
+	for {
+		reader.workbench.mu.Lock()
+		joined := false
+		for _, f := range reader.workbench.reads {
+			joined = joined || f.waiters == 2
+		}
+		reader.workbench.mu.Unlock()
+		if joined {
+			break
+		}
+		if sharedCtx.Err() != nil {
+			t.Fatal("concurrent HTTP reads did not join")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	drop()
+	if <-firstRead != 503 {
+		t.Fatal("cancelled reader was not released")
+	}
+	blocker.Close()
+	if <-secondRead != 200 {
+		t.Fatal("one cancellation terminated another reader")
+	}
+	if counts := settings.meter.Drain().Total; counts.SQL != 2 {
+		t.Fatalf("shared change read used %d statements", counts.SQL)
+	}
+
+	// Block the pool, not the work session. Canceling HTTP must unblock the
+	// reader without losing the lease or stopping future reads.
+	maxOpen := db.Stats().MaxOpenConnections
+	db.SetMaxIdleConns(0)
+	db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- callWeb(h, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx), cookie).Code
+	}()
+	select {
+	case status := <-done:
+		if status != 503 || ctx.Err() == nil {
+			t.Fatal("request deadline not respected")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request cancellation did not release reader")
+	}
+	db.SetMaxOpenConns(maxOpen)
+	get(path, 200, &first)
+	var original []byte
+	if err := db.QueryRow("SELECT key_check FROM relaygauge_database_identity").Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE relaygauge_database_identity SET key_check='invalid'`)
+	get(path, 503, nil)
+	exec(`UPDATE relaygauge_database_identity SET key_check=?`, original)
+	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+		return releaseLock(ctx, conn, instanceLockPrefix+s.instanceID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	get("/api/workbench/changes", 503, nil)
+	select {
+	case <-s.lost():
+	case <-time.After(time.Second):
+		t.Fatal("lost work lease must stop the instance")
+	}
+}

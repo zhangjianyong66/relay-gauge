@@ -89,7 +89,7 @@ func (s *store) configureEgress(in egressInput) error {
 	if in.StationID <= 0 || (in.Mode == "fixed") != (in.ProxyID != "") {
 		return validationError("请选择有效站点和出站方式。")
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var base string
 		if err := tx.QueryRowContext(ctx, `SELECT base_url FROM stations WHERE id=? FOR UPDATE`, in.StationID).Scan(&base); err == sql.ErrNoRows {
 			return validationError("指定站点不存在。")

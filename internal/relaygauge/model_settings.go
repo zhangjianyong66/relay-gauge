@@ -42,7 +42,7 @@ func (s *store) saveGroupGPTModel(stationID, groupID int64, model string) (group
 		return groupView{}, err
 	}
 	group := groupView{ID: groupID, Model: model}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var baseURL string
 		err := tx.QueryRowContext(ctx, `SELECT stations.base_url, station_groups.name, station_groups.multiplier,
 			COALESCE(relay_group_bindings.unavailable, 0)

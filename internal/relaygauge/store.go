@@ -140,7 +140,9 @@ type runTask struct {
 }
 
 type store struct {
-	cipher cipher.AEAD
+	workbench         workbenchMonitor
+	leaseConnectionID int64
+	cipher            cipher.AEAD
 
 	// Work transactions use the same physical MySQL connection as the named lock.
 	// Losing the lease cuts off writes and releases locks on in-flight requests.
@@ -241,6 +243,10 @@ func (s *store) start(ctx context.Context, database string) error {
 		discardConnection(s.conn)
 		return err
 	}
+	if err := s.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&s.leaseConnectionID); err != nil {
+		discardConnection(s.conn)
+		return err
+	}
 	initializationLock, err := s.lockInitialization(ctx, database)
 	if err == nil {
 		err = s.initialize(ctx)
@@ -280,6 +286,10 @@ func (s *store) initialize(ctx context.Context) error {
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{
+		`CREATE TABLE IF NOT EXISTS workbench_versions (
+ id TINYINT NOT NULL PRIMARY KEY, config BIGINT NOT NULL DEFAULT 0,
+ works BIGINT NOT NULL DEFAULT 0, reviews BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO workbench_versions(id) VALUES(1)`,
 		`CREATE TABLE IF NOT EXISTS stations (
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -840,7 +850,7 @@ func (s *store) initialize(ctx context.Context) error {
 		}
 		// Legacy runs have no owner. For newer runs, the session lock is the
 		// proof that their original worker can still commit a result.
-		_, err := tx.ExecContext(ctx, `UPDATE runs LEFT JOIN run_owners ON run_owners.run_id = runs.id
+		interrupted, err := tx.ExecContext(ctx, `UPDATE runs LEFT JOIN run_owners ON run_owners.run_id = runs.id
 			SET runs.status = 'error', runs.html = NULL,
 				runs.error = IF(run_owners.run_id IS NULL, ?, ?)
 			WHERE runs.status = 'running' AND (run_owners.run_id IS NULL
@@ -848,6 +858,13 @@ func (s *store) initialize(ctx context.Context) error {
 			restartedMessage, stoppedMessage, instanceLockPrefix)
 		if err != nil {
 			return err
+		}
+		if n, err := interrupted.RowsAffected(); err != nil {
+			return err
+		} else if n > 0 {
+			if _, err := tx.ExecContext(ctx, worksChanged); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE run_generation_metrics m JOIN runs r ON r.id = m.run_id
 			JOIN run_owners o ON o.run_id = r.id
@@ -957,7 +974,23 @@ func saveSecret(ctx context.Context, tx *sql.Tx, id int64, sealed []byte) error 
 func (s *store) state() (any, error) {
 	state := benchmarkState{Stations: []stationView{}, Runs: []runView{}, Prompt: fixedPrompt}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		stations, err := tx.QueryContext(ctx, `SELECT stations.id, stations.name, stations.base_url, stations.model,
+		if err := s.loadWorkbenchConfig(ctx, tx, &state); err != nil {
+			return err
+		}
+		var err error
+		state.PelicanDemands, err = s.pendingPelicanDemands(ctx, tx, false)
+		if err != nil {
+			return err
+		}
+
+		return loadRunDetails(ctx, tx, &state, 0)
+	})
+	state.DetectionConclusions = detectionConclusions(state.Runs)
+	return state, err
+}
+
+func (s *store) loadWorkbenchConfig(ctx context.Context, tx *sql.Tx, state *benchmarkState) error {
+	stations, err := tx.QueryContext(ctx, `SELECT stations.id, stations.name, stations.base_url, stations.model,
 			COALESCE(relay_connections.panel_url, ''), relay_connections.id IS NOT NULL,
 			COALESCE(station_generation_settings.base_url, ''), COALESCE(egress.mode,'direct'),COALESCE(egress_nodes.name,''),
             egress.current_proxy_node_id IS NOT NULL
@@ -966,34 +999,34 @@ func (s *store) state() (any, error) {
             LEFT JOIN station_egress_settings egress ON egress.node_id=? AND egress.station_id=stations.id
             LEFT JOIN proxy_nodes egress_nodes ON egress_nodes.node_id=egress.node_id AND egress_nodes.id=egress.current_proxy_node_id
 			ORDER BY stations.id`, s.nodeID)
-		if err != nil {
+	if err != nil {
+		return err
+	}
+	defer stations.Close()
+	for stations.Next() {
+		var item stationView
+		var panelURL string
+		if err := stations.Scan(&item.ID, &item.Name, &item.BaseURL, &item.Model, &panelURL, &item.Imported, &item.GenerationBaseURL, &item.EgressMode, &item.EgressNode, &item.UseUpstreamProxy); err != nil {
 			return err
 		}
-		defer stations.Close()
-		for stations.Next() {
-			var item stationView
-			var panelURL string
-			if err := stations.Scan(&item.ID, &item.Name, &item.BaseURL, &item.Model, &panelURL, &item.Imported, &item.GenerationBaseURL, &item.EgressMode, &item.EgressNode, &item.UseUpstreamProxy); err != nil {
-				return err
-			}
-			item.OfficialURL, _ = relayprotocol.PanelOrigin(panelURL)
-			state.Stations = append(state.Stations, item)
-		}
-		if err := stations.Err(); err != nil {
-			return err
-		}
-		if err := stations.Close(); err != nil {
-			return err
-		}
-		if err := s.loadStationViews(ctx, tx, &state); err != nil {
-			return err
-		}
-		state.PelicanDemands, err = s.pendingPelicanDemands(ctx, tx, false)
-		if err != nil {
-			return err
-		}
+		item.OfficialURL, _ = relayprotocol.PanelOrigin(panelURL)
+		state.Stations = append(state.Stations, item)
+	}
+	if err := stations.Err(); err != nil {
+		return err
+	}
+	if err := stations.Close(); err != nil {
+		return err
+	}
+	if err := s.loadStationViews(ctx, tx, state); err != nil {
+		return err
+	}
+	return nil
+}
 
-		runs, err := tx.QueryContext(ctx, `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
+// Only the legacy state reader passes zero (all works).
+func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id int64) error {
+	query := `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
 			run_groups.group_name, run_groups.multiplier, runs.model, runs.created_at,
 			CASE WHEN generation_jobs.phase = 'queued' THEN 'queued'
 				WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
@@ -1010,66 +1043,70 @@ func (s *store) state() (any, error) {
             LEFT JOIN run_request_details rd ON rd.run_id = runs.id
 			JOIN station_groups ON station_groups.id = run_groups.group_id AND station_groups.station_id = runs.station_id
 			LEFT JOIN relay_group_bindings ON relay_group_bindings.group_id = station_groups.id
-			WHERE station_groups.active = 1 OR relay_group_bindings.group_id IS NOT NULL
-			ORDER BY runs.id DESC`)
-		if err != nil {
+			WHERE (station_groups.active = 1 OR relay_group_bindings.group_id IS NOT NULL)`
+	var args []any
+	if id != 0 {
+		query += " AND runs.id = ?"
+		args = append(args, id)
+	} else {
+		query += " ORDER BY runs.id DESC"
+	}
+	runs, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer runs.Close()
+	for runs.Next() {
+		var item runView
+		var started sql.NullInt64
+		var metrics openai.Metrics
+		var automatic sql.NullBool
+		var reasons []byte
+		var priceJSON sql.NullString
+		if err := runs.Scan(&item.ID, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.Multiplier,
+			&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &reasons,
+			&started, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS,
+			&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON); err != nil {
 			return err
 		}
-		defer runs.Close()
-		for runs.Next() {
-			var item runView
-			var started sql.NullInt64
-			var metrics openai.Metrics
-			var automatic sql.NullBool
-			var reasons []byte
-			var priceJSON sql.NullString
-			if err := runs.Scan(&item.ID, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.Multiplier,
-				&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &reasons,
-				&started, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS,
-				&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON); err != nil {
+		if reasons != nil {
+			if err := json.Unmarshal(reasons, &item.PelicanReasons); err != nil {
 				return err
 			}
-			if reasons != nil {
-				if err := json.Unmarshal(reasons, &item.PelicanReasons); err != nil {
-					return err
-				}
-			}
-			if started.Valid {
-				metrics.StartedAtMS = started.Int64
-				item.Metrics = &metrics
-			}
-			if automatic.Valid {
-				item.Automatic = &automatic.Bool
-			}
-			if priceJSON.Valid {
-				var rate priceRate
-				if json.Unmarshal([]byte(priceJSON.String), &rate) == nil {
-					item.priceRate = &rate
-				}
-			}
-			if item.priceRate != nil && item.Metrics != nil && item.Metrics.InputTokens != nil && item.Metrics.OutputTokens != nil {
-				quote := strconv.FormatFloat(item.Multiplier, 'f', -1, 64)
-				cache := item.Metrics.CachedTokens
-				if cache == nil {
-					item.EstimateNote = "缓存用量未回报，按 0 Token 缓存估算"
-				}
-				snap := item.priceRate.snapshot()
-				snap.Model, snap.GroupMultiplier, snap.CachedTokens = item.Model, &quote, cache
-				estimate := estimateCodexRequestCost(snap, item.Metrics.InputTokens, item.Metrics.OutputTokens)
-				if estimate.EstimateAmount != nil {
-					item.EstimateAmount, item.Currency = *estimate.EstimateAmount, estimate.Currency
-					item.InputAmount, item.CacheAmount, item.OutputAmount = estimate.Basis.InputAmount, estimate.Basis.CacheAmount, estimate.Basis.OutputAmount
-				}
-			}
-			if item.Status == "error" && item.Error != nil && openai.IsLegacyTimeoutMessage(*item.Error) {
-				item.Status = "timeout"
-			}
-			state.Runs = append(state.Runs, item)
 		}
-		return runs.Err()
-	})
-	state.DetectionConclusions = detectionConclusions(state.Runs)
-	return state, err
+		if started.Valid {
+			metrics.StartedAtMS = started.Int64
+			item.Metrics = &metrics
+		}
+		if automatic.Valid {
+			item.Automatic = &automatic.Bool
+		}
+		if priceJSON.Valid {
+			var rate priceRate
+			if json.Unmarshal([]byte(priceJSON.String), &rate) == nil {
+				item.priceRate = &rate
+			}
+		}
+		if item.priceRate != nil && item.Metrics != nil && item.Metrics.InputTokens != nil && item.Metrics.OutputTokens != nil {
+			quote := strconv.FormatFloat(item.Multiplier, 'f', -1, 64)
+			cache := item.Metrics.CachedTokens
+			if cache == nil {
+				item.EstimateNote = "缓存用量未回报，按 0 Token 缓存估算"
+			}
+			snap := item.priceRate.snapshot()
+			snap.Model, snap.GroupMultiplier, snap.CachedTokens = item.Model, &quote, cache
+			estimate := estimateCodexRequestCost(snap, item.Metrics.InputTokens, item.Metrics.OutputTokens)
+			if estimate.EstimateAmount != nil {
+				item.EstimateAmount, item.Currency = *estimate.EstimateAmount, estimate.Currency
+				item.InputAmount, item.CacheAmount, item.OutputAmount = estimate.Basis.InputAmount, estimate.Basis.CacheAmount, estimate.Basis.OutputAmount
+			}
+		}
+		if item.Status == "error" && item.Error != nil && openai.IsLegacyTimeoutMessage(*item.Error) {
+			item.Status = "timeout"
+		}
+		state.Runs = append(state.Runs, item)
+	}
+	return runs.Err()
 }
 
 func (s *store) saveStation(input StationInput) (any, error) {
@@ -1197,7 +1234,7 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 	if timedOut {
 		status = "error"
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}

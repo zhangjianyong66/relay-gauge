@@ -221,7 +221,7 @@ func (s *relayService) finishQuote(ctx context.Context, r quoteResult, session s
 func (s *relayService) saveQuoteResult(ctx context.Context, r quoteResult, personal bool) (quoteOutcome, error) {
 	var out quoteOutcome
 	origin := ""
-	err := s.db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.db.workbenchWrite(ctx, configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var rev, now int64
 		var reason string
 		if err := tx.QueryRowContext(ctx, `SELECT revision,reason,`+quoteClock+` FROM relay_quote_checks WHERE connection_id=?

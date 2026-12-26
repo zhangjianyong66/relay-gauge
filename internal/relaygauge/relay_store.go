@@ -323,7 +323,7 @@ func (s *store) saveRelayConnection(input relayConnection) (relayConnection, err
 	}
 	identity := relayIdentity(input.Provider, input.PanelURL, input.AccountID)
 	var connection relayConnection
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		var previousSession []byte
 		previous, err := scanRelayConnection(tx.QueryRowContext(ctx, `SELECT `+relayConnectionFields+`, session_ciphertext
 			FROM relay_connections WHERE identity_hash = ? FOR UPDATE`, identity[:]), &previousSession)
@@ -578,7 +578,7 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 	for _, id := range remoteIDs {
 		remoteGroups[id] = true
 	}
-	return s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+	return s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser); err != nil {
 			return err
 		}
@@ -747,7 +747,7 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 	if err := validateGroupText("分组名称", group.Name); err != nil {
 		return groupView{}, err
 	}
-	err = s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		connection, err := requireRelayConnectionMode(ctx, tx, input.ConnectionID, input.Revision, input.Browser)
 		if err != nil {
 			return err

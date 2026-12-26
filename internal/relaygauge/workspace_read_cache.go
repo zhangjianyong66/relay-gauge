@@ -79,9 +79,9 @@ func (c *workspaceReadCache) lookup(key workspaceReadKey, refresh bool, now time
 
 func workspaceReadTTL(path string) time.Duration {
 	switch path {
-	case "/api/codex/overview/latency":
+	case "/api/codex/overview/live", "/api/codex/overview/latency":
 		return 5 * time.Second
-	case "/api/codex/overview/period", "/api/codex/overview/cache":
+	case "/api/codex/overview/trend", "/api/codex/overview/period", "/api/codex/overview/cache":
 		return 15 * time.Second
 	}
 	return 0

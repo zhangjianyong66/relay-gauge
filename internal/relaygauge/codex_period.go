@@ -3,9 +3,7 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"math/big"
 	"sort"
 	"strconv"
@@ -47,6 +45,7 @@ type codexPeriodTrendBucket struct {
 }
 
 type codexPeriodResult struct {
+	AsOf        time.Time                `json:"as_of"`
 	Period      string                   `json:"period"`
 	From        *time.Time               `json:"from"`
 	To          *time.Time               `json:"to"`
@@ -65,6 +64,7 @@ type codexPeriodResult struct {
 func codexPeriodBounds(period string, now time.Time, fromValue, toValue string) (codexPeriodResult, error) {
 	result := codexPeriodResult{Period: period}
 	now = now.UTC().Truncate(time.Microsecond)
+	result.AsOf = now
 	location, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		return result, err
@@ -107,65 +107,34 @@ func (s *store) codexPeriod(ctx context.Context, node, period, granularity, from
 	result.Trend = []codexPeriodTrendBucket{}
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
+	for _, reason := range periodReasons {
+		result.Reasons = append(result.Reasons, codexPeriodReason{Code: reason.code})
+	}
+	if period != "all" {
+		err = readCodexPeriod(ctx, s.db, &result, node, granularity)
+		return result, err
+	}
+	// Only the unbounded range needs a separate bounds read in the same snapshot.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexPeriodResult{}, err
 	}
 	defer tx.Rollback()
-	if period == "all" {
-		query := "SELECT MIN(r.started_at), MAX(r.started_at) FROM codex_relay_requests r WHERE " + codexTerminalSQL
-		args := []any{}
-		if node != "" {
-			query += " AND " + codexNodeScopeSQL
-			args = append(args, node)
-		}
-		var first, last sql.NullTime
-		if err := tx.QueryRowContext(ctx, query, args...).Scan(&first, &last); err != nil {
-			return codexPeriodResult{}, err
-		}
-		if first.Valid && last.Valid {
-			from, to := first.Time.UTC(), last.Time.UTC().Add(time.Microsecond)
-			result.From, result.To = &from, &to
-		}
+	query := "SELECT MIN(r.started_at), MAX(r.started_at) FROM codex_relay_requests r WHERE " + codexTerminalSQL
+	args := []any{}
+	if node != "" {
+		query += " AND " + codexNodeScopeSQL
+		args = append(args, node)
 	}
-	query := `SELECT COUNT(*),
-		COALESCE(SUM((` + codexRequestStatus + `) = 'success'),0), COALESCE(SUM((` + codexRequestStatus + `) = 'error'),0),
-		COALESCE(SUM((` + codexRequestStatus + `) = 'disconnected'),0), COALESCE(SUM((` + codexRequestStatus + `) = 'interrupted'),0),
-		COALESCE(SUM((` + codexRequestStatus + `) = 'running'),0),
-		COALESCE(SUM(CASE WHEN d.input_tokens >= 0 THEN d.input_tokens ELSE 0 END), 0),
-		COUNT(CASE WHEN d.input_tokens >= 0 THEN 1 END),
-		COALESCE(SUM(CASE WHEN d.output_tokens >= 0 THEN d.output_tokens ELSE 0 END), 0),
-		COUNT(CASE WHEN d.output_tokens >= 0 THEN 1 END),
-		COALESCE(SUM(CASE WHEN d.total_tokens >= 0 THEN d.total_tokens ELSE 0 END), 0),
-		COUNT(CASE WHEN d.total_tokens >= 0 THEN 1 END)
-		FROM codex_relay_requests r` + codexRequestDetailsJoin + codexInterruptionJoin
-	where, args := codexPeriodWhere(result, node)
-	query += where
-	var inputSum, outputSum, totalSum json.Number
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(&result.Requests.Total, &result.Requests.Success, &result.Requests.Error,
-		&result.Requests.Disconnected, &result.Requests.Interrupted, &result.Requests.Running, &inputSum, &result.Input.KnownCount,
-		&outputSum, &result.Output.KnownCount, &totalSum, &result.Total.KnownCount); err != nil {
+	var first, last sql.NullTime
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&first, &last); err != nil {
 		return codexPeriodResult{}, err
 	}
-	if result.Input.KnownCount > 0 {
-		value := string(inputSum)
-		result.Input.KnownSum = &value
+	if first.Valid && last.Valid {
+		from, to := first.Time.UTC(), last.Time.UTC().Add(time.Microsecond)
+		result.From, result.To = &from, &to
 	}
-	if result.Output.KnownCount > 0 {
-		value := string(outputSum)
-		result.Output.KnownSum = &value
-	}
-	if result.Total.KnownCount > 0 {
-		value := string(totalSum)
-		result.Total.KnownSum = &value
-	}
-	result.Input.Missing = result.Requests.Total - result.Input.KnownCount
-	result.Output.Missing = result.Requests.Total - result.Output.KnownCount
-	result.Total.Missing = result.Requests.Total - result.Total.KnownCount
-	if err := readCodexPeriodEstimates(ctx, tx, &result, node); err != nil {
-		return codexPeriodResult{}, err
-	}
-	if err := readCodexPeriodTrend(ctx, tx, &result, node, granularity); err != nil {
+	if err := readCodexPeriod(ctx, tx, &result, node, granularity); err != nil {
 		return codexPeriodResult{}, err
 	}
 	return result, tx.Commit()
@@ -186,84 +155,17 @@ func codexPeriodWhere(result codexPeriodResult, node string) (string, []any) {
 		conditions = append(conditions, codexNodeScopeSQL)
 		args = append(args, node)
 	}
-	if len(conditions) == 0 {
-		return "", args
-	}
 	return " WHERE " + strings.Join(conditions, " AND "), args
 }
 
-func readCodexPeriodEstimates(ctx context.Context, tx *sql.Tx, result *codexPeriodResult, node string) error {
-	where, args := codexPeriodWhere(*result, node)
-	query := `SELECT COALESCE(f.currency,''), COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.basis,'$.amount')),'null'),f.estimate_amount)
-        FROM codex_relay_requests r` + codexRequestDetailsJoin + `
-        JOIN codex_relay_request_costs f ON f.request_id=r.id
-        LEFT JOIN codex_cache_estimates e ON e.request_id=r.id` + where
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	totals := map[string]*big.Rat{}
-	counts := map[string]int64{}
-	for rows.Next() {
-		var currency string
-		var raw sql.NullString
-		if err := rows.Scan(&currency, &raw); err != nil {
-			return err
-		}
-		if !raw.Valid || currency == "" {
-			continue
-		}
-		amount, ok := new(big.Rat).SetString(raw.String)
-		if !ok || amount.Sign() < 0 {
-			continue
-		}
-		if totals[currency] == nil {
-			totals[currency] = new(big.Rat)
-		}
-		totals[currency].Add(totals[currency], amount)
-		counts[currency]++
-		result.Estimated++
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	result.Unestimated = result.Requests.Total - result.Estimated
-	currencies := make([]string, 0, len(totals))
-	for currency := range totals {
-		currencies = append(currencies, currency)
-	}
-	sort.Strings(currencies)
-	for _, currency := range currencies {
-		result.Estimates = append(result.Estimates, codexPeriodEstimate{Currency: currency, Amount: formatRequestCost(totals[currency]), Requests: counts[currency]})
-	}
-	conditions := []struct{ code, predicate string }{
-		{"usage_missing", "(d.input_tokens IS NULL OR d.output_tokens IS NULL OR d.input_tokens < 0 OR d.output_tokens < 0)"},
-		{"official_price_missing", "(f.price_version IS NULL OR COALESCE(f.currency,'') = '' OR f.input_price_per_million IS NULL OR f.output_price_per_million IS NULL)"},
-		{"group_quote_missing", "f.group_multiplier IS NULL"},
-		{"cache_usage_invalid", "(COALESCE(request_usage.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR COALESCE(request_usage.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR (d.cached_tokens > d.input_tokens AND d.input_tokens IS NOT NULL))"},
-	}
-	for _, item := range conditions {
-		filter := where
-		if filter == "" {
-			filter = " WHERE " + item.predicate
-		} else {
-			filter += " AND " + item.predicate
-		}
-		var count int64
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM codex_relay_requests r`+codexRequestDetailsJoin+` LEFT JOIN codex_relay_request_costs f ON f.request_id=r.id LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id`+filter, args...).Scan(&count); err != nil {
-			return err
-		}
-		ratio := 0.0
-		if result.Requests.Total > 0 {
-			ratio = float64(count) / float64(result.Requests.Total)
-		}
-		result.Reasons = append(result.Reasons, codexPeriodReason{Code: item.code, Requests: count, Ratio: ratio})
-	}
-	return nil
+var periodReasons = []struct{ code, predicate string }{
+	{"usage_missing", "(d.input_tokens IS NULL OR d.output_tokens IS NULL OR d.input_tokens < 0 OR d.output_tokens < 0)"},
+	{"official_price_missing", "(fees.price_version IS NULL OR COALESCE(fees.currency,'') = '' OR fees.input_price_per_million IS NULL OR fees.output_price_per_million IS NULL)"},
+	{"group_quote_missing", "fees.group_multiplier IS NULL"},
+	{"cache_usage_invalid", "(COALESCE(request_usage.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR COALESCE(request_usage.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR (d.cached_tokens > d.input_tokens AND d.input_tokens IS NOT NULL))"},
 }
 
-func readCodexPeriodTrend(ctx context.Context, tx *sql.Tx, result *codexPeriodResult, node, requested string) error {
+func readCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexPeriodResult, node, requested string) error {
 	if result.From == nil || result.To == nil {
 		return nil
 	}
@@ -350,63 +252,137 @@ func readCodexPeriodTrend(ctx context.Context, tx *sql.Tx, result *codexPeriodRe
 		result.Trend = buckets
 		return nil
 	}
-	where, args := codexPeriodWhere(*result, node)
-	localExpr := "DATE_ADD(r.started_at, INTERVAL 8 HOUR)"
-	var bucketExpr string
-	switch unit {
-	case "minute":
-		bucketExpr = "DATE_FORMAT(" + localExpr + " - INTERVAL (MINUTE(" + localExpr + ") MOD " + strconv.Itoa(step) + ") MINUTE, '%Y-%m-%d %H:%i')"
-	case "hour":
-		bucketExpr = "DATE_FORMAT(" + localExpr + ", '%Y-%m-%d %H:00')"
-	case "day":
-		bucketExpr = "DATE_FORMAT(" + localExpr + ", '%Y-%m-%d')"
-	case "week":
-		bucketExpr = "DATE_FORMAT(" + localExpr + ", '%x-%v')"
-	default:
-		monthIndex := "((YEAR(" + localExpr + ") - 1970) * 12 + MONTH(" + localExpr + ") - 1)"
-		bucketExpr = "FLOOR(" + monthIndex + " / " + strconv.Itoa(step) + ")"
+	result.Trend = buckets
+	// Fixed UTC+8 calendar boundaries, including partial first/last buckets.
+	bucket := "TIMESTAMPDIFF(SECOND, ?, r.started_at) DIV ?"
+	width := int(periodBucketDuration(unit, step) / time.Second)
+	if unit == "month" {
+		bucket = "TIMESTAMPDIFF(MONTH, ?, DATE_ADD(r.started_at, INTERVAL 8 HOUR)) DIV ?"
+		first = first.UTC().Add(8 * time.Hour)
+		width = step
 	}
-	query := `SELECT ` + bucketExpr + `, COUNT(*) FROM codex_relay_requests r` + codexRequestDetailsJoin + where + ` GROUP BY 1`
-	rows, err := tx.QueryContext(ctx, query, args...)
+	where, args := codexPeriodWhere(*result, node)
+	args = append([]any{first.UTC(), width}, args...)
+	return aggregateCodexPeriod(ctx, db, result, bucket, where, args)
+}
+
+// Reduce one statement snapshot by bucket and currency. Amounts are persisted
+// as text with up to 30 fractional digits. Reserve 20 integer digits for SUM's
+// growth; keep exceptional values separate rather than rounding or saturating.
+func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexPeriodResult, bucket, where string, args []any) error {
+	var flags, counts string
+	for _, reason := range periodReasons {
+		flags += ", (" + reason.predicate + ") AS " + reason.code
+		counts += ", COUNT(IF(" + reason.code + ",1,NULL))"
+	}
+	query := `WITH facts AS (
+        SELECT ` + bucket + ` AS slot, ` + codexRequestStatus + ` AS state,
+          d.input_tokens, d.output_tokens, d.total_tokens, CAST(COALESCE(fees.currency,'') AS BINARY) AS currency,
+          COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(ce.basis,'$.amount')),'null'),fees.estimate_amount) AS amount` + flags + `
+        FROM codex_relay_requests r` + codexRequestDetailsJoin + codexInterruptionJoin + `
+        LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id
+        LEFT JOIN codex_cache_estimates ce ON ce.request_id=r.id
+        LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id` + where + `
+    ), priced AS (
+        SELECT facts.*, IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,CAST(amount AS BINARY)) AS exceptional
+        FROM facts
+    ) SELECT slot,currency,exceptional,COUNT(amount),
+        SUM(IF(exceptional IS NULL,CAST(amount AS DECIMAL(65,30)),NULL)),
+        COUNT(*),SUM(state='success'),SUM(state='error'),SUM(state='disconnected'),SUM(state='interrupted'),
+        SUM(IF(input_tokens>=0,input_tokens,0)),COUNT(IF(input_tokens>=0,1,NULL)),
+        SUM(IF(output_tokens>=0,output_tokens,0)),COUNT(IF(output_tokens>=0,1,NULL)),
+        SUM(IF(total_tokens>=0,total_tokens,0)),COUNT(IF(total_tokens>=0,1,NULL))` + counts + `
+        FROM priced GROUP BY slot,currency,exceptional`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	indexes := make(map[string]int, len(buckets))
-	for index, bucket := range buckets {
-		local := periodBucketFloor(bucket.From.In(location), unit, step, location)
-		key := ""
-		switch unit {
-		case "minute":
-			key = local.Format("2006-01-02 15:04")
-		case "hour":
-			key = local.Format("2006-01-02 15:00")
-		case "day":
-			key = local.Format("2006-01-02")
-		case "week":
-			key = ""
-		default:
-			monthIndex := (local.Year()-1970)*12 + int(local.Month()) - 1
-			key = strconv.Itoa(monthIndex / step)
-		}
-		if unit == "week" {
-			year, week := local.ISOWeek()
-			key = fmt.Sprintf("%04d-%02d", year, week)
-		}
-		indexes[key] = index
-	}
+	tokens := []*codexTokenSummary{&result.Input, &result.Output, &result.Total}
+	sums := make([]big.Int, len(tokens))
+	amounts := map[string]*big.Rat{}
+	samples := map[string]int64{}
 	for rows.Next() {
-		var key string
-		var count int64
-		if err := rows.Scan(&key, &count); err != nil {
+		var index int
+		var currency string
+		var exceptional, amount sql.NullString
+		var estimated int64
+		var n codexRequestSummary
+		dest := []any{&index, &currency, &exceptional, &estimated, &amount, &n.Total, &n.Success, &n.Error, &n.Disconnected, &n.Interrupted}
+		var parts [3]string
+		var known [3]int64
+		for i := range tokens {
+			dest = append(dest, &parts[i], &known[i])
+		}
+		reasons := make([]int64, len(periodReasons))
+		for i := range reasons {
+			dest = append(dest, &reasons[i])
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return err
 		}
-		if index, ok := indexes[key]; ok {
-			buckets[index].Requests = count
+		if index < 0 || index >= len(result.Trend) {
+			return errors.New("请求趋势与时段范围不一致。")
+		}
+		result.Trend[index].Requests += n.Total
+		result.Requests.Total += n.Total
+		result.Requests.Success += n.Success
+		result.Requests.Error += n.Error
+		result.Requests.Disconnected += n.Disconnected
+		result.Requests.Interrupted += n.Interrupted
+		for i, t := range tokens {
+			part, ok := new(big.Int).SetString(parts[i], 10)
+			if !ok {
+				return errors.New("Token 汇总无效。")
+			}
+			sums[i].Add(&sums[i], part)
+			t.KnownCount += known[i]
+			t.Missing += n.Total - known[i]
+		}
+		for i, count := range reasons {
+			result.Reasons[i].Requests += count
+		}
+		if currency == "" || estimated == 0 {
+			continue
+		}
+		if exceptional.Valid {
+			amount = exceptional
+		}
+		value, ok := new(big.Rat).SetString(amount.String)
+		if !ok || value.Sign() < 0 {
+			continue
+		}
+		if exceptional.Valid {
+			value.Mul(value, new(big.Rat).SetInt64(estimated))
+		}
+		if amounts[currency] == nil {
+			amounts[currency] = new(big.Rat)
+		}
+		amounts[currency].Add(amounts[currency], value)
+		samples[currency] += estimated
+		result.Estimated += estimated
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i, t := range tokens {
+		if t.KnownCount > 0 {
+			value := sums[i].String()
+			t.KnownSum = &value
 		}
 	}
-	result.Trend = buckets
-	return rows.Err()
+	if result.Requests.Total > 0 {
+		for i := range result.Reasons {
+			reason := &result.Reasons[i]
+			reason.Ratio = float64(reason.Requests) / float64(result.Requests.Total)
+		}
+	}
+	result.Unestimated = result.Requests.Total - result.Estimated
+	for currency, amount := range amounts {
+		result.Estimates = append(result.Estimates, codexPeriodEstimate{Currency: currency, Amount: formatRequestCost(amount), Requests: samples[currency]})
+	}
+	sort.Slice(result.Estimates, func(i, j int) bool { return result.Estimates[i].Currency < result.Estimates[j].Currency })
+	return nil
 }
 
 func periodBucketCount(from, to time.Time, unit string, step int) int {
@@ -486,22 +462,18 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 		}
 	}
 	where, args := codexPeriodWhere(bounds, node)
-	predicates := map[string]string{
-		"usage_missing":          "(d.input_tokens IS NULL OR d.output_tokens IS NULL OR d.input_tokens < 0 OR d.output_tokens < 0)",
-		"official_price_missing": "(f.price_version IS NULL OR COALESCE(f.currency,'') = '' OR f.input_price_per_million IS NULL OR f.output_price_per_million IS NULL)",
-		"group_quote_missing":    "f.group_multiplier IS NULL",
-		"cache_usage_invalid":    "(COALESCE(request_usage.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR COALESCE(request_usage.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR (d.cached_tokens > d.input_tokens AND d.input_tokens IS NOT NULL))",
-	}
 	if reason != "" {
-		predicate, ok := predicates[reason]
-		if !ok {
+		predicate := ""
+		for _, item := range periodReasons {
+			if item.code == reason {
+				predicate = item.predicate
+				break
+			}
+		}
+		if predicate == "" {
 			return codexRequestListResult{}, errors.New("费用缺项原因无效。")
 		}
-		if where == "" {
-			where = " WHERE " + predicate
-		} else {
-			where += " AND " + predicate
-		}
+		where += " AND " + predicate
 	}
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
@@ -510,7 +482,7 @@ func (s *store) codexPeriodRequestsPage(ctx context.Context, node, period, from,
 		return codexRequestListResult{}, err
 	}
 	defer tx.Rollback()
-	countQuery := `SELECT COUNT(*) FROM codex_relay_requests r` + codexRequestDetailsJoin + ` LEFT JOIN codex_relay_request_costs f ON f.request_id=r.id LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id` + where
+	countQuery := `SELECT COUNT(*) FROM codex_relay_requests r` + codexRequestDetailsJoin + ` LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id` + where
 	result := codexRequestListResult{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
 	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&result.Total); err != nil {
 		return codexRequestListResult{}, err

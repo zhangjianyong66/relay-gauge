@@ -127,7 +127,7 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 	if err := validateDetectionTimeoutSettings(timeouts); err != nil {
 		return workspaceSettings{}, err
 	}
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		legacyURL, err := s.loadUpstreamProxyURL(ctx, tx)
 		if err != nil {
 			return err

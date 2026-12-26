@@ -17,6 +17,7 @@ func TestCodexCacheHTTPValidation(t *testing.T) {
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	for _, path := range []string{
 		"/api/codex/overview/cache?minutes=10",
+		"/api/codex/overview/cache?view=unknown",
 		"/api/codex/overview/cache?scope=all&scope=current",
 		"/api/codex/overview/cache?protocol=unknown",
 		"/api/codex/overview/cache?station_id=-1",
@@ -138,6 +139,17 @@ func TestCodexCacheStatsAndRequestsMySQL(t *testing.T) {
 		t.Fatalf("per-minute cache summary = %+v", result.Trend[11])
 	}
 
+	var combinations map[string]json.RawMessage
+	call("/api/codex/overview/cache?view=combinations&"+query.Encode(), &combinations)
+	if string(combinations["total"]) != "2" || combinations["combinations"] == nil || combinations["summary"] != nil || combinations["trend"] != nil || combinations["models"] != nil {
+		t.Fatal("combination page should not include analysis or filters")
+	}
+	query.Set("model", "none")
+	var empty codexCacheResult
+	call("/api/codex/overview/cache?"+query.Encode(), &empty)
+	if empty.Summary.Requests != 0 || empty.Summary.InputTokens != "0" || empty.Summary.CacheRate != nil || len(empty.Trend) != 16 {
+		t.Fatal("empty analysis lost its time window or zero totals")
+	}
 	query.Set("model", "m")
 	query.Set("station_id", "1")
 	query.Set("group_id", "11")
