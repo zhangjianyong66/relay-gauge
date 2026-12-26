@@ -99,7 +99,7 @@ func consumeRankingBatch(ctx context.Context, db *sql.DB) (bool, error) {
 	var events []int64
 	// Select FIFO, then lock requests in the same primary-key order as price backfill.
 	rows, err := db.QueryContext(ctx, `SELECT seq FROM (
- SELECT seq,request_id FROM group_ranking_dirty ORDER BY seq LIMIT ?
+ SELECT seq,request_id FROM group_ranking_dirty WHERE `+rankingIncrementalSQL+` ORDER BY seq LIMIT ?
  ) batch ORDER BY request_id,seq`, rankingBatchSize)
 	if err != nil {
 		return false, err
@@ -145,11 +145,8 @@ func consumeRankingBatch(ctx context.Context, db *sql.DB) (bool, error) {
 		return false, err
 	}
 	if reset {
-		for _, stmt := range []string{"DELETE FROM group_ranking_hourly", "DELETE FROM group_ranking_facts",
-			"UPDATE group_ranking_meta SET built_epoch=price_epoch,ready=0,last_id=NULL WHERE id=1"} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return false, err
-			}
+		if err := resetRankingBatch(ctx, tx); err != nil {
+			return false, err
 		}
 		return true, tx.Commit()
 	}
@@ -207,6 +204,30 @@ func consumeRankingBatch(ctx context.Context, db *sql.DB) (bool, error) {
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// The epoch mismatch is the durable reset signal, including for older workers.
+// Under the meta lock, drain both primary keys in order with one shared budget.
+func resetRankingBatch(ctx context.Context, tx *sql.Tx) error {
+	result, err := tx.ExecContext(ctx, "DELETE FROM group_ranking_hourly ORDER BY bucket LIMIT ?", rankingBatchSize)
+	if err != nil {
+		return err
+	}
+	hours, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if remaining := rankingBatchSize - hours; remaining > 0 {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM group_ranking_facts ORDER BY request_id LIMIT ?", remaining); err != nil {
+			return err
+		}
+	}
+	// Even an exactly full batch can finish the reset. Only then start a
+	// fresh backfill at the latest price epoch, never at an old cursor.
+	_, err = tx.ExecContext(ctx, `UPDATE group_ranking_meta SET ready=0,last_id=NULL,
+ built_epoch=IF(EXISTS(SELECT 1 FROM group_ranking_hourly) OR EXISTS(SELECT 1 FROM group_ranking_facts),
+                built_epoch,price_epoch) WHERE id=1`)
+	return err
 }
 
 func rankingPlaceholders(n int) string {

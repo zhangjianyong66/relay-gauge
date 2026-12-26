@@ -434,6 +434,99 @@ func TestGroupRankingsMarkerIndexPreflightMySQL(t *testing.T) {
 	reject("missing delete trigger", "install")
 }
 
+func TestGroupRankingsPriceResetBatchesMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	group := saveCodexFixtureGroup(t, s, "reset", "gpt-5")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One request per hour: the first batch stops within hourly, the
+	// second crosses into facts, and the third has just two rows left.
+	exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,status)
+	 WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<501)
+	 SELECT CONCAT('reset-',LPAD(i,3,'0')),'gpt-5',?,'fixture',
+	 TIMESTAMPADD(HOUR,i,'2026-01-01 00:00:00'),'error' FROM n`, group)
+	rankingMigration(t, db, "install")
+	drainRanking(t, db)
+	s.rankingDB, s.rankingSummary = db, true
+	exec("UPDATE group_ranking_meta SET serving=1")
+	const changePrice = `INSERT INTO official_model_price_history(model,data) VALUES ('legacy','{}')`
+	exec(changePrice)
+	step := func(worker *sql.DB) {
+		t.Helper()
+		if more, err := consumeRankingBatch(t.Context(), worker); err != nil || !more {
+			t.Fatalf("ranking batch: more=%t err=%v", more, err)
+		}
+	}
+	check := func(hours, facts, price, built int) {
+		t.Helper()
+		var ok bool
+		if err := db.QueryRow(`SELECT price_epoch=? AND built_epoch=? AND NOT ready AND last_id IS NULL
+		 AND (SELECT COUNT(*) FROM group_ranking_hourly)=? AND (SELECT COUNT(*) FROM group_ranking_facts)=?
+		 FROM group_ranking_meta WHERE id=1`, price, built, hours, facts).Scan(&ok); err != nil || !ok {
+			t.Fatalf("want hours=%d facts=%d price=%d built=%d: %v", hours, facts, price, built, err)
+		}
+		if _, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, true); !errors.Is(err, errRankingPending) {
+			t.Fatalf("partial summary available: %v", err)
+		}
+		got, err := s.listGroupRankings(t.Context(), time.Time{}, "", false)
+		if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 501 {
+			t.Fatalf("expected all 501 requests via detail fallback: %v", err)
+		}
+	}
+	step(db)
+	check(1, 501, 1, 0)
+	var lastHour bool
+	if err := db.QueryRow(`SELECT bucket=TIMESTAMPADD(HOUR,501,'2026-01-01 00:00:00') FROM group_ranking_hourly`).Scan(&lastHour); err != nil || !lastHour {
+		t.Fatalf("expected newest bucket to survive: %v", err)
+	}
+
+	// A failed delete from the second table must restore the last hour.
+	exec(changePrice)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec(`CREATE TRIGGER reject_reset BEFORE DELETE ON group_ranking_facts
+	 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := consumeRankingBatch(t.Context(), db)
+	requireRankingMySQLError(t, err, 1644)
+	check(1, 501, 2, 0)
+	if _, err := admin.Exec("DROP TRIGGER reject_reset"); err != nil {
+		t.Fatal(err)
+	}
+	// Resume on another worker without any local reset state.
+	peer, err := preflightTestTarget(t, db).openPool(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	step(peer)
+	check(0, 2, 2, 0)
+	var remaining string
+	if err := db.QueryRow(`SELECT GROUP_CONCAT(request_id ORDER BY request_id) FROM group_ranking_facts`).Scan(&remaining); err != nil || remaining != "reset-500,reset-501" {
+		t.Fatalf("wrong remaining facts: %q, %v", remaining, err)
+	}
+	step(db)
+	check(0, 0, 2, 2)
+
+	// Invalidate a partially rebuilt generation. Its 500-hour prefix
+	// and 500 facts take two full batches; the old cursor must not survive.
+	step(peer)
+	exec(changePrice)
+	step(db)
+	check(0, 500, 3, 2)
+	step(peer)
+	check(0, 0, 3, 3)
+	drainRanking(t, db)
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func rankingBackfillFixture(t *testing.T, count int) (*store, *sql.DB) {
 	t.Helper()
 	s, db := openRelayTestStore(t)
@@ -457,6 +550,57 @@ func rankingBackfillFixture(t *testing.T, count int) (*store, *sql.DB) {
 	drainRanking(t, db)
 	s.rankingDB, s.rankingSummary = db, true
 	return s, db
+}
+
+func TestGroupRankingsPriceResetWithBacklogMySQL(t *testing.T) {
+	// Exactly 500 summary rows (one hour and 499 facts). Keep a legacy
+	// marker and more than one page of queued events across both steps.
+	_, db := rankingBackfillFixture(t, 499)
+	for _, q := range []string{
+		`UPDATE codex_relay_requests SET status='error' WHERE id='fill-1'`,
+		`INSERT INTO group_ranking_dirty(request_id)
+		 WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<501)
+		 SELECT 'fill-2' FROM n`,
+		`INSERT INTO official_model_price_history(model,data) VALUES ('legacy','{}')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Measure only the reset on a warm, uncompressed worker connection.
+	// Even 500 one-digit sequence numbers would cost over 3 KB on the wire.
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.newPool(true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := pool.PingContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	config.meter.Drain()
+	for _, phase := range []string{"reset", "rebuild"} {
+		if more, err := advanceRanking(t.Context(), pool); err != nil || !more {
+			t.Fatalf("%s: more=%t err=%v", phase, more, err)
+		}
+		if phase == "reset" {
+			if n := config.meter.Drain().Total.Received; n <= 0 || n > 2048 {
+				t.Fatalf("reset received %d bytes; expected a small response without a queue page", n)
+			}
+		}
+		var intact bool
+		if err := db.QueryRow(`SELECT built_epoch=price_epoch AND ready=?
+		 AND (SELECT COUNT(*) FROM group_ranking_dirty)=501
+		 AND (SELECT ranking_changed IS NOT NULL FROM codex_relay_requests WHERE id='fill-1')
+		 FROM group_ranking_meta WHERE id=1`, phase == "rebuild").Scan(&intact); err != nil || !intact {
+			t.Fatalf("%s did not finish in one batch or lost pending changes: %v", phase, err)
+		}
+	}
+	drainRanking(t, db)
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestGroupRankingsConcurrentBackfillMySQL(t *testing.T) {

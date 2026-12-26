@@ -36,13 +36,18 @@ func rankingMarkers(terminalOnly bool) string {
 	return strings.Join(parts, " UNION ALL ")
 }
 
+// During reset and backfill leave markers in place and skip the queue page.
+// The worker still rechecks the generation under the meta lock before writing.
+const rankingIncrementalSQL = `EXISTS(SELECT 1 FROM group_ranking_meta
+	WHERE id=1 AND version=2 AND enabled AND ready AND price_epoch=built_epoch)`
+
 // An empty result rules out queue work and rebuilds in the same snapshot
 // as the marker check. The -1 hint does not consume a marker slot.
 var rankingDiscoverySQL = `SELECT -1 AS src,'' AS request_id FROM group_ranking_meta
 	WHERE id=1 AND version=2 AND enabled
 	AND (NOT ready OR price_epoch<>built_epoch OR EXISTS(SELECT 1 FROM group_ranking_dirty))
 	UNION ALL (SELECT src,request_id FROM (` + rankingMarkers(true) + `) markers
-	WHERE EXISTS(SELECT 1 FROM group_ranking_meta WHERE id=1 AND version=2 AND enabled AND ready) LIMIT ?)`
+	WHERE ` + rankingIncrementalSQL + ` LIMIT ?)`
 
 type rankingDiscovery struct {
 	markers   int
