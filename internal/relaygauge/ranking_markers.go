@@ -19,13 +19,14 @@ var rankingSources = []struct{ table, key string }{
 }
 
 var rankingMarkerSQL = rankingMarkers(false)
-var rankingTerminalMarkers = rankingMarkers(true)
 
 func rankingMarkers(terminalOnly bool) string {
 	var parts []string
 	for i, source := range rankingSources {
 		filter := ""
-		if terminalOnly {
+		if terminalOnly && source.table == "codex_relay_requests" {
+			filter = " AND s.status<>'running'"
+		} else if terminalOnly {
 			// Keep running snapshots visible to the read overlay without
 			// queueing them at admission, routing or remote discovery.
 			filter = " AND NOT EXISTS (SELECT 1 FROM codex_relay_requests r WHERE r.id=s." + source.key + " AND r.status='running')"
@@ -35,30 +36,46 @@ func rankingMarkers(terminalOnly bool) string {
 	return strings.Join(parts, " UNION ALL ")
 }
 
+// An empty result rules out queue work and rebuilds in the same snapshot
+// as the marker check. The -1 hint does not consume a marker slot.
+var rankingDiscoverySQL = `SELECT -1 AS src,'' AS request_id FROM group_ranking_meta
+	WHERE id=1 AND version=2 AND enabled
+	AND (NOT ready OR price_epoch<>built_epoch OR EXISTS(SELECT 1 FROM group_ranking_dirty))
+	UNION ALL (SELECT src,request_id FROM (` + rankingMarkers(true) + `) markers
+	WHERE EXISTS(SELECT 1 FROM group_ranking_meta WHERE id=1 AND version=2 AND enabled AND ready) LIMIT ?)`
+
+type rankingDiscovery struct {
+	markers   int
+	otherWork bool
+}
+
 // Older peers only set source markers. Neither their clocks nor insertion
 // order are commit watermarks. Check even when the indexed queue stays busy.
-func discoverRankingMarkers(ctx context.Context, db *sql.DB) (moved, full bool, err error) {
-	rows, err := db.QueryContext(ctx, `SELECT src,request_id FROM (`+rankingTerminalMarkers+`) markers
-		WHERE EXISTS(SELECT 1 FROM group_ranking_meta WHERE id=1 AND version=2 AND enabled AND ready) LIMIT ?`, rankingBatchSize)
+func discoverRankingMarkers(ctx context.Context, db *sql.DB) (rankingDiscovery, error) {
+	var work rankingDiscovery
+	rows, err := db.QueryContext(ctx, rankingDiscoverySQL, rankingBatchSize)
 	if err != nil {
-		return false, false, err
+		return work, err
 	}
 	defer rows.Close()
 	batches := make([][]any, len(rankingSources))
-	n := 0
 	for rows.Next() {
 		var src int
 		var id string
 		if err := rows.Scan(&src, &id); err != nil {
-			return false, false, err
+			return work, err
+		}
+		if src == -1 {
+			work.otherWork = true
+			continue
 		}
 		batches[src] = append(batches[src], id)
-		n++
+		work.markers++
 	}
 	if err := rows.Err(); err != nil {
-		return false, false, err
+		return work, err
 	}
-	return n > 0, n == rankingBatchSize, enqueueRankingMarkers(ctx, db, batches)
+	return work, enqueueRankingMarkers(ctx, db, batches)
 }
 
 const rankingEventSQL = "SELECT request_id FROM group_ranking_dirty"

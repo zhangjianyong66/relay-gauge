@@ -2,7 +2,7 @@
 
 ## 当前结论
 
-#328 已有[后台调度候选](../../docs/db-traffic.md#后台调度候选328)，尚未正式验收；旧版排名 marker 兼容发现仍有空闲扫描成本。
+#328 已有[后台调度候选](../../docs/db-traffic.md#后台调度候选328)，尚未正式验收；[旧版排名 marker 兼容发现](../../docs/ranking-marker-compatibility.md)合并了空闲查询，但六表顺序读量未降。
 
 2026-12-25 确认的是[优化目标和范围](https://github.com/zhangjianyong66/relay-gauge/issues/310)，不是已测得的降幅。以下为[基线研究](https://github.com/zhangjianyong66/relay-gauge/issues/311)建议。#326 已实现 Go 采集器和隔离回放，见[实测与复跑](../../docs/db-traffic.md)。目标实例仍需另行授权；不能拿浏览器响应量、主机总流量或单个定时器推算数据库日流量。
 

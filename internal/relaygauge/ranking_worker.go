@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 const rankingBatchSize = 500
@@ -33,10 +35,13 @@ func (s *store) runRanking(interval time.Duration) {
 		defer cancel()
 		var scanErr error
 		if now := time.Now(); !now.Before(scanAt) {
-			var full bool
-			_, full, scanErr = discoverRankingMarkers(ctx, s.rankingDB)
-			if scanErr == nil && !full {
+			var work rankingDiscovery
+			work, scanErr = discoverRankingMarkers(ctx, s.rankingDB)
+			if scanErr == nil && work.markers < rankingBatchSize {
 				scanAt = now.Add(interval - merge)
+				if work.markers == 0 && !work.otherWork {
+					return scanAt, nil
+				}
 			}
 		}
 		more, err := consumeRankingBatch(ctx, s.rankingDB)
@@ -55,19 +60,33 @@ func (s *store) runRanking(interval time.Duration) {
 }
 
 func advanceRanking(ctx context.Context, db *sql.DB) (bool, error) {
-	if moved, _, err := discoverRankingMarkers(ctx, db); moved || err != nil {
-		return moved, err
+	work, err := discoverRankingMarkers(ctx, db)
+	if err != nil || work.markers > 0 || !work.otherWork {
+		return work.markers > 0, err
 	}
 	return consumeRankingBatch(ctx, db)
 }
 
-// The indexed queue is committed atomically with the source snapshot. A
-// crash before the in-memory wake cannot strand a committed change.
+// Source markers are durable even without the optional fast path. Only
+// tolerate errors rejecting this INSERT before execution; never hide a
+// transaction rollback (e.g. deadlock), cancellation or connection failure.
 func (s *store) queueRanking(ctx context.Context, tx *sql.Tx, ids ...any) error {
 	if !s.rankingSummary || len(ids) == 0 {
 		return nil
 	}
 	_, err := tx.ExecContext(ctx, "INSERT INTO group_ranking_dirty(request_id) VALUES "+strings.TrimSuffix(strings.Repeat("(?),", len(ids)), ","), ids...)
+	if err == nil {
+		return nil
+	}
+	var server *mysql.MySQLError
+	if errors.As(err, &server) {
+		switch server.Number {
+		case 1054, 1146, 1364, // unknown column, missing table, required column without default
+			1142, 1143: // table or column access denied
+			slog.Warn("ranking.queue_unavailable", "event", "ranking.queue_unavailable", "mysql_code", server.Number)
+			return nil
+		}
+	}
 	return err
 }
 
