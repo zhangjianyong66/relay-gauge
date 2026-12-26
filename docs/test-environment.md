@@ -15,6 +15,7 @@
 | 日常开发 | `./scripts/test.sh affected` | 优先运行改动对应的同名 Node/Go 测试；无唯一对应测试时回退到领域测试。命中页面、扩展或其他浏览器验收相关改动时，仍自动运行整套 `accept` |
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果和原因，不启动服务或浏览器 |
 | 仅检查本轮依赖 | `./scripts/test.sh affected --preflight` | 命中浏览器时启动 Chromium 空白页后关闭；不运行测试或启动数据库 |
+| [真实 CLI 窄测](codex-cli.md#开发复验) | `./scripts/test.sh cli-smoke` | 指定 `RELAYGAUGE_TEST_CODEX`，只用本机模拟上游，不启动数据库或浏览器 |
 | 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
 | [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic --smoke` | 工作区短窗只检查流程；另见[失败诊断与低资源复现](db-traffic.md#失败诊断与低资源复现)。去掉 `--smoke` 从冻结提交回放，支持[断点恢复与报告核验](db-traffic.md#中断恢复与核验)；正式验收须加 `--formal` 并从头执行 |
 | [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断) | `./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 5` | 单包精确名称，默认首次失败即停，`--statistics` 仅在普通失败且隔离完好时继续；不接受 `--formal` |
@@ -39,13 +40,15 @@
 
 等待时限包含锁登记；登记完成时已超时也会释放名额并要求重新发起。编排器在持锁期间接管本轮失去父进程的后代（含独立会话）。遇到残留会停止并回收，清理无法确认时保留警告记录，即使尚未启动数据库也不例外。
 
-主代理统一安排重型回归，明确委派后不重复启动，负责确认最终验收版本、汇总证据及核实工作树清理。实施代理执行单元测试、局部专项及复现，交回脱敏结果并清理自身临时资源。审查代理默认只读，按需做轻量验证，独立核对版本和证据，不自行启动重型回归或删除工作树。
+主代理指定一名重型回归执行者，交代冻结提交、基线、覆盖目标和报告位置，不重复启动。执行者按入口实际契约核验，遇到指令冲突先报告差异，不为不适用的检查重跑已核实的阶段。实施代理执行单元测试、局部专项及复现，交回脱敏结果并清理自身临时资源。审查代理默认只读，按需做轻量验证，独立核对版本和证据，不自行启动重型回归或删除工作树。
+
+主代理汇总证据，并核对工作树和临时环境的归属。虚拟环境由当前任务独占或使用明确维护的稳定隔离环境，不借用其他任务的临时目录。报告保存在待回收工作树之外。实施树由负责人确认成果已集成且无遗漏后回收；集成树保留至交付结束并确认无未保存成果。代理能力明确不可用时，配置未变化不重复尝试同一路径。
 
 ## 正式验收与只读核验
 
 默认是开发模式，即使工作树干净也不会自动切换。可带改动调试，报告可选。`operation`、`conflict`、`dirty`、`unknown` 或 `revision_changed` 提示进行中的 Git 操作、冲突、改动、无法确认状态或提交漂移。开发报告、预览、独立预检、`serve` 和 `--smoke` 不能充当正式验收。
 
-正式验收前自行确认干净提交和比较基线，把 `OUT` 指向已存在的仓库外私有目录，每次使用新文件。示例假定 `BASE` 是明确的本地比较提交，`TARGET` 是要核验的提交，且本次改动应覆盖浏览器：
+正式验收前自行确认干净提交和比较基线。面向 `reg` 交付时先做[集成基线检查](issue-check.md#集成基线检查)，真实 CLI 夹具或进程清理变化时先做[窄测](codex-cli.md#开发复验)。把 `OUT` 指向已存在的仓库外私有目录，每次使用新文件。示例假定 `BASE` 是明确的本地比较提交，`TARGET` 是要核验的提交，且本次改动应覆盖浏览器：
 
 ```bash
 ./scripts/test.sh affected --formal --base "$BASE" --report "$OUT/affected.json"
@@ -53,6 +56,8 @@
 ./scripts/test.sh full --formal --parallel 4 --report "$OUT/full.json"
 ./scripts/test.sh verify-report --report "$OUT/full.json" --commit "$TARGET" --mode full --parallel 4 --require-mysql
 ```
+
+本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。全仓 `affected` 同样核验故障注入和清理；局部 MySQL 专项不因此变成全仓验收。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。准备合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查。
 
 `--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；只有文档等未命中实际检查的改动不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
 
@@ -64,7 +69,7 @@
 
 - 先核对入口使用的 `python3`（Python 3.9+、标准库）和编排器自测用的 Git。纯文档改动无需业务工具。安全专项才检查固定版本的 Gitleaks；`quick` 只额外需要 Node 与 Go。
 - Node 需要支持 `--test --test-reporter=tap` 和 `node:test`；Go 必须能在本地满足 `go.mod`，预检关闭工具链下载。`race` 另查 `go env CGO_ENABLED` 和 `go env CC` 指定的 C 编译器能否编译。跨版本 `db-traffic` 核对本地 `--baseline` 提交、指定包的窗口和三个校准测试声明及安全解包支持。
-- 需要数据库时按 [MySQL 静态预检](mysql-test-environment.md#静态预检) 排查。仅 `full` 读取指定的 CLI 和历史程序配置；指定 `RELAYGAUGE_TEST_CODEX` 时须能执行 `--version`，版本不低于 0.179.0。未指定仍按原有条件跳过。
+- 需要数据库时按 [MySQL 静态预检](mysql-test-environment.md#静态预检) 排查。常规回归仅 `full` 读取指定的 CLI 和历史程序配置；指定 `RELAYGAUGE_TEST_CODEX` 时须能执行 `--version`，版本不低于 0.179.0。未指定仍按原有条件跳过；独立 `cli-smoke` 则要求显式指定。
 - 仅 `accept` 和选中浏览器的 `affected` 要求 Playwright；`full` 和 `serve` 不需要。模块可导入不代表通道可用：核对当前 Python 环境的固定版本、配套 Chromium 及系统库。预检以独立临时配置、无头 `channel="chromium"` 打开空白页，禁用外部解析，关闭后检查进程和目录清理，不探测默认 headless shell。
 
 失败或超时会列出各项原因和修复指引，汇总能独立检查的问题后非零退出。按提示修复再执行原命令。用 `--report <新 JSON 文件>` 保存[逐项结果](test-framework.md#预检结果)，不要把预检报告当作测试通过凭证。
@@ -93,7 +98,7 @@
 
 ## 外部访问边界
 
-- 模型请求一律走[模拟上游](test-upstream.md)。真实 Codex CLI 是本机客户端，不是外部模型授权；仅按[开发复验](codex-cli.md#开发复验)为一次 `full` 指定可执行文件。
+- 模型请求一律走[模拟上游](test-upstream.md)。真实 Codex CLI 是本机客户端，不是外部模型授权；仅按[开发复验](codex-cli.md#开发复验)为单次 `cli-smoke` 或 `full` 指定可执行文件。
 - 真实站点只能作为独立手动验收，事先明确授权目标、操作和清理范围。`serve` 只提供隔离工作台，不授予访问外站或创建 Key 的权限。无法隔离模型流量时停止该场景。
 - 常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，即使父进程已设置也不得触发在线价格请求。只有单独获准核查官方价格时，才运行下面这一条命令；不要全局导出该变量，也不要传给 `test.sh`：
 

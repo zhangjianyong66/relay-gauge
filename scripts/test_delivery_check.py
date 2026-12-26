@@ -272,11 +272,103 @@ class DeliveryTests(GitHubFixture):
         return self.run_check(expected, self.prepare_gh(self.data), SCRIPT, "320", "325", "--phase", phase, *options)
 
     def ci(self, expected, *options):
+        return self.independent(expected, "--ci-only", "--pr", "325", *options)
+
+    def independent(self, expected, *options):
         data = {ROOT: {"full_name": REPO}, **{key: value for key, value in self.data.items()
                 if "/issues/" not in key and "/commits?" not in key and key != SINCE_MERGE}}
-        self.run_check(expected, self.prepare_gh(data), SCRIPT, "--ci-only", "--pr", "325", *options,
-                       controlled_time=True)
+        self.run_check(expected, self.prepare_gh(data), SCRIPT, *options, controlled_time=True)
         return json.loads(self.stdout) if "--json" in options else self.stdout
+
+    def open_pr(self):
+        self.pr.update(merged=False, state="open", merged_at=None, merge_commit_sha="c" * 40)
+        self.pr["base"]["sha"] = MERGE
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
+            "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
+
+    def pre_merge(self, expected, *options):
+        return self.independent(expected, "--pre-merge", "--pr", "325", "--head-sha", HEAD,
+                                "--base-sha", MERGE, "--json", *options)
+
+    def test_batch_pr_info_does_not_require_independent_gate_options(self):
+        with patch.object(batch, "read_api", return_value=self.pr):
+            self.assertEqual(batch.pr_info(325, REPO), (self.pr, MERGE))
+            self.open_pr()
+            with self.assertRaises(batch.VerificationError):
+                batch.pr_info(325, REPO)
+
+    def test_baseline_without_pr_checks_only_the_pinned_tip(self):
+        del self.data[ROOT + "/pulls/325"]
+        report = self.independent(0, "--base-ci", "--base-sha", MERGE, "--json")
+        self.assertEqual((report["base_sha"], report["pr"], report["result"]), (MERGE, None, "passed"))
+        self.assertNotIn("merge_sha", report)
+        self.assertIn("未核对 PR", self.independent(0, "--base-ci", "--base-sha", MERGE))
+
+    def test_pre_merge_requires_frozen_open_pr_and_current_base_ancestor(self):
+        self.open_pr()
+        report = self.pre_merge(0)
+        self.assertEqual((report["base_sha"], report["head_sha"], report["run_attempt"]), (MERGE, HEAD, 2))
+        self.assertEqual(report["jobs"], dict.fromkeys(NAMES, "success"))
+        self.assertNotIn("merge_sha", report)
+        for change in (dict(draft=True), dict(state="closed", merged=True), dict(head={"sha": MERGE}),
+                       dict(base=dict(self.pr["base"], ref="main")), dict(base=dict(self.pr["base"], sha=HEAD)),
+                       dict(base=dict(self.pr["base"], repo={"full_name": "other/project"}))):
+            self.data[ROOT + "/pulls/325"] = dict(self.pr, **change)
+            self.assertEqual(self.pre_merge(1)["result"], "blocked")
+        self.data[ROOT + "/pulls/325"] = dict(self.pr, head={})
+        self.assertEqual(self.pre_merge(2)["result"], "unverified")
+        self.data[ROOT + "/pulls/325"] = self.pr
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"].update(
+            status="diverged", merge_base_commit={"sha": "d" * 40})
+        self.assertIn("不包含", self.pre_merge(1)["reasons"][0])
+
+    def test_pre_merge_rechecks_pr_and_remote_tip_after_reading_jobs(self):
+        self.open_pr()
+        for path, changed in (("/pulls/325", dict(self.pr, head={"sha": "c" * 40})),
+                              ("/branches/reg", {"name": "reg", "commit": {"sha": HEAD}})):
+            key = ROOT + path
+            original = self.data[key]
+            self.data[key] = {"sequence": [original, changed]}
+            self.assertEqual(self.pre_merge(1)["result"], "blocked")
+            self.data[key] = original
+
+    def test_pre_merge_refreshes_ci_after_network_retry_during_final_check(self):
+        self.open_pr()
+        tip = self.data[ROOT + "/branches/reg"]
+        self.data[ROOT + "/branches/reg"] = {"sequence": [tip, "network", tip]}
+        success = runs(self.run_info)
+        failed = runs(dict(self.run_info, run_attempt=3, conclusion="failure"))
+        self.data[EXACT] = {"sequence": [success, success, failed]}
+        jobs = [dict(job, run_attempt=3) for job in self.jobs]
+        jobs[-1]["conclusion"] = "failure"
+        self.data[JOBS.replace("attempts/2", "attempts/3")] = [{"total_count": 4, "jobs": jobs}]
+        report = self.pre_merge(1, "--wait", "--timeout-minutes", "1")
+        self.assertEqual((report["retries"], report["query_count"], report["elapsed_seconds"]), (1, 2, 30))
+        self.assertEqual((report["run_attempt"], report["jobs"][NAMES[-1]]), (3, "failure"))
+
+    def test_pre_merge_wait_never_follows_a_moving_baseline_or_ignores_failed_jobs(self):
+        self.open_pr()
+        self.jobs[2]["conclusion"] = "failure"
+        report = self.pre_merge(1, "--wait")
+        self.assertEqual((report["jobs"][NAMES[2]], report["query_count"]), ("failure", 1))
+        self.jobs[2]["conclusion"] = "success"
+        self.run_info["conclusion"] = "cancelled"
+        self.assertEqual(self.pre_merge(1, "--wait")["conclusion"], "cancelled")
+        self.run_info["conclusion"] = "success"
+        self.data[EXACT] = {"sequence": [runs(), runs(self.run_info)]}
+        self.assertEqual(self.pre_merge(0, "--wait")["query_count"], 2)
+        self.data[EXACT] = runs()
+        self.assertEqual(self.pre_merge(1)["result"], "blocked")
+        self.data[ROOT + "/branches/reg"] = {"sequence": [self.data[ROOT + "/branches/reg"],
+                                                        {"name": "reg", "commit": {"sha": HEAD}}]}
+        self.assertEqual(self.pre_merge(1, "--wait")["query_count"], 2)
+
+    def test_baseline_arguments_cannot_silently_select_another_gate(self):
+        for args in (("--pre-merge", "--base-sha", MERGE), ("--pre-merge", "--pr", "325", "--base-sha", MERGE),
+                     ("--base-ci", "--base-sha", MERGE, "--pr", "325"), ("--base-ci", "--base-sha", "private-input"),
+                     ("--base-ci", "--base-sha", MERGE, "--branch", "main"), ("--base-ci", "--ci-only", "--pr", "325"),
+                     ("--ci-only", "--pr", "325", "--head-sha", HEAD), ("320", "325", "--phase", "after", "--base-sha", MERGE)):
+            self.run_check(2, self.prepare_gh({}), SCRIPT, *args)
 
     def test_ci_only_proves_exact_attempt_without_issue_or_comment_access(self):
         self.pr.pop("body_html")

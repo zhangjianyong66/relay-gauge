@@ -137,7 +137,7 @@ def verify_receipt(receipt, phase, storage):
 
 def verify_report(report):
     if report.get("mode") != "full":
-        raise RuntimeError("需要完整 full 报告")
+        raise RuntimeError("需要完整 full 报告；本机正式报告请用 ./scripts/test.sh verify-report 按选测阶段核验")
     verify_faults(report)
 
 

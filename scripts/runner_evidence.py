@@ -514,7 +514,8 @@ def unique_fields(pairs):
 
 
 def review(argv, select):
-    parser = SafeParser(prog="./scripts/test.sh verify-report", allow_abbrev=False)
+    parser = SafeParser(prog="./scripts/test.sh verify-report", allow_abbrev=False,
+                        description="按正式报告的实际选测阶段核验，包含选中的 MySQL 故障与清理凭证。")
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--base")
@@ -550,5 +551,6 @@ def review(argv, select):
         return 2
     if report["coordination"].get("previous_cleanup_unverified"):
         print("警告：此前任务清理未确认，请另行复核。", file=sys.stderr)
-    print(f"正式证据核验通过：{report['mode']} {target}")
+    faults = "已核验" if "mysql_fault_tests" in report["planned_stages"] else "未选中"
+    print(f"正式证据核验通过：{report['mode']} {target}；MySQL 故障凭证：{faults}")
     return 0

@@ -432,6 +432,10 @@ def child_ids():
         diagnostic = self.run_once(tree, "mysql-repeat", "TestFixtureMySQL")
         self.assertEqual(diagnostic["coordination"], {"status": "not_required", "parallel_verification": False})
         self.assertIn("go_build", [stage["name"] for stage in diagnostic["stages"]])
+        for options in (("--formal",), ("--wait-seconds", "1"), ("--parallel-verification",)):
+            invalid = self.start(tree, "mysql-repeat", "TestFixtureMySQL", *options)
+            self.assertEqual(invalid.wait(timeout=5), 2)
+            self.assertFalse((invalid.events / "report").exists())
         self.assertIsNone(owner.poll())
         for mode in ("billing", "relay", "route", "serve", "quick", "delivery"):
             report = self.run_once(tree, mode)
@@ -451,7 +455,7 @@ def child_ids():
         self.assertTrue(browser["selection"]["accept"])
         self.assertFalse(browser["selection"]["full"])
         self.assertEqual(browser["coordination"]["status"], "busy")
-        for name in ("runner_coordination.py", "test_runner_coordination.py"):
+        for name in ("runner_coordination.py", "test_runner_coordination.py", "mysql_repeat.py", "test_mysql_repeat.py"):
             source = tree / "scripts" / name
             source.write_text(source.read_text() + "\n")
             full = self.run_once(tree, "affected")

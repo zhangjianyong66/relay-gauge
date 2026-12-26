@@ -189,6 +189,10 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 
 ## 开发复验
 
+更换 CLI、修改夹具或排查后代进程时，先运行 `RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh cli-smoke`。它只执行 `TestAstraCLI/offline_features` 和 `TestAstraCLI/high`，检查离线开关及一次本机模拟请求，禁用 Go 测试缓存和在线依赖下载。此窄测不建库、不出正式报告，不能替代 `full`。
+
+Go 测试限时 2 分钟，包含构建的整条命令限时 3 分钟。先回收后代，再清理本次私有临时目录。必须逐项取得唯一的启动和通过记录；跳过、失败、超时或发现活后代均不通过，即使残留已回收。
+
 在仓库根目录，以普通用户为本次 `full` 指定本机 Codex 可执行文件的绝对路径。`full` 使用[私有临时 MySQL](mysql-test-environment.md)，无需提供数据库连接或创建常驻账号。真实的是客户端，模型请求走本机模拟上游，不使用日常工作台或真实模型凭据。
 
 ```bash
