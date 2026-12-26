@@ -21,7 +21,7 @@
 - .trellis/spec/guides/go-package-boundaries.md — 核对渐进拆包的范围、构建入口和待决包边界。
 - .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
 - docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
-- docs/mysql-test-environment.md — 查询私有临时 MySQL 的介质选择、并行回归、磁盘对照、隔离和清理规则。
+- docs/mysql-test-environment.md — 查询隔离 MySQL 的时区与绑定模式、介质、故障码、单用例复跑和清理规则。
 - docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
 - docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
