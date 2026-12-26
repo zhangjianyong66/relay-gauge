@@ -49,6 +49,7 @@
 - 退避接入：`finishPelicanRun` 在唯一终态事务中释放需求并按任务记录更新 `pelican_backoffs`。按组合保存连续失败次数和数据库 UTC 截止时间，不从历史失败回填。失败不扣组合进度、不刷新成功时间。手动失败不改变退避。`mergePelicanDemand` 在退避期忽略普通原因，不留下到期即跑的需求；业务侧仍累计成功请求，下次有效使用重新判断。`recovery` 可排队，候选和认领均复核退避；计划侧可用 `pelicanInBackoff(ctx, tx, target)` 查询，排队不代表已扣额度。见 `internal/relaygauge/pelican_backoff_test.go`。
 - 评审开关：`/api/workspace-settings` 的 `auto_pelican_pass_slowdown`（连续过关降频）和 `auto_pelican_pending_limit`（待评审限制）均为全局布尔值，默认开启，省略任一字段保留原值。修改开关不清计数、不主动发起检测。
 - 连续过关：`pelicanCountDue` 在基础阈值达标且冷却结束后，按组合复用评审中心 `latestWorks` 的成功作品顺序（生成时间倒序，同时间按任务编号倒序），纳入手动和自动历史。跳过未评审作品和技术失败，遇人工不过关停止。连续过关 0–2、3–5、至少 6 次分别使用基础请求阈值的 1、2、4 倍，先转 `uint64` 再乘；关闭降频只用基础值。不改变有效期或冷却。
+- 作品顺序：迁移、待评审、调频和补提醒共用 `latestWorks`。按 RFC3339 时间先比较换算到 UTC 的整秒，再比较右补零至九位的小数秒，只有同一时刻才按任务编号倒序。不要直接转 `DATETIME(6)`，微秒舍入会让前一秒末尾的旧作品排到新作品之前。验证见 `TestPelicanPendingWorkPrecisionMySQL`、`TestPelicanUpgradeHistoryOnlyMySQL`。
 - 待评审：仅最新成功作品是否待评审决定是否暂停数量触发。启用限制期间仍累计成功请求，过期后下次使用仍可复测。历史可查可评，补评不改变作品顺序。评审或关闭限制后按原进度恢复判断。验证见 `internal/relaygauge/pelican_review_test.go`、`web/generation_ui.test.cjs`。
 
 ### 恢复计划与任务额度
