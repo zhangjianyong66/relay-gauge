@@ -56,7 +56,7 @@ func TestCodexChannelAPIAccessAndFilters(t *testing.T) {
 
 func TestCodexChannelStatsMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
+	s, _, db := testNodePair(t)
 	start := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
 	var zero, input, cached, output, largerInput, otherCache, canceledOutput int64 = 0, 100, 50, 20, 300, 10, 8
 	write := func(id, status string, offset, duration, firstByte time.Duration, in, out, hits *int64) {
@@ -125,12 +125,12 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 	}
 	var stats codexChannelStatsResult
 	get("/api/codex/channel-stats?"+filters.Encode(), &stats)
-	if len(stats.Channels) != 1 || !slices.Equal(stats.Models, []string{"Historic", "historic", "main"}) {
+	if len(stats.Channels) != 1 || !slices.Equal(stats.Models, []string{"main"}) {
 		t.Fatalf("filtered statistics = %+v", stats)
 	}
 	channel := stats.Channels[0]
 	if channel.StationID != 11 || channel.GroupID != 21 || channel.StationName != "Renamed station" || channel.GroupName != "Renamed group" ||
-		channel.Requests != 6 || channel.Success != 2 || channel.Failed != 1 || channel.Canceled != 2 || channel.Running != 1 ||
+		channel.Requests != 5 || channel.Success != 2 || channel.Failed != 1 || channel.Canceled != 2 || channel.Running != 0 ||
 		channel.CacheSamples != 2 {
 		t.Fatalf("channel = %+v", channel)
 	}
@@ -155,7 +155,7 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 	var detail codexChannelRequestsResult
 	get("/api/codex/channel-requests?"+filters.Encode(), &detail)
 	if len(detail.Requests) != int(channel.Requests) || detail.HasMore || detail.Requests[0].ID != "zero-output" ||
-		detail.Requests[0].OutputTPS == nil || *detail.Requests[0].OutputTPS != 0 || detail.Requests[5].ID != "success" {
+		detail.Requests[0].OutputTPS == nil || *detail.Requests[0].OutputTPS != 0 || detail.Requests[4].ID != "success" {
 		t.Fatalf("matching details = %+v", detail)
 	}
 	filters.Set("from", start.Add(time.Nanosecond).Format(time.RFC3339Nano))
@@ -170,7 +170,7 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 	for _, channel := range stats.Channels {
 		got[[2]int64{channel.StationID, channel.GroupID}] = channel
 	}
-	if len(got) != 4 || got[[2]int64{0, 31}].GroupName != "Old group" || got[[2]int64{0, 0}].Failed != 1 || got[[2]int64{11, 21}].Requests != 7 {
+	if len(got) != 4 || got[[2]int64{0, 31}].GroupName != "Old group" || got[[2]int64{0, 0}].Failed != 1 || got[[2]int64{11, 21}].Requests != 6 {
 		t.Fatalf("all-node responses statistics = %+v", stats)
 	}
 	other := got[[2]int64{12, 21}]
@@ -183,7 +183,7 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 		t.Fatalf("legacy Responses details = %+v", detail)
 	}
 	get("/api/codex/channel-stats?protocol=chat_completions", &stats)
-	if len(stats.Channels) != 1 || stats.Channels[0].Running != 1 || stats.Channels[0].Requests != 1 {
+	if len(stats.Channels) != 0 {
 		t.Fatalf("chat-only statistics = %+v", stats)
 	}
 	get("/api/codex/channel-requests?station_id=0&group_id=0", &detail)

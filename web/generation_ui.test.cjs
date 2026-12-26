@@ -1306,11 +1306,11 @@ test("the workbench exposes import, direct routing and generation controls witho
   const row = page.openRow(primary);
   assert.deepEqual(page.requests, [
     "/api/state",
-    "/api/codex/overview?scope=all",
-    "/api/codex/overview/latency?scope=all&kind=output_tps&minutes=5",
-    "/api/codex/overview/latency?scope=all&kind=duration&minutes=5",
+    "/api/codex/overview?scope=current",
+    "/api/codex/overview/latency?scope=current&kind=output_tps&minutes=5",
+    "/api/codex/overview/latency?scope=current&kind=duration&minutes=5",
     "/api/codex/overview/period?scope=all&period=today&granularity=auto",
-    "/api/codex/active-requests?scope=all",
+    "/api/codex/active-requests?scope=current",
     "/api/codex/relay-settings",
   ]);
   assert.equal(row.querySelector(".history-generate").hidden, false);

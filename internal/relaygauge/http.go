@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"log/slog"
 	"mime"
@@ -76,7 +77,6 @@ type benchmarkHandler struct {
 	relays         relayDrain
 	workspace      *store
 	activeRequests *codexActiveRequestHub
-	remoteRequests *remoteActiveRequests
 	feishu         *http.Client
 	verifyLogin    func(netip.Addr, string) (int, error)
 	secureCookie   bool
@@ -90,6 +90,11 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 	node := ""
 	if s != nil {
 		node = s.node
+		for _, entry := range s.serviceNodes {
+			if entry.ID == s.nodeID {
+				node = entry.Name
+			}
+		}
 	}
 	h := &benchmarkHandler{
 		store:          s,
@@ -106,11 +111,8 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		h.responses.SetRecorder(s.recordCodexRequest)
 		h.responses.SetLiveObserver(h.activeRequests.update)
 		if s.ctx != nil {
-			h.remoteRequests = &remoteActiveRequests{store: s, hub: h.activeRequests}
-			s.group.Add(3)
+			s.group.Add(1)
 			go h.dispatchFeishu()
-			go h.remoteRequests.poll()
-			go s.publishActiveProgress(h.activeRequests)
 		}
 	}
 	return h
@@ -155,12 +157,34 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
+	if id, landing := strings.CutPrefix(path, "/service-node/"); landing {
+		if h.workspace == nil || id == "" || id != h.workspace.nodeID {
+			http.Error(w, "目标服务节点身份不符，请返回并检查节点配置。", http.StatusConflict)
+			return
+		}
+		// Cross-site top-level requests omit SameSite=Strict cookies. Once
+		// the destination is loaded, check only its own session, without
+		// sending the workspace or relaxing the cookie policy.
+		if r.Method == http.MethodHead {
+			if h.active(sessionToken(r)) {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			return
+		}
+		if !h.active(sessionToken(r)) {
+			writeAsset(w, "login.html", "text/html")
+			return
+		}
+		path = "/"
+	}
 	switch path {
 	case "/", "/login":
 		active := h.active(sessionToken(r))
 		switch {
 		case path == "/" && active:
-			writeAsset(w, "index.html", "text/html")
+			h.writeWorkspace(w)
 		case path == "/login" && !active:
 			writeAsset(w, "login.html", "text/html")
 		case active:
@@ -234,7 +258,12 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/overview/cache", "/api/codex/overview/cache/requests":
 		h.getCodexCache(w, r, path == "/api/codex/overview/cache/requests")
 	case "/api/codex/requests":
-		page, pageSize, offset, err := parseListPage(r.URL.Query())
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query["scope"]) > 1 || query.Has("scope") && query.Get("scope") != "all" && query.Get("scope") != "current" {
+			writeError(w, http.StatusBadRequest, "请求范围必须是 all 或 current。")
+			return
+		}
+		page, pageSize, offset, err := parseListPage(query)
 		if err != nil {
 			writeStoreResult(w, http.StatusOK, nil, err)
 			return
@@ -248,7 +277,7 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "中转请求记录暂不可用。")
 			return
 		}
-		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error")
+		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error", query.Get("scope") == "current")
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
 		h.getCodexChannels(w, r)
@@ -1235,6 +1264,21 @@ func writeStoreResult(w http.ResponseWriter, status int, data any, err error) {
 func redirectTo(w http.ResponseWriter, location string) {
 	w.Header().Set("Location", location)
 	writeBody(w, http.StatusSeeOther, "text/plain; charset=utf-8", nil)
+}
+
+func (h *benchmarkHandler) writeWorkspace(w http.ResponseWriter) {
+	if h.workspace == nil || len(h.workspace.serviceNodes) < 2 {
+		writeAsset(w, "index.html", "text/html")
+		return
+	}
+	body, err := web.ReadFile("index.html")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "页面暂时无法加载。")
+		return
+	}
+	data, _ := json.Marshal(map[string]any{"current": h.workspace.nodeID, "nodes": h.workspace.serviceNodes})
+	body = bytes.Replace(body, []byte(`name="service-nodes" content=""`), []byte(`name="service-nodes" content="`+html.EscapeString(string(data))+`"`), 1)
+	writeBody(w, http.StatusOK, "text/html; charset=utf-8", body)
 }
 
 func writeAsset(w http.ResponseWriter, name, mimeType string) {

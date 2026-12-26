@@ -240,6 +240,9 @@ func (work *trafficWorkload) seed(db *sql.DB) {
  SELECT id,?,'traffic' FROM codex_relay_requests`, connection.StationID)
 	exec(`INSERT INTO codex_relay_request_details(request_id,protocol,node,first_byte_at,input_tokens,output_tokens,cached_tokens)
  SELECT id,'responses',IF(MOD(RIGHT(id,1),2)=0,'node-a','node-b'),started_at,1000,100,0 FROM codex_relay_requests`)
+	// These synthetic rows are created with known ownership, unlike legacy history.
+	exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id)
+ SELECT id,IF(MOD(RIGHT(id,1),2)=0,?,?) FROM codex_relay_requests`, work.nodes[0].workspace.nodeID, work.nodes[1].workspace.nodeID)
 	exec(`INSERT INTO codex_relay_request_costs(request_id,currency,input_price_per_million,output_price_per_million,group_multiplier,standard_amount,estimate_amount,estimate_recorded)
  SELECT id,'USD',5,30,1,'0.008','0.008',1 FROM codex_relay_requests`)
 	exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at)
@@ -310,20 +313,77 @@ func (work *trafficWorkload) read(ctx context.Context, index int, path string) b
 	if response.Code != http.StatusOK {
 		return false
 	}
+	node := work.nodes[index].workspace.node
 	if strings.HasPrefix(path, "/api/codex/active-requests/events") {
-		return ctx.Err() == context.DeadlineExceeded && response.Flushed &&
-			bytes.HasPrefix(response.Body.Bytes(), []byte("event: snapshot\n")) &&
-			!bytes.Contains(response.Body.Bytes(), []byte(`"partial":true`))
+		return ctx.Err() == context.DeadlineExceeded && response.Flushed && validTrafficStream(response.Body.Bytes(), node)
 	}
-	return validTrafficRead(request.URL.Path, response.Body.Bytes())
+	return validTrafficRead(request.URL.Path, response.Body.Bytes(), node)
 }
 
-func validTrafficRead(path string, data []byte) bool {
+func validTrafficStream(data []byte, node string) bool {
+	active := make(map[string]bool)
+	accept := func(request codexRelayRequestView) bool {
+		if request.Node == nil || *request.Node != node || request.ID == "" {
+			return false
+		}
+		active[request.ID] = true
+		return true
+	}
+	snapshot := false
+	for len(data) > 0 {
+		frame, rest, ok := bytes.Cut(data, []byte("\n\n"))
+		if !ok {
+			return false
+		}
+		data = rest
+		if bytes.HasPrefix(frame, []byte(":")) {
+			continue
+		}
+		kind, payload, ok := bytes.Cut(frame, []byte("\ndata: "))
+		if !ok || !snapshot && string(kind) != "event: snapshot" {
+			return false
+		}
+		switch string(kind) {
+		case "event: snapshot":
+			var list codexActiveRequestList
+			if snapshot || json.Unmarshal(payload, &list) != nil || list.Requests == nil {
+				return false
+			}
+			snapshot = true
+			for _, request := range list.Requests {
+				if !accept(request) {
+					return false
+				}
+			}
+		case "event: upsert":
+			var request codexRelayRequestView
+			if json.Unmarshal(payload, &request) != nil || !accept(request) {
+				return false
+			}
+		case "event: remove":
+			var event activeRequestEvent
+			if json.Unmarshal(payload, &event) != nil || !active[event.ID] {
+				return false
+			}
+			delete(active, event.ID)
+		default:
+			return false
+		}
+	}
+	return snapshot
+}
+
+func validTrafficRead(path string, data []byte, node string) bool {
 	switch path {
 	case "/api/codex/overview":
 		var overview codexOverview
-		return json.Unmarshal(data, &overview) == nil && overview.Total >= 16000 &&
-			len(overview.Requests) == 10 && len(overview.Trend) == 60
+		// 8,000 even history IDs plus generation-source on A, 7,999 odd on B.
+		initial := int64(7999)
+		if node == "node-a" {
+			initial = 8001
+		}
+		return json.Unmarshal(data, &overview) == nil && overview.Total >= initial && overview.Total < 16000 &&
+			len(overview.Requests) == 10 && len(overview.Trend) == 60 && !slices.ContainsFunc(overview.Requests, func(request codexRelayRequestView) bool { return request.Node == nil || *request.Node != node })
 	case "/api/codex/requests":
 		var page codexRequestListResult
 		return json.Unmarshal(data, &page) == nil && page.Total >= 16000 && len(page.Requests) == 10
@@ -346,7 +406,7 @@ func validTrafficRead(path string, data []byte) bool {
 
 func TestTrafficReadRejectsEmptyData(t *testing.T) {
 	for _, path := range []string{"/api/codex/overview", "/api/codex/requests", "/api/state", "/api/codex/channel-stats", "/api/group-rankings"} {
-		if validTrafficRead(path, []byte(`{}`)) {
+		if validTrafficRead(path, []byte(`{}`), "node-a") {
 			t.Fatalf("empty data accepted: %s", path)
 		}
 	}
@@ -356,15 +416,15 @@ func (work *trafficWorkload) watch(start, end time.Time, reads, subscriptions *t
 	ctx, cancel := context.WithDeadline(work.t.Context(), end)
 	defer cancel()
 	var viewers sync.WaitGroup
-	for index, scope := range []string{"current", "all"} {
+	for index := range work.nodes {
 		viewers.Go(func() {
 			began := subscriptions.begin()
-			subscriptions.record(began, work.read(ctx, index, "/api/codex/active-requests/events?scope="+scope))
+			subscriptions.record(began, work.read(ctx, index, "/api/codex/active-requests/events?scope=current"))
 		})
 	}
 	for tick := 0; time.Duration(tick)*time.Second < end.Sub(start); tick++ {
 		time.Sleep(time.Until(start.Add(time.Duration(tick) * time.Second)))
-		paths := []string{"/api/codex/overview?scope=all"}
+		paths := []string{"/api/codex/overview?scope=current"}
 		if tick%5 == 0 {
 			paths = append(paths, "/api/state", "/api/codex/requests?page_size=10", "/api/codex/channel-stats", "/api/group-rankings?period=7d")
 		}
@@ -403,7 +463,7 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 	if before.queued != 0 {
 		work.t.Fatal("unexpected billing jobs before traffic phase")
 	}
-	result := trafficWork{Contract: "no-billing", History: before.terminal, BacklogBefore: work.backlog()}
+	result := trafficWork{Contract: "current", History: before.terminal, BacklogBefore: work.backlog()}
 	if scenario == "mixed" {
 		if _, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1 WHERE id=1`); err != nil {
 			work.t.Fatal(err)
@@ -469,4 +529,18 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 	result.Relay, result.Workspace, result.Subscriptions = relayTimes.summary(), reads.summary(), subscriptions.summary()
 	result.StartWrite, result.RouteWrite, result.FinishWrite = starts.summary(), routes.summary(), finishes.summary()
 	return result
+}
+
+func TestTrafficViewerRejectsIncompleteOrForeignStream(t *testing.T) {
+	const snapshot = "event: snapshot\ndata: {\"requests\":[]}\n\n"
+	const update = "event: upsert\ndata: {\"id\":\"r\",\"node\":\"node-a\"}\n\n"
+	const remove = "event: remove\ndata: {\"id\":\"r\"}\n\n"
+	if !validTrafficStream([]byte(snapshot+update+": keep-alive\n\n"+remove), "node-a") {
+		t.Fatal("local stream rejected")
+	}
+	for _, stream := range []string{update, snapshot + remove, snapshot + strings.Replace(update, "node-a", "node-b", 1), strings.Replace(snapshot, "[]", `[{"id":"r","node":"node-b"}]`, 1), snapshot + "event: upsert\n"} {
+		if validTrafficStream([]byte(stream), "node-a") {
+			t.Fatal("incomplete or cross-node stream accepted")
+		}
+	}
 }

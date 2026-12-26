@@ -23,7 +23,7 @@ func (h *benchmarkHandler) getCodexPeriod(w http.ResponseWriter, r *http.Request
 	}
 	var node string
 	if query.Get("scope") == "current" {
-		node = h.workspace.node
+		node = h.workspace.nodeID
 	}
 	result, err := h.workspace.codexPeriod(r.Context(), node, period, query.Get("granularity"), query.Get("from"), query.Get("to"), time.Now())
 	writeStoreResult(w, http.StatusOK, result, err)
@@ -51,7 +51,7 @@ func (h *benchmarkHandler) getCodexPeriodRequests(w http.ResponseWriter, r *http
 	}
 	node := ""
 	if query.Get("scope") == "current" {
-		node = h.workspace.node
+		node = h.workspace.nodeID
 	}
 	result, err := h.workspace.codexPeriodRequestsPage(r.Context(), node, period, query.Get("from"), query.Get("to"), query.Get("reason"), page, pageSize, offset, time.Now())
 	writeStoreResult(w, http.StatusOK, result, err)

@@ -30,8 +30,15 @@ P0_FIXTURES = {
 }
 
 
+P1_FIXTURE = '657e041c04e056a7ff28c0be4cd2f588ca433864aa1eb915b91ca9054f24c659'
+
+
 def build_contracts(fixtures):
-    return {arm: 'p0' if digest in P0_FIXTURES else 'no-billing' for arm, digest in fixtures.items()}
+    def identify(digest):
+        if digest in P0_FIXTURES:
+            return 'p0'
+        return 'no-billing' if digest == P1_FIXTURE else 'current'
+    return {arm: identify(digest) for arm, digest in fixtures.items()}
 
 
 def contract_for(traffic, arm):
@@ -247,7 +254,12 @@ def measure(window, scenario, pair, arm, smoke):
         missing.append('nodes')
     for index, node in enumerate(window['Nodes']):
         subtotal = Counter(dict.fromkeys(COUNTS, 0))
-        required = {'main'}
+        # No SQL is expected between wakeups in a short idle window. Require
+        # independent proof that both main pools were metered before sampling.
+        quiet = (smoke and scenario == 'idle' and not node['Rows'] and not any(node['Total'].values())
+                 and same_record(window.get('MainReady'), [True, True])
+                 and all(window[phase].get('Contract') == 'current' for phase in ('Warmup', 'Work')))
+        required = set() if quiet else {'main'}
         if scenario in ('workspace', 'mixed') and (not smoke or index == 0):
             required.add('ranking')
         for row in node['Rows'] or []:
@@ -332,6 +344,8 @@ def validate_work(window, smoke, contract):
     if window['Seconds'] > duration + 1:
         errors.append('duration')
     for index, node in enumerate(window['Nodes']):
+        if contract == 'current' and any(row['Business'] == 'progress' and row['SQL'] for row in node['Rows'] or []):
+            errors.append(f'node.{index}.progress')
         if not smoke and not any(row['Business'] == 'lease' and row['Kind'] == 'read' and row['SQL']
                                  for row in node['Rows'] or []):
             errors.append(f'node.{index}.lease')
@@ -355,7 +369,7 @@ def validate_work(window, smoke, contract):
             valid = ('Contract' not in work and 'BillingCalls' not in work
                      and work['Matched'] == work['Queued'] == actual.relay)
         else:
-            valid = (contract == 'no-billing' and work.get('Contract') == contract
+            valid = (contract in ('no-billing', 'current') and work.get('Contract') == contract
                      and nonnegative(work.get('BillingCalls'))
                      and work['BillingCalls'] == work['Matched'] == work['Queued'] == 0)
         if not valid:
@@ -434,7 +448,8 @@ def contract_summary(traffic):
     summary = f'工作量契约：A={a}，B={b}。'
     if a != b:
         overall = traffic['comparisons']['overall']
-        summary += (f"查账范围变化对照（非同范围调度收益）：SQL/s {describe(overall['sql'])}，"
+        scope = '查账' if 'current' not in (a, b) else ('查账及实时节点' if 'p0' in (a, b) else '实时节点')
+        summary += (f"{scope}范围变化对照（非同范围调度收益）：SQL/s {describe(overall['sql'])}，"
                     f"双向字节{describe(overall['bytes'])}。")
     return summary
 

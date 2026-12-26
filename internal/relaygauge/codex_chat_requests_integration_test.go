@@ -172,10 +172,10 @@ func TestCodexChatRequestRecordsMySQL(t *testing.T) {
 			t.Fatalf("first SSE chunk = %q, read error %v", chunk[:n], err)
 		}
 	}
-	listRecords := func() []codexRelayRequestView {
+	listRecords := func(path string) []codexRelayRequestView {
 		t.Helper()
 		var data struct{ Requests []codexRelayRequestView }
-		if err := json.Unmarshal(bench.call(t, http.MethodGet, "/api/codex/requests", nil, http.StatusOK), &data); err != nil {
+		if err := json.Unmarshal(bench.call(t, http.MethodGet, path, nil, http.StatusOK), &data); err != nil {
 			t.Fatal(err)
 		}
 		return data.Requests
@@ -188,7 +188,11 @@ func TestCodexChatRequestRecordsMySQL(t *testing.T) {
 			count++
 		}
 		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			rows := listRecords()
+			path := "/api/codex/requests"
+			if status == "running" {
+				path = "/api/codex/active-requests"
+			}
+			rows := listRecords(path)
 			if len(rows) > count {
 				t.Fatalf("request list has %d rows, want %d after %s %s", len(rows), count, protocol, status)
 			}
@@ -206,8 +210,8 @@ func TestCodexChatRequestRecordsMySQL(t *testing.T) {
 					t.Fatalf("unexpected %s %s request record: %+v", protocol, status, row)
 				}
 				if status == "running" {
-					if row.FirstByteAt != nil || row.FirstByteMS != nil || row.FinishedAt != nil || row.DurationMS != nil {
-						t.Fatalf("running request has persisted timing: %+v", row)
+					if row.FirstByteAt == nil || row.FirstByteMS == nil || row.FinishedAt != nil || row.DurationMS != nil {
+						t.Fatalf("invalid live timing: %+v", row)
 					}
 				} else if row.StartedAt == "" || row.FirstByteAt == nil || *row.FirstByteAt < row.StartedAt ||
 					row.FirstByteMS == nil || *row.FirstByteMS < 0 {
@@ -332,7 +336,7 @@ func TestCodexChatRequestRecordsMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	bench.waitForRun(t, id, "success")
-	if rows := listRecords(); len(rows) != len(requestIDs) {
+	if rows := listRecords("/api/codex/requests"); len(rows) != len(requestIDs) {
 		t.Fatalf("request list has %d rows after detection, want %d relay requests", len(rows), len(requestIDs))
 	} else {
 		for _, row := range rows {

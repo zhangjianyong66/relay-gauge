@@ -57,12 +57,6 @@ func parseCodexCacheFilter(query url.Values, details bool) (codexCacheFilter, er
 			return filter, validationError("缓存统计筛选参数重复。")
 		}
 	}
-	if query.Get("scope") != "" && query.Get("scope") != "all" && query.Get("scope") != "current" {
-		return filter, validationError("请求范围必须是 all 或 current。")
-	}
-	if query.Get("scope") == "current" {
-		filter.node = "current"
-	}
 	if raw := query.Get("minutes"); raw != "" {
 		minutes, err := strconv.Atoi(raw)
 		if err != nil || minutes != 5 && minutes != 15 && minutes != 30 && minutes != 60 {
@@ -196,8 +190,7 @@ type codexCacheRequestPage struct {
 
 func (h *benchmarkHandler) getCodexCache(w http.ResponseWriter, r *http.Request, details bool) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "缓存统计筛选参数无效。")
+	if !validRealtimeScope(w, query, err) {
 		return
 	}
 	filter, err := parseCodexCacheFilter(query, details)
@@ -209,9 +202,7 @@ func (h *benchmarkHandler) getCodexCache(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusServiceUnavailable, "缓存统计暂不可用。")
 		return
 	}
-	if filter.node == "current" {
-		filter.node = h.workspace.node
-	}
+	filter.node = h.workspace.nodeID
 	if details {
 		result, err := h.workspace.codexCacheRequests(r.Context(), filter)
 		writeStoreResult(w, http.StatusOK, result, err)
@@ -253,7 +244,7 @@ func (f codexCacheFilter) sampleConditions() (string, []any) {
 	conditions := []string{"status = 'success'", "finished_at >= ?", "finished_at <= ?"}
 	args := []any{f.asOf.Add(-time.Duration(f.minutes) * time.Minute), f.asOf}
 	if f.node != "" {
-		conditions = append(conditions, "node = ?")
+		conditions = append(conditions, "EXISTS (SELECT 1 FROM codex_relay_request_nodes n WHERE n.request_id=samples.id AND n.node_id=?)")
 		args = append(args, f.node)
 	}
 	if f.model != "" {
@@ -290,7 +281,7 @@ func (s *store) codexCacheStats(ctx context.Context, filter codexCacheFilter) (c
 	defer tx.Rollback()
 	where, args := filter.sampleConditions()
 	base := `WITH base AS (
-		SELECT r.id, CAST(r.model AS BINARY) AS model, r.group_name, r.finished_at, r.status, d.node, ` + codexCacheStationID + ` AS station_id,
+		SELECT r.id, CAST(r.model AS BINARY) AS model, r.group_name, r.finished_at, r.status, ` + codexCacheStationID + ` AS station_id,
 			` + codexCacheStationName + ` AS station_name, ` + codexRequestGroupID + ` AS group_id,
 			COALESCE(NULLIF(d.protocol, ''), 'responses') AS protocol, d.input_tokens, d.cached_tokens,
 			` + codexCacheInputStatus + ` AS input_status, ` + codexCacheCachedStatus + ` AS cached_status

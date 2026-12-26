@@ -3,6 +3,7 @@ package relaygauge
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,7 +25,7 @@ func TestCodexOverviewMySQL(t *testing.T) {
 	target := enrollTestDatabase(t, db, key)
 	open := func(node string) *store {
 		t.Helper()
-		s, err := startTestStore(t, db, target, key)
+		s, err := startTestStoreOnNode(t, db, target, key, node)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -71,26 +72,26 @@ func TestCodexOverviewMySQL(t *testing.T) {
 		}
 		return data
 	}
-	all := assertOverview(a, "", 16, 2, 7, "39")
-	currentA := assertOverview(a, a.node, 6, 1, 3, "23")
-	assertOverview(b, b.node, 8, 1, 3, "16")
-	if len(all.Requests) != 16 || len(currentA.Requests) != 6 {
-		t.Fatalf("最近请求条数为 %d / %d，预期 16 / 6", len(all.Requests), len(currentA.Requests))
+	all := assertOverview(a, "", 13, 0, 7, "39")
+	currentA := assertOverview(a, a.nodeID, 5, 0, 3, "23")
+	assertOverview(b, b.nodeID, 7, 0, 3, "16")
+	if len(all.Requests) != 13 || len(currentA.Requests) != 5 {
+		t.Fatalf("最近请求条数为 %d / %d，预期 13 / 5", len(all.Requests), len(currentA.Requests))
 	}
 	for _, item := range currentA.Requests {
 		if item.Node == nil || *item.Node != a.node {
 			t.Fatalf("当前节点列表含其他节点请求 %s", item.ID)
 		}
 	}
-	if all.Requests[0].ID != "active-b" {
-		t.Fatalf("最近请求首条 = %s，预期 active-b", all.Requests[0].ID)
+	if all.Requests[0].ID != "zero-usage" {
+		t.Fatalf("最近请求首条 = %s，预期 zero-usage", all.Requests[0].ID)
 	}
 	recentFailures, err := a.codexOverviewWithRecent(t.Context(), "", now, 10, true)
 	if err != nil || len(recentFailures.Requests) != 1 || recentFailures.Requests[0].ID != "failed" || recentFailures.Requests[0].Status != "error" {
 		t.Fatalf("首页失败请求 = %+v，错误 %v", recentFailures.Requests, err)
 	}
-	recentCurrent, err := a.codexOverviewWithRecent(t.Context(), a.node, now, 10, false)
-	if err != nil || len(recentCurrent.Requests) != 6 {
+	recentCurrent, err := a.codexOverviewWithRecent(t.Context(), a.nodeID, now, 10, false)
+	if err != nil || len(recentCurrent.Requests) != 5 {
 		t.Fatalf("当前节点首页请求条数 = %d，错误 %v", len(recentCurrent.Requests), err)
 	}
 	if len(all.Trend) != 60 {
@@ -116,12 +117,12 @@ func TestCodexOverviewMySQL(t *testing.T) {
 	}
 	b.close()
 	waitForRequestUnlock(t, db, "active-b")
-	assertOverview(a, "", 16, 1, 7, "39")
+	assertOverview(a, "", 13, 0, 7, "39")
 }
 
 func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
+	s, _, db := testNodePair(t)
 	minute := time.Date(2026, 12, 10, 9, 15, 0, 0, time.UTC)
 	codexOverviewFixture(t, s, "first", minute.Add(-time.Minute), minute, "success", codexOverviewTokens(20))
 	codexOverviewFixture(t, s, "last", minute, minute.Add(time.Minute-time.Microsecond), "success", nil)
@@ -152,8 +153,8 @@ func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
 	}{
 		{"rpm", "", false, 107, []string{"last", "zero-usage", "extra-102"}, []string{"extra-000", "different-node", "first"}},
 		{"tpm", "", true, 107, []string{"first", "different-node", "zero-usage", "last"}, []string{"extra-001", "extra-000"}},
-		{"rpm-current", s.node, false, 106, []string{"last", "zero-usage", "extra-102"}, []string{"extra-001", "extra-000", "first"}},
-		{"tpm-current", s.node, true, 106, []string{"first", "zero-usage", "last"}, []string{"extra-001", "extra-000"}},
+		{"rpm-current", s.nodeID, false, 106, []string{"last", "zero-usage", "extra-102"}, []string{"extra-001", "extra-000", "first"}},
+		{"tpm-current", s.nodeID, true, 106, []string{"first", "zero-usage", "last"}, []string{"extra-001", "extra-000"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items, err := s.codexMinuteRequests(t.Context(), tc.node, minute, time.Time{}, tc.byTokens)
@@ -192,7 +193,7 @@ func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
 	var overview codexOverview
 	if err := json.Unmarshal(response.Body.Bytes(), &overview); response.Code != http.StatusOK || err != nil ||
 		overview.AsOf.IsZero() || overview.AsOf.Nanosecond()%1000 != 0 ||
-		overview.Total != 111 || len(overview.Requests) != 10 || len(overview.Trend) != 60 {
+		overview.Total != 110 || len(overview.Requests) != 10 || len(overview.Trend) != 60 {
 		t.Fatalf("概览响应状态 %d，截止时间 %s，总量 %d，最近请求 %d，趋势桶 %d，错误 %v",
 			response.Code, overview.AsOf, overview.Total, len(overview.Requests), len(overview.Trend), err)
 	}
@@ -224,7 +225,7 @@ func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
 		cutoff := minute.Add(30*time.Second + 123456*time.Microsecond)
 		codexOverviewFixture(t, s, "on-cutoff", minute, cutoff, "success", codexOverviewTokens(2))
 		codexOverviewFixture(t, s, "after-cutoff", minute, time.Time{}, "running", nil)
-		old, err := s.codexOverview(t.Context(), s.node, cutoff.Add(900*time.Nanosecond))
+		old, err := s.codexOverview(t.Context(), s.nodeID, cutoff.Add(900*time.Nanosecond))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +235,7 @@ func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
 
 		newCutoff := cutoff.Add(time.Microsecond)
 		codexOverviewFixture(t, s, "after-cutoff", minute, newCutoff, "success", codexOverviewTokens(3))
-		fresh, err := s.codexOverview(t.Context(), s.node, newCutoff)
+		fresh, err := s.codexOverview(t.Context(), s.nodeID, newCutoff)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -281,7 +282,7 @@ func TestCodexActiveRequestsMemoryHub(t *testing.T) {
 		StationID: 41, StationName: "请求时的站点", GroupID: 52, GroupName: "请求时的分组",
 		StartedAt: started, Status: "running"}
 	hub.update(first)
-	snapshot := hub.snapshot(started.Add(time.Second), false)
+	snapshot := hub.snapshot(started.Add(time.Second))
 	if len(snapshot.Requests) != 1 || snapshot.Requests[0].ID != first.ID || snapshot.Requests[0].Node == nil || *snapshot.Requests[0].Node != "node-a" {
 		t.Fatalf("node-a active snapshot = %+v", snapshot)
 	}
@@ -290,14 +291,14 @@ func TestCodexActiveRequestsMemoryHub(t *testing.T) {
 	}
 	otherNode := newCodexActiveRequestHub("node-b")
 	otherNode.update(responses.RequestRecord{ID: "active-b", StartedAt: started, Status: "running"})
-	if got := hub.snapshot(started, false); len(got.Requests) != 1 || got.Requests[0].ID != first.ID {
+	if got := hub.snapshot(started); len(got.Requests) != 1 || got.Requests[0].ID != first.ID {
 		t.Fatalf("another node's request appeared in node-a memory: %+v", got)
 	}
-	if got := otherNode.snapshot(started, false); len(got.Requests) != 1 || got.Requests[0].ID != "active-b" {
+	if got := otherNode.snapshot(started); len(got.Requests) != 1 || got.Requests[0].ID != "active-b" {
 		t.Fatalf("node-b in-memory state = %+v", got)
 	}
 
-	connectedSnapshot, subscription := hub.subscribe(false)
+	connectedSnapshot, subscription := hub.subscribe()
 	defer subscription.Cancel()
 	if len(connectedSnapshot.Requests) != 1 {
 		t.Fatalf("SSE initial snapshot = %+v", connectedSnapshot)
@@ -326,7 +327,7 @@ func TestCodexActiveRequestsMemoryHub(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("terminal request was not removed from subscribers")
 	}
-	if got := hub.snapshot(started.Add(2*time.Second), false); len(got.Requests) != 0 {
+	if got := hub.snapshot(started.Add(2 * time.Second)); len(got.Requests) != 0 {
 		t.Fatalf("finished request remained in memory: %+v", got)
 	}
 
@@ -339,7 +340,7 @@ func TestCodexActiveRequestsMemoryHub(t *testing.T) {
 	} {
 		orderedHub.update(request)
 	}
-	ordered := orderedHub.snapshot(started.Add(3*time.Second), false)
+	ordered := orderedHub.snapshot(started.Add(3 * time.Second))
 	orderedIDs := make([]string, 0, len(ordered.Requests))
 	for _, request := range ordered.Requests {
 		orderedIDs = append(orderedIDs, request.ID)
@@ -456,4 +457,18 @@ func codexOverviewFixture(t *testing.T, s *store, id string, started, finished t
 
 func codexOverviewTokens(value int64) *int64 {
 	return &value
+}
+
+func TestRealtimeRejectsAllNodes(t *testing.T) {
+	h := newHandler(nil, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	for _, path := range []string{"active-requests", "overview", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/codex/"+path+"?scope=all", nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel()
+		res := callWeb(h, req.WithContext(ctx), cookie)
+		if res.Code != 400 || !strings.Contains(res.Body.String(), "不支持") {
+			t.Errorf("%s: expected unsupported scope, got %d", path, res.Code)
+		}
+	}
 }

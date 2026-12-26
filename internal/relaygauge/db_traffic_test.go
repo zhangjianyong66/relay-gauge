@@ -20,6 +20,7 @@ type databaseTrafficWindow struct {
 	Seconds       float64
 	Before, After serverTraffic
 	Warmup, Work  trafficWork
+	MainReady     [2]bool
 	Nodes         [2]dbtraffic.Sample
 	Checks        dbtraffic.Counts
 }
@@ -47,8 +48,12 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	observer.waitForCheckIdle(t, checkID)
 	work.checkMeter.Drain()
 	window.Before = observer.snapshot(t)
-	for _, meter := range meters {
-		meter.Drain()
+	for index, meter := range meters {
+		for _, row := range meter.Drain().Rows {
+			if row.Pool == "main" && row.SQL > 0 && row.Sent > 0 && row.Received > 0 {
+				window.MainReady[index] = true
+			}
+		}
 	}
 	window.Start = time.Now()
 	window.Work = work.run(scenario, duration)

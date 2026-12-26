@@ -576,13 +576,13 @@ func TestCodexRequestDetailsWriteIsAtomicMySQL(t *testing.T) {
 // failed final write must both leave the live count correct.
 func TestCodexRequestProcessingLockMySQL(t *testing.T) {
 	s, db := openRelayTestStore(t)
-	observer := &store{db: db}
 	rec := responses.RequestRecord{ID: "processing-lock", Protocol: "responses", StartedAt: time.Now().UTC(), Status: "running"}
 	check := func(want int64) {
 		t.Helper()
-		overview, err := observer.codexOverview(t.Context(), "", time.Now())
-		if err != nil || overview.Active != want {
-			t.Fatalf("active requests after %s: got %d, want %d, err %v", rec.ID, overview.Active, want, err)
+		var held int64
+		err := db.QueryRow("SELECT IS_USED_LOCK(CONCAT(?, LEFT(SHA2(?,256),40))) IS NOT NULL", codexRequestLockPrefix, rec.ID).Scan(&held)
+		if err != nil || held != want {
+			t.Fatalf("processing lock %s = %d, want %d, err %v", rec.ID, held, want, err)
 		}
 	}
 	write := func() {

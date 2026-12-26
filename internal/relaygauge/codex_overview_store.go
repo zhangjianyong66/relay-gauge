@@ -11,10 +11,8 @@ import (
 )
 
 const (
-	codexRequestOwnerSQL = "IS_USED_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), LEFT(SHA2(r.id, 256), 40)))"
-	codexRunningOwnerSQL = "r.status = 'running' AND r.finished_at IS NULL AND " + codexRequestOwnerSQL
-	codexTrendMinutes    = 60
-	codexNodeScopeSQL    = "CAST(d.node AS BINARY) = CAST(? AS BINARY)"
+	codexTrendMinutes = 60
+	codexNodeScopeSQL = "EXISTS (SELECT 1 FROM codex_relay_request_nodes n WHERE n.request_id=r.id AND n.node_id=?)"
 )
 
 type codexOverview struct {
@@ -51,21 +49,11 @@ func (s *store) codexOverviewWithRecent(ctx context.Context, node string, now ti
 
 	asOf := now.UTC().Truncate(time.Microsecond)
 	result := codexOverview{AsOf: asOf, TPM: "0", Trend: make([]codexOverviewMinute, codexTrendMinutes)}
-	totalSQL := "SELECT COUNT(*) FROM codex_relay_requests r"
-	activeSQL := totalSQL
+	totalSQL := "SELECT COUNT(*) FROM codex_relay_requests r WHERE " + codexTerminalSQL
 	var scopeArgs []any
 	if node != "" {
-		totalSQL += codexRequestDetailsJoin + " WHERE " + codexNodeScopeSQL
-		activeSQL += codexRequestDetailsJoin
+		totalSQL += " AND " + codexNodeScopeSQL
 		scopeArgs = []any{node}
-	}
-	// Check the live locks before scanning request history.
-	activeSQL += " WHERE " + codexRunningOwnerSQL + " IS NOT NULL"
-	if node != "" {
-		activeSQL += " AND " + codexNodeScopeSQL
-	}
-	if err := tx.QueryRowContext(ctx, activeSQL, append([]any{codexRequestLockPrefix}, scopeArgs...)...).Scan(&result.Active); err != nil {
-		return codexOverview{}, err
 	}
 	if err := tx.QueryRowContext(ctx, totalSQL, scopeArgs...).Scan(&result.Total); err != nil {
 		return codexOverview{}, err
@@ -79,7 +67,7 @@ func (s *store) codexOverviewWithRecent(ctx context.Context, node string, now ti
 		return codexOverview{}, err
 	}
 
-	conditions := make([]string, 0, 2)
+	conditions := []string{codexTerminalSQL}
 	var recentArgs []any
 	if node != "" {
 		conditions = append(conditions, codexNodeScopeSQL)

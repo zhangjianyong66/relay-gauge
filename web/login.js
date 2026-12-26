@@ -7,6 +7,14 @@ reveal.addEventListener("click", () => {
   reveal.textContent = visible ? "隐藏" : "显示";
   reveal.setAttribute("aria-pressed", String(visible));
 });
+const landing = /^\/service-node\/[a-f0-9]{32}$/i.test(window.location.pathname);
+if (landing) {
+  fetch(window.location.pathname, { method: "HEAD", mode: "same-origin", redirect: "error" })
+    .then(response => {
+      if (response.status === 204) window.location.replace(window.location.pathname);
+    })
+    .catch(() => {}); // Leave the login form available on a network error.
+}
 login.addEventListener("submit", async event => {
   event.preventDefault();
   const submit = document.querySelector("#submit");
@@ -19,6 +27,10 @@ login.addEventListener("submit", async event => {
       body: JSON.stringify({password: password.value}),
     });
     if (response.ok) {
+      if (landing) {
+        window.location.replace(window.location.pathname);
+        return;
+      }
       const target = window.location.hash;
       window.location.replace(/^#notification=[1-9]\d*$/.test(target) ? "/" + target : "/");
       return;

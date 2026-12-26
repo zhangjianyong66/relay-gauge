@@ -80,6 +80,9 @@ type codexChannelCursor struct {
 
 func (f codexChannelFilter) conditions(node string) (string, []any) {
 	var conditions []string
+	if !f.inferStationFromGroup {
+		conditions = append(conditions, codexTerminalSQL)
+	}
 	var args []any
 	add := func(condition string, arg any) {
 		conditions = append(conditions, condition)
@@ -155,7 +158,7 @@ func (s *store) withCodexChannelRead(parent context.Context, action func(context
 }
 
 func (s *store) listCodexChannelRequests(parent context.Context, filter codexChannelFilter) (codexChannelRequestsResult, error) {
-	where, args := filter.conditions(s.node)
+	where, args := filter.conditions(s.nodeID)
 	var result codexChannelRequestsResult
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
 		if filter.passedOnly || filter.excludeFailed {
@@ -196,7 +199,7 @@ func (s *store) listCodexChannelRequests(parent context.Context, filter codexCha
 func (s *store) listCodexChannelStats(parent context.Context, filter codexChannelFilter) (codexChannelStatsResult, error) {
 	parent = dbtraffic.Channels.Context(parent)
 	result := codexChannelStatsResult{Channels: []codexChannelView{}, Models: []string{}}
-	where, args := filter.conditions(s.node)
+	where, args := filter.conditions(s.nodeID)
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
 		// A channel keeps its IDs through renames. Take the names from its latest matching snapshot.
 		rows, err := tx.QueryContext(ctx, `WITH matching_requests AS (
@@ -239,8 +242,8 @@ func (s *store) listCodexChannelStats(parent context.Context, filter codexChanne
 			return err
 		}
 
-		modelFilter := codexChannelFilter{from: filter.from, to: filter.to}
-		modelWhere, modelArgs := modelFilter.conditions(s.node)
+		modelFilter := codexChannelFilter{currentNode: filter.currentNode, from: filter.from, to: filter.to}
+		modelWhere, modelArgs := modelFilter.conditions(s.nodeID)
 		models, err := tx.QueryContext(ctx, `SELECT DISTINCT CAST(r.model AS BINARY) AS name
 			FROM codex_relay_requests r`+modelWhere+` ORDER BY name`, modelArgs...)
 		if err != nil {

@@ -166,6 +166,10 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 		return err
 	}
 
+	store.serviceNodes, err = loadServiceNodes(dir, store.nodeID)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

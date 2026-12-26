@@ -30,6 +30,7 @@ class FixtureError(RuntimeError):
 @dataclass
 class Connection:
     process: subprocess.Popen[str]
+    node_id: str
 
     def query(self, sql: str) -> str:
         # Keep identity checks, transactions and named locks on the same session.
@@ -104,6 +105,7 @@ def read_config(config_dir: Path) -> dict:
         peer_pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if peer_pid != int(pid) or uid != os.getuid():
         fail("socket 对端不是本次临时实例进程。")
+    config["node_id"] = node_id
     return config
 
 
@@ -125,7 +127,7 @@ def open_connection(config_dir: Path) -> Iterator[Connection]:
     except OSError:
         fail("无法启动 mysql 客户端。")
     with process:
-        connection = Connection(process)
+        connection = Connection(process, config["node_id"])
         identity = connection.query(
             "SELECT DATABASE(), CURRENT_USER(), @@server_uuid, "
             "(SELECT database_id FROM relaygauge_database_identity WHERE id=1), "
@@ -147,7 +149,7 @@ def delete_sql(ids: list[str]) -> str:
         "codex_relay_cli_requests", "codex_relay_request_stations", "codex_relay_request_egress",
         "codex_relay_request_reasoning", "codex_relay_request_upstreams", "codex_relay_request_costs",
         "codex_relay_request_usage", "codex_relay_billing_metadata", "codex_relay_billing",
-        "codex_relay_request_details", "codex_relay_requests",
+        "codex_relay_request_nodes", "codex_relay_request_details", "codex_relay_requests",
     ]
     return "\n".join(
         f"DELETE FROM {table} WHERE request_id IN ({values});" if table != "codex_relay_requests"
@@ -200,7 +202,7 @@ def fixture_rows() -> list[Row]:
 
 def build_seed_sql(rows: dict[str, Row], current_node: str, now: datetime) -> str:
     statements = ["START TRANSACTION;", delete_sql(list(rows))]
-    other_node = "fixture-remote-node" if current_node != "fixture-remote-node" else "fixture-other-node"
+    other_node = "b" * 32 if current_node != "b" * 32 else "a" * 32
     for request_id, row in rows.items():
         started = now + timedelta(minutes=row.offset_minutes)
         finished = started + timedelta(seconds=row.duration_seconds) if row.duration_seconds is not None else None
@@ -216,10 +218,14 @@ def build_seed_sql(rows: dict[str, Row], current_node: str, now: datetime) -> st
             ]) + ");"
         )
         statements.append(
+            "INSERT INTO codex_relay_request_nodes (request_id, node_id) VALUES "
+            f"({sql_string(request_id)}, {sql_string(node)});"
+        )
+        statements.append(
             "INSERT INTO codex_relay_request_details "
             "(request_id, protocol, node, station_name, first_byte_at, input_tokens, output_tokens, total_tokens, cached_tokens, cost_amount, cost_unit) VALUES ("
             + ", ".join([
-                sql_string(request_id), sql_string("responses"), sql_string(node), sql_string("Fixture Station"),
+                sql_string(request_id), sql_string("responses"), sql_string("fixture-host"), sql_string("Fixture Station"),
                 sql_nullable(iso(first_byte) if first_byte else None),
                 "NULL" if row.input_tokens is None else str(row.input_tokens),
                 "NULL" if row.output_tokens is None else str(row.output_tokens),
@@ -311,12 +317,8 @@ def main() -> int:
         elif args.command == "status":
             status(connection, list(rows))
         else:
-            # store.start uses os.Hostname() for overview scope, not the persistent node-id.
-            current_node = socket.gethostname()
-            if not current_node:
-                fail("无法确定本机工作台的当前节点。")
             now = datetime.now(UTC).replace(microsecond=0)
-            connection.query(build_seed_sql(rows, current_node, now))
+            connection.query(build_seed_sql(rows, connection.node_id, now))
             print(f"已写入 {len(rows)} 条首页验收请求。")
             if args.hold_active:
                 running_id = next(request_id for request_id, row in rows.items() if row.status == "running")

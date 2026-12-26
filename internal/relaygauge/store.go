@@ -151,6 +151,7 @@ type store struct {
 	rankingSummary bool
 	target         databaseTarget
 	nodeID         string
+	serviceNodes   []serviceNode
 	instanceID     string
 	node           string
 	leaseLost      chan struct{}
@@ -583,6 +584,11 @@ func (s *store) initialize(ctx context.Context) error {
 			KEY codex_billing_identity_request (request_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		// Keep the early details schema readable during upgrades. New station snapshots use the stations table above.
+		`CREATE TABLE IF NOT EXISTS codex_relay_request_nodes (
+ request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+ node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ KEY service_node_requests(node_id)
+ ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS codex_relay_request_details (
 			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			protocol VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

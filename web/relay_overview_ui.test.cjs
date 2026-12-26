@@ -22,7 +22,7 @@ const stations = [
   ] },
 ];
 
-function fixture(initialRequests = [], readChannels = () => assert.fail("unexpected channel request")) {
+function fixture(initialRequests = [], readChannels = () => assert.fail("unexpected channel request"), serviceNodes) {
   let activeElement;
   let now = Date.parse("2026-12-11T12:30:00Z");
   class Node extends EventTarget {
@@ -139,10 +139,11 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
   const body = new Node("body");
   const document = {
     body,
+    querySelector: () => ({ content: JSON.stringify(serviceNodes) }),
     get activeElement() { return activeElement; },
     createTextNode(value) { return new Node("#text", "", String(value)); },
   };
-  const window = { scrollX: 0, scrollY: 0, scrollTo(x, y) { this.scrollX = x; this.scrollY = y; } };
+  const window = { location: { assign(url) { this.destination = url; } }, scrollX: 0, scrollY: 0, scrollTo(x, y) { this.scrollX = x; this.scrollY = y; } };
   const nav = [];
   const reads = [];
   const activeReads = [];
@@ -367,7 +368,7 @@ test("the overview presents live requests and period statistics while routing st
   assert.doesNotMatch(text(page.overview), /当前模型路由|生成客户端 Key/);
 });
 
-test("the overview shows every in-flight request across nodes while request statistics keeps history filters", async () => {
+test("the overview shows local in-flight requests while request statistics keeps history filters", async () => {
   const chatFailure = { ...knownFailure, id: "chat-fail", protocol: "chat_completions" };
   const rows = [knownFailure, chatFailure, { ...chatFailure, id: "disconnected", status: "disconnected" }, oldFailure,
     ...Array.from({ length: 7 }, (_, index) => ({ ...knownFailure, id: `ok-${index}`, status: "success" })),
@@ -379,9 +380,9 @@ test("the overview shows every in-flight request across nodes while request stat
   page.showPage("overview");
   await settle();
   assert.equal(requestButtons(page.overview).length, 12);
-  assert.match(text(page.overview), /显示所有节点仍在处理的 Responses 和 Chat Completions 请求/);
+  assert.match(text(page.overview), /显示当前节点仍在处理的 Responses 和 Chat Completions 请求/);
   assert.doesNotMatch(text(page.overview), /只看失败/);
-  assert.equal(page.eventSources[0].url.searchParams.get("scope"), "all");
+  assert.equal(page.eventSources[0].url.searchParams.get("scope"), "current");
   assert.equal(page.eventSources[0].url.pathname, "/api/codex/active-requests/events");
   assert.ok(requestButtons(page.overview).every((button) => button.dataset.requestId.startsWith("active-")));
   click(page.overview, "查看全部请求");
@@ -812,7 +813,14 @@ test("active request SSE applies removals, falls back during reconnect, and clos
   await settle();
   assert.equal(page.activeRequested.at(-1).url.pathname, "/api/codex/active-requests");
   assert.equal(page.intervals.size, 1);
-  source.onopen();
+  source.onopen?.();
+  assert.equal(page.activeRequested.at(-1).url.searchParams.get("scope"), "current");
+  for (const data of [{}, { as_of: liveOverview.as_of, requests: [], partial: true },
+    { as_of: liveOverview.as_of, requests: [{ status: "running", started_at: liveOverview.as_of, received_bytes: 0 }] }]) {
+    source.emit("snapshot", data);
+    assert.equal(page.intervals.size, 1);
+  }
+  source.emit("snapshot", { as_of: liveOverview.as_of, requests: [] });
   assert.equal(page.intervals.size, 0);
   page.showPage("requests");
   assert.equal(source.closed, true);
@@ -989,8 +997,8 @@ const liveOverview = {
   trend: chartMinutes.map((minute, index) => ({ minute, rpm: index === 1 ? 4 : 0, tpm: index === 1 ? 23 : 0 })),
 };
 
-function setScope(root, value) {
-  const input = nodes(root).find((node) => node.tagName === "select");
+function setScope(root, label, value) {
+  const input = nodes(root).find((node) => node["aria-label"] === label);
   input.value = value;
   input.dispatchEvent(new Event("change"));
 }
@@ -1066,20 +1074,22 @@ test("overview uses the current scope, disregards stale responses, and refreshes
   page.setActiveRequests({ as_of: "2026-12-11T12:30:00Z", requests: [activeRequest] });
   let finishAll;
   const pendingAll = new Promise((resolve) => { finishAll = resolve; });
-  page.setOverview((url) => url.searchParams.get("scope") === "all" ? pendingAll : liveOverview);
+  page.setOverview(() => pendingAll);
   const overviewReads = () => page.requested.filter((item) => item.url.pathname === "/api/codex/overview");
   page.showPage("overview");
   const headings = nodes(page.overview).filter((node) => node.tagName === "h2").map((node) => node.textContent);
   assert.deepEqual(headings, ["实时状态", "正在请求", "时段统计"]);
-  assert.equal(overviewReads()[0].url.searchParams.get("scope"), "all");
-  setScope(page.overview, "current");
+  assert.equal(overviewReads()[0].url.searchParams.get("scope"), "current");
+  page.background();
+  page.setOverview(liveOverview);
+  page.foreground();
   assert.equal(overviewReads()[0].signal.aborted, true);
   assert.equal(page.eventSources[0].closed, true);
   await settle();
   assert.equal(overviewReads()[1].url.searchParams.get("scope"), "current");
   assert.equal(page.eventSources[1].url.searchParams.get("scope"), "current");
   assert.equal(page.eventSources[1].url.pathname, "/api/codex/active-requests/events");
-  assert.equal(metricCard(page.overview, "当前并发").children[1].textContent, "3");
+  assert.equal(metricCard(page.overview, "当前并发").children[1].textContent, "1");
   assert.equal(metricCard(page.overview, "RPM").children[1].textContent, "8");
   assert.match(text(metricCard(page.overview, "TPM")), /TPM 16,490/);
   const activeTable = nodes(page.overview).find((node) => node["aria-label"] === "正在处理的请求列表");
@@ -1091,6 +1101,7 @@ test("overview uses the current scope, disregards stale responses, and refreshes
   assert.equal(metricCard(page.overview, "RPM").children[1].textContent, "8", "late all-node data does not replace current-node data");
   assert.deepEqual(requestButtons(page.overview).map((trigger) => trigger.dataset.requestId), [activeRequest.id]);
 
+  page.eventSources[1].emit("remove", { id: activeRequest.id });
   page.setOverview({ ...liveOverview, active: 0, tpm: 0 });
   page.runTimer();
   await settle();
@@ -1147,7 +1158,7 @@ test("cache metrics filter by model, channel, protocol and period while keeping 
   assert.match(trendPoint.title, /缓存命中缺报 1，其中 1 笔按 0 计入/);
   assert.equal(nodes(cachePanel).filter((node) => node.tagName === "tr" && node.children.some((child) => child.tagName === "td")).length, 3);
   assert.equal(page.cacheReads.at(-1).url.searchParams.get("minutes"), "15");
-  assert.equal(page.cacheReads.at(-1).url.searchParams.get("scope"), "all");
+  assert.equal(page.cacheReads.at(-1).url.searchParams.get("scope"), "current");
 
   const filter = (key, value) => {
     const select = nodes(cachePanel).find((node) => node.dataset.cacheFilter === key);
@@ -1354,7 +1365,6 @@ test("trend minutes open from the keyboard and keep their scope, request order, 
   page.setMinute((url) => ({ requests: url.searchParams.get("metric") === "rpm" ? items.slice().reverse() : items }));
   page.showPage("overview");
   await settle();
-  setScope(page.overview, "current");
   await settle();
   const trendPanel = await openMetricAnalysis(page, "TPM");
   const last = chartPoint(trendPanel, 2);
@@ -1461,7 +1471,7 @@ test("a minute keeps its chart snapshot when later refreshes roll it out of the 
   const point = chartPoint(trendPanel, 0);
   point.click();
   await settle();
-  assert.equal(page.requested.at(-1).url.searchParams.get("scope"), "all");
+  assert.equal(page.requested.at(-1).url.searchParams.get("scope"), "current");
   assert.equal(page.requested.at(-1).url.searchParams.get("as_of"), liveOverview.as_of);
   click(page.dialog, "查看详情");
 
@@ -1502,7 +1512,7 @@ test("a minute reports records committed after the chart fetched its counts", as
 
 const observedChannel = {
   station_id: 2, station_name: "请求时的北站", group_id: 20, group_name: "请求时的标准组",
-  requests: 4, success: 1, failed: 1, canceled: 1, running: 1,
+  requests: 3, success: 1, failed: 1, canceled: 1, running: 0,
   success_rate: 0.5, avg_duration_ms: 7000, avg_first_byte_ms: 200, output_tps: 100 / 7,
   cache_rate: 0, cache_samples: 1,
 };
@@ -1580,13 +1590,13 @@ test("channel drilldown keeps the selected scope across pages and restores the l
   assert.equal(page.timers.size, 0);
   const scope = { from: "2026-12-11T12:00:00.000Z", to: "2026-12-11T12:30:00.000Z" };
   assert.deepEqual(reads[0], ["/api/codex/channel-stats", scope]);
-  assert.match(text(page.channels), /统计范围包括已进入记录流程的 Responses 和 Chat Completions 请求。/);
-  assert.match(text(page.channels), /请求数 成功 失败 用户取消 服务中断 处理中 成功率/);
-  assert.match(text(page.channels), /请求时的北站 请求时的标准组 4 1 1 1 0 1 50% 7\.0 秒 0\.2 秒 14\.3 Token\/秒 0% 1 \/ 4 笔/);
+  assert.match(text(page.channels), /仅统计已结束的 Responses 和 Chat Completions 请求。/);
+  assert.match(text(page.channels), /请求数 成功 失败 用户取消 服务中断 成功率/);
+  assert.match(text(page.channels), /请求时的北站 请求时的标准组 3 1 1 1 0 50% 7\.0 秒 0\.2 秒 14\.3 Token\/秒 0% 1 \/ 3 笔/);
   const channelTable = nodes(page.channels).find((node) => node.className?.split(/\s+/).includes("relay-overview-table"));
-  assert.deepEqual(nodes(channelTable).filter((node) => node.tagName === "td").slice(0, 14).map((cell) => cell["data-label"]),
-    ["站点", "分组", "请求数", "成功", "失败", "用户取消", "服务中断", "处理中", "成功率", "成功请求平均耗时", "平均首字耗时", "平均输出速度", "缓存命中率", "操作"]);
-  assert.match(text(page.channels), /未匹配站点 未匹配分组 1 0 0 1 0 0 — — — — — 0 \/ 1 笔/);
+  assert.deepEqual(nodes(channelTable).filter((node) => node.tagName === "td").slice(0, 13).map((cell) => cell["data-label"]),
+    ["站点", "分组", "请求数", "成功", "失败", "用户取消", "服务中断", "成功率", "成功请求平均耗时", "平均首字耗时", "平均输出速度", "缓存命中率", "操作"]);
+  assert.match(text(page.channels), /未匹配站点 未匹配分组 1 0 0 1 0 — — — — — 0 \/ 1 笔/);
   assert.match(text(page.channels), /站点未记录 历史组/);
 
   channelFilter(page, "node", "current");
@@ -1753,7 +1763,7 @@ test("foreground snapshots replace stale requests and closed streams cannot affe
     previous.emit("remove", { id });
     assert.deepEqual(ids(), [id]);
     page.eventSources.at(-1).fail();
-    previous.onopen();
+    previous.onopen?.();
     assert.equal(page.intervals.size, 1);
     await settle();
   }
@@ -1772,43 +1782,47 @@ test("request lists and details show estimates without exposing station billing"
   assert.doesNotMatch(text(page.dialog), /站点费用|0\.77|385000/);
 });
 
-test("active requests share scope between SSE and HTTP and distinguish missing remote progress from zero", async () => {
-  const page = fixture();
-  const remote = { ...recordedRequest, id: "remote", node: "ecs2", status: "running", finished_at: null,
-    first_byte_ms: null, received_bytes: 0, progress_unavailable: true };
-  const local = { ...remote, id: "local", node: "local", progress_unavailable: false };
-  page.setActiveRequests(url => ({ as_of: "2026-12-11T12:30:00Z",
-    requests: url.searchParams.get("scope") === "current" ? [local] : [local, remote] }));
+test("service switching uses only configured entries and retires previous reads, rows and metrics", async () => {
+  const a = "a".repeat(32), b = "b".repeat(32);
+  const page = fixture([], undefined, { current: a, nodes: [
+    { id: a, name: "A", url: "https://a.example" }, { id: b, name: "B", url: "https://b.example" },
+  ] });
+  const live = { ...recordedRequest, id: "previous", status: "running", received_bytes: 0 };
+  page.setActiveRequests({ as_of: liveOverview.as_of, requests: [live] });
+  page.setOverview(liveOverview);
   page.showPage("overview");
   await settle();
-  const row = id => nodes(page.overview).find(node => node.tagName === "tr" && requestButtons(node)[0]?.dataset.requestId === id);
-  const metric = label => row("remote").children.find(cell => cell["data-label"] === label).textContent;
-  assert.match(text(row("remote")), /处理节点 · ecs2/);
-  for (const label of ["首字耗时", "已接收字节", "最近输出", "实时传输速度"]) assert.equal(metric(label), "—");
-  assert.match(text(page.overview), /部分节点的实时进度暂不可用/);
-  const stream = page.eventSources[0];
-  const updated = { ...remote, progress_unavailable: false, received_bytes: 5000 };
-  stream.emit("upsert", updated);
-  assert.equal(metric("实时传输速度"), "0.0 B/s");
-  stream.emit("upsert", { ...updated, received_bytes: 5100 });
-  assert.equal(metric("实时传输速度"), "100.0 B/s");
-  stream.emit("sync", { partial: true });
-  stream.emit("remove", { id: "remote" });
-  stream.emit("upsert", local);
-  assert.match(text(page.overview), /跨节点同步暂不可用/);
-  stream.emit("sync", {});
-  assert.doesNotMatch(text(page.overview), /跨节点同步暂不可用/);
-  stream.fail();
+  const source = page.eventSources[0];
+  setScope(page.overview, "服务节点", "https://untrusted.example");
+  assert.equal(page.window.location.destination, undefined);
+  page.setActiveRequests(() => new Promise(() => {}));
+  source.fail();
+  assert.equal(requestButtons(page.overview).length, 1);
+  setScope(page.overview, "服务节点", b);
+  assert.equal(source.closed, true);
+  assert.equal(page.intervals.size, 0);
+  assert.equal(page.activeRequested.at(-1).signal.aborted, true);
+  assert.equal(page.window.location.destination, `https://b.example/service-node/${b}`);
+  source.emit("snapshot", { as_of: liveOverview.as_of, requests: [live] });
+  assert.equal(requestButtons(page.overview).length, 0);
+  for (const metric of ["当前并发", "RPM", "TPM"]) assert.equal(metricCard(page.overview, metric).children[1].textContent, "—");
+});
+
+test("history and period scopes are independent from the local stream", async () => {
+  const page = fixture();
+  page.showPage("overview");
   await settle();
-  assert.equal(page.activeRequested.at(-1).url.searchParams.get("scope"), "all");
-  assert.ok(row("remote"));
-  setScope(page.overview, "current");
+  assert.ok(!nodes(page.overview).some(node => node["aria-label"] === "服务节点"));
+  const period = () => page.requested.filter(r => r.url.pathname.endsWith("/period")).at(-1).url;
+  assert.equal(period().searchParams.get("scope"), "all");
+  setScope(page.overview, "时段节点范围", "current");
   await settle();
-  page.eventSources[1].fail();
+  assert.equal(period().searchParams.get("scope"), "current");
+  assert.equal(page.eventSources[0].closed, false);
+  page.showPage("requests");
   await settle();
-  stream.emit("upsert", remote);
-  assert.equal(page.activeRequested.at(-1).url.searchParams.get("scope"), "current");
-  assert.equal(row("remote"), undefined);
-  assert.ok(row("local"));
-  assert.match(text(page.overview), /显示当前节点仍在处理/);
+  assert.equal(page.requested.at(-1).url.searchParams.has("scope"), false);
+  setScope(page.list, "历史节点范围", "current");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("scope"), "current");
 });

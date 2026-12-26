@@ -290,11 +290,20 @@ CREATE INDEX codex_relay_requests_finished ON codex_relay_requests (status, fini
 
 历史数据库备份恢复验证见[共库升级与回退演练](shared-database-rehearsal.md)。
 
-### 「正在请求」跨节点同步
+### 服务节点与请求恢复
 
-新版启动时使用现有库级权限创建 `codex_relay_active_progress`，无需手工迁移、额外服务或节点间直连。逐个升级共库入口，刷新浏览器后验证「所有节点」及「当前节点」。旧版入口的在途请求在新版列表中可见，缺少的进度显示「—」。回退旧版时可保留新表，旧版不会读取它。
+默认只显示本机活动。需要切换时，在各节点私有配置目录放置 `service-nodes.json`（普通文件，仅所有者可读，建议权限 `0600`）。填写本机和其他节点各自持久 `node-id`、显示名称及固定到该节点的 HTTPS 根地址。示例只含合成值：
 
-每个实例每 500 毫秒批量写入变化的进度、删除已结束的进度，每 5 秒刷新仍在处理的记录。其他节点的进度超过 15 秒未刷新即视为不可用。请求锁释放后该请求退出在途列表，后台每分钟清理过期且已无锁的残留记录。跨节点 SSE 订阅共用每 500 毫秒一次的查询。可在服务日志中查找 `codex.active_progress_sync_failed` 和 `codex.active_snapshot_failed` 排查写入和读取故障。
+```json
+[
+  {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"节点 A","url":"https://a.example"},
+  {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"节点 B","url":"https://b.example"}
+]
+```
+
+入口必须使用不同主机名，不能只换端口或随机分流。systemd 的只读凭据目录须在私有服务覆盖配置中另用 `LoadCredential=service-nodes.json:__RELAYGAUGE_CONFIG_DIR__/service-nodes.json` 映射该文件（替换占位符）；未启用多节点时无需配置。更新后在空闲窗口重启。缺少文件时隐藏选择器，格式不合法、缺本机或标识重复则拒绝启动。保留节点 ID，不随主机名或展示名变化而重建。
+
+共库结构变更前先备份并排空全部写入。启动时新增 `codex_relay_request_nodes`，仅在新请求受理事务内记录归属；未知归属只参与全部历史。不回填旧请求。旧进度表保留，新版不读取、不发布、不清理；混跑时旧节点仍可能轮询或显示不完整进度，不作为验收环境。节点间不转发凭据、不探测。按[仅估算回退约束](billing-upgrade.md)准备安全版本。
 
 生成调度收到任务变更时立即唤醒，空闲重试每 2 秒一次，自动测试每 5 秒检查一次到期设置，跨实例任务回收每 5 秒一次。排名汇总空闲每 30 秒检查一次，有积压时每批最多 500 笔，批次间隔 100 毫秒。官方价格和缓存估算空闲每分钟检查一次，历史补算有积压时每批最多 200 笔，间隔 250 毫秒。上述轮询只负责发现任务，网络请求和补算仅在任务到期或队列有数据时执行。
 

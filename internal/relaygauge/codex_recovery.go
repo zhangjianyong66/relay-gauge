@@ -105,9 +105,6 @@ func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.
  SELECT id FROM codex_relay_requests WHERE id IN `+in, ids...); err != nil {
 		return nil, 0, err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM codex_relay_request_live_metrics WHERE request_id IN "+in, ids...); err != nil {
-		return nil, 0, err
-	}
 	if err = tx.Commit(); err != nil {
 		return nil, 0, err
 	}

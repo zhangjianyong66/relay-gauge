@@ -113,10 +113,10 @@ func (s *store) codexPeriod(ctx context.Context, node, period, granularity, from
 	}
 	defer tx.Rollback()
 	if period == "all" {
-		query := "SELECT MIN(r.started_at), MAX(r.started_at) FROM codex_relay_requests r" + codexRequestDetailsJoin
+		query := "SELECT MIN(r.started_at), MAX(r.started_at) FROM codex_relay_requests r WHERE " + codexTerminalSQL
 		args := []any{}
 		if node != "" {
-			query += " WHERE " + codexNodeScopeSQL
+			query += " AND " + codexNodeScopeSQL
 			args = append(args, node)
 		}
 		var first, last sql.NullTime
@@ -139,23 +139,8 @@ func (s *store) codexPeriod(ctx context.Context, node, period, granularity, from
 		COALESCE(SUM(CASE WHEN d.total_tokens >= 0 THEN d.total_tokens ELSE 0 END), 0),
 		COUNT(CASE WHEN d.total_tokens >= 0 THEN 1 END)
 		FROM codex_relay_requests r` + codexRequestDetailsJoin + codexInterruptionJoin
-	args := []any{}
-	conditions := []string{}
-	if result.From != nil {
-		conditions = append(conditions, "r.started_at >= ?")
-		args = append(args, *result.From)
-	}
-	if result.To != nil {
-		conditions = append(conditions, "r.started_at < ?")
-		args = append(args, *result.To)
-	}
-	if node != "" {
-		conditions = append(conditions, codexNodeScopeSQL)
-		args = append(args, node)
-	}
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
-	}
+	where, args := codexPeriodWhere(result, node)
+	query += where
 	var inputSum, outputSum, totalSum json.Number
 	if err := tx.QueryRowContext(ctx, query, args...).Scan(&result.Requests.Total, &result.Requests.Success, &result.Requests.Error,
 		&result.Requests.Disconnected, &result.Requests.Interrupted, &result.Requests.Running, &inputSum, &result.Input.KnownCount,
@@ -187,7 +172,7 @@ func (s *store) codexPeriod(ctx context.Context, node, period, granularity, from
 }
 
 func codexPeriodWhere(result codexPeriodResult, node string) (string, []any) {
-	conditions := []string{}
+	conditions := []string{codexTerminalSQL}
 	args := []any{}
 	if result.From != nil {
 		conditions = append(conditions, "r.started_at >= ?")

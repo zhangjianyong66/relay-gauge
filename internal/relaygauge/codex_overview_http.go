@@ -8,9 +8,7 @@ import (
 
 func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Request, minuteDetail bool) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(query["scope"]) > 1 ||
-		(query.Has("scope") && query.Get("scope") != "all" && query.Get("scope") != "current") {
-		writeError(w, http.StatusBadRequest, "请求范围必须是 all 或 current。")
+	if !validRealtimeScope(w, query, err) {
 		return
 	}
 	if !minuteDetail && (len(query["status"]) > 1 || (query.Has("status") && query.Get("status") != "error")) {
@@ -44,10 +42,7 @@ func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
 		return
 	}
-	var node string
-	if query.Get("scope") == "current" {
-		node = h.workspace.node
-	}
+	node := h.workspace.nodeID
 	if minuteDetail {
 		page, pageSize, offset, err := parseListPage(query)
 		if err != nil {
@@ -59,5 +54,6 @@ func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	result, err := h.workspace.codexOverviewWithRecent(r.Context(), node, time.Now(), 10, query.Get("status") == "error")
+	result.Active = h.activeRequests.count()
 	writeStoreResult(w, http.StatusOK, result, err)
 }

@@ -16,7 +16,6 @@ import (
 const activeRequestEventBuffer = 64
 
 type codexActiveRequestList struct {
-	Partial  bool                    `json:"partial,omitempty"`
 	AsOf     time.Time               `json:"as_of"`
 	Requests []codexRelayRequestView `json:"requests"`
 }
@@ -25,7 +24,6 @@ type activeRequestEvent struct {
 	Name    string                 `json:"-"`
 	Request *codexRelayRequestView `json:"request,omitempty"`
 	ID      string                 `json:"id,omitempty"`
-	Partial bool                   `json:"partial,omitempty"`
 }
 
 type activeRequestSubscription struct {
@@ -35,15 +33,12 @@ type activeRequestSubscription struct {
 
 type activeSubscriber struct {
 	events chan activeRequestEvent
-	all    bool
 }
 
 type codexActiveRequestHub struct {
 	node        string
 	mu          sync.Mutex
 	requests    map[string]codexRelayRequestView
-	remote      map[string]codexRelayRequestView
-	partial     bool
 	subscribers map[uint64]activeSubscriber
 	nextID      uint64
 }
@@ -63,31 +58,30 @@ func (h *codexActiveRequestHub) update(record responses.RequestRecord) {
 	defer h.mu.Unlock()
 	if record.Status != "running" || !record.FinishedAt.IsZero() {
 		delete(h.requests, record.ID)
-		h.broadcastLocked(false, activeRequestEvent{Name: "remove", ID: record.ID})
+		h.broadcastLocked(activeRequestEvent{Name: "remove", ID: record.ID})
 		return
 	}
 	view := codexActiveRequestView(record, h.node)
 	h.requests[record.ID] = view
-	h.broadcastLocked(false, activeRequestEvent{Name: "upsert", Request: &view})
+	h.broadcastLocked(activeRequestEvent{Name: "upsert", Request: &view})
 }
 
-func (h *codexActiveRequestHub) snapshot(now time.Time, all bool) codexActiveRequestList {
+func (h *codexActiveRequestHub) count() int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.snapshotLocked(now, all)
+	return int64(len(h.requests))
 }
 
-func (h *codexActiveRequestHub) snapshotLocked(now time.Time, all bool) codexActiveRequestList {
+func (h *codexActiveRequestHub) snapshot(now time.Time) codexActiveRequestList {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.snapshotLocked(now)
+}
+
+func (h *codexActiveRequestHub) snapshotLocked(now time.Time) codexActiveRequestList {
 	requests := make([]codexRelayRequestView, 0, len(h.requests))
 	for _, request := range h.requests {
 		requests = append(requests, request)
-	}
-	if all {
-		for id, item := range h.remote {
-			if _, local := h.requests[id]; !local {
-				requests = append(requests, item)
-			}
-		}
 	}
 	sort.Slice(requests, func(i, j int) bool {
 		if requests[i].StartedAt == requests[j].StartedAt {
@@ -95,16 +89,16 @@ func (h *codexActiveRequestHub) snapshotLocked(now time.Time, all bool) codexAct
 		}
 		return requests[i].StartedAt < requests[j].StartedAt
 	})
-	return codexActiveRequestList{Partial: all && h.partial, AsOf: now.UTC().Truncate(time.Microsecond), Requests: requests}
+	return codexActiveRequestList{AsOf: now.UTC().Truncate(time.Microsecond), Requests: requests}
 }
 
-func (h *codexActiveRequestHub) subscribe(all bool) (codexActiveRequestList, activeRequestSubscription) {
+func (h *codexActiveRequestHub) subscribe() (codexActiveRequestList, activeRequestSubscription) {
 	h.mu.Lock()
 	h.nextID++
 	id := h.nextID
 	ch := make(chan activeRequestEvent, activeRequestEventBuffer)
-	h.subscribers[id] = activeSubscriber{ch, all}
-	snapshot := h.snapshotLocked(time.Now(), all)
+	h.subscribers[id] = activeSubscriber{ch}
+	snapshot := h.snapshotLocked(time.Now())
 	h.mu.Unlock()
 	return snapshot, activeRequestSubscription{Events: ch, Cancel: func() { h.unsubscribe(id) }}
 }
@@ -118,11 +112,8 @@ func (h *codexActiveRequestHub) unsubscribe(id uint64) {
 	}
 }
 
-func (h *codexActiveRequestHub) broadcastLocked(remote bool, event activeRequestEvent) {
+func (h *codexActiveRequestHub) broadcastLocked(event activeRequestEvent) {
 	for id, sub := range h.subscribers {
-		if remote && !sub.all {
-			continue
-		}
 		select {
 		case sub.events <- event:
 		default:
@@ -203,30 +194,24 @@ func cloneString(value *string) *string {
 	return &cloned
 }
 
-func (h *benchmarkHandler) activeScope(w http.ResponseWriter, r *http.Request) (bool, bool) {
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(query["scope"]) > 1 ||
-		(query.Has("scope") && query.Get("scope") != "all" && query.Get("scope") != "current") {
-		writeError(w, http.StatusBadRequest, "请求范围必须是 all 或 current。")
-		return false, false
+func validRealtimeScope(w http.ResponseWriter, query url.Values, err error) bool {
+	if err != nil || len(query["scope"]) > 1 || query.Has("scope") && query.Get("scope") != "current" {
+		writeError(w, http.StatusBadRequest, "实时视图仅支持当前服务节点，不支持其他范围。请刷新页面或升级工作台。")
+		return false
 	}
-	all := query.Get("scope") != "current"
-	if all && h.remoteRequests != nil {
-		h.remoteRequests.refresh()
-	}
-	return all, true
+	return true
 }
 
 func (h *benchmarkHandler) getCodexActiveRequests(w http.ResponseWriter, r *http.Request) {
-	all, ok := h.activeScope(w, r)
-	if !ok {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if !validRealtimeScope(w, query, err) {
 		return
 	}
 	if h.activeRequests == nil {
 		writeJSON(w, http.StatusOK, codexActiveRequestList{AsOf: time.Now().UTC(), Requests: []codexRelayRequestView{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, h.activeRequests.snapshot(time.Now(), all))
+	writeJSON(w, http.StatusOK, h.activeRequests.snapshot(time.Now()))
 }
 
 func (h *benchmarkHandler) streamCodexActiveRequests(w http.ResponseWriter, r *http.Request) {
@@ -234,8 +219,8 @@ func (h *benchmarkHandler) streamCodexActiveRequests(w http.ResponseWriter, r *h
 		writeError(w, http.StatusServiceUnavailable, "正在请求列表暂不可用。")
 		return
 	}
-	all, ok := h.activeScope(w, r)
-	if !ok {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if !validRealtimeScope(w, query, err) {
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -243,7 +228,7 @@ func (h *benchmarkHandler) streamCodexActiveRequests(w http.ResponseWriter, r *h
 		writeError(w, http.StatusInternalServerError, "当前连接不支持事件推送。")
 		return
 	}
-	snapshot, subscription := h.activeRequests.subscribe(all)
+	snapshot, subscription := h.activeRequests.subscribe()
 	defer subscription.Cancel()
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -262,9 +247,7 @@ func (h *benchmarkHandler) streamCodexActiveRequests(w http.ResponseWriter, r *h
 				return
 			}
 			var data any
-			if event.Name == "sync" {
-				data = event
-			} else if event.Name == "upsert" {
+			if event.Name == "upsert" {
 				data = event.Request
 			} else {
 				data = map[string]string{"id": event.ID}

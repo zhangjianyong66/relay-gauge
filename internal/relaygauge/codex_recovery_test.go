@@ -177,7 +177,7 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 		t.Fatalf("stats %+v %v", stats, err)
 	}
 	c := stats.Channels[0]
-	if c.Interrupted != 2 || c.Canceled != 1 || c.Running != 1 || c.Success != 2 || c.Failed != 1 || c.SuccessRate == nil || *c.SuccessRate != 2.0/3 {
+	if c.Interrupted != 2 || c.Canceled != 1 || c.Running != 0 || c.Success != 2 || c.Failed != 1 || c.SuccessRate == nil || *c.SuccessRate != 2.0/3 {
 		t.Fatalf("counts %+v", c)
 	}
 	write(a, "lost", "disconnected")

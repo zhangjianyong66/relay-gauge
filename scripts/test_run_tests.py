@@ -110,6 +110,7 @@ class TrafficTests(unittest.TestCase):
         for arm in 'AB':
             if arm in no_billing:
                 traffic['contracts'][arm] = 'no-billing'
+                traffic['fixtures'][arm] = db_traffic.P1_FIXTURE
             else:
                 traffic['fixtures'][arm] = '8aef127fc2e4f88c414c35d093556b4f17e7ad176c89b4493e0e581200fa6bec'
         before = dict(Questions=0, Sent=0, Received=0, Connections=0, Flush=0, Uptime=0)
@@ -596,6 +597,24 @@ class TrafficTests(unittest.TestCase):
                 check_db_traffic.verify_report(report)
         with patch.dict(report['traffic']['windows'][0]['Work'], DrainMS=5), self.assertRaises(ValueError):
             check_db_traffic.verify_report(report)
+
+    def test_current_scope_requires_no_progress_queries_and_proven_quiet_nodes(self):
+        window = self.sample_report(True, no_billing='AB')['traffic']['windows'][0]
+        for phase in ('Warmup', 'Work'):
+            window[phase]['Contract'] = 'current'
+        self.assertEqual(db_traffic.validate_work(window, True, 'current'), [])
+        node = window['Nodes'][1]
+        node['Rows'][0]['Business'] = 'progress'
+        self.assertIn('node.1.progress', db_traffic.validate_work(window, True, 'current'))
+        node.update(Total=dict.fromkeys(db_traffic.COUNTS, 0), Rows=[])
+        window['After'].update(Questions=1, Sent=1, Received=1, Connections=1)
+        def gaps():
+            return db_traffic.measure(window, 'idle', 1, 'B', True)['gaps']
+        self.assertIn('node.1.main', gaps())
+        window['MainReady'] = [True, True]
+        self.assertEqual(gaps(), [])
+        window['Work']['Contract'] = 'no-billing'
+        self.assertIn('node.1.main', gaps())
 
     def test_pool_coverage_matches_work_assigned_to_each_node(self):
         for smoke, scenario, index, pool in [(True, 'idle', 1, 'main'), (True, 'workspace', 0, 'ranking'),

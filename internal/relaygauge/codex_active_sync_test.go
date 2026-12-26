@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -42,97 +41,87 @@ func TestCodexActiveRequestsSharedMySQL(t *testing.T) {
 		t.Helper()
 		res := callWeb(a, httptest.NewRequest(http.MethodGet, "/api/codex/active-requests"+scope, nil), cookie)
 		var result codexActiveRequestList
-		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &result) != nil || result.Partial {
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &result) != nil {
 			t.Fatalf("snapshot %s", res.Body)
 		}
 		return result.Requests
 	}
-	if list := read(""); len(list) != 2 || list[0].ID != remote.ID || !list[0].ProgressUnavailable || list[1].ID != local.ID {
-		t.Fatalf("mixed versions: %+v", list)
-	}
-	if list := read("?scope=current"); len(list) != 1 || list[0].ID != local.ID {
-		t.Fatalf("current: %+v", list)
-	}
-	_, all := a.activeRequests.subscribe(true)
-	defer all.Cancel()
-	_, current := a.activeRequests.subscribe(false)
-	defer current.Cancel()
-	next := func() activeRequestEvent {
-		t.Helper()
-		select {
-		case event := <-all.Events:
-			return event
-		case <-time.After(5 * time.Second):
-			t.Fatal("missing cross-node update")
-		}
-		return activeRequestEvent{}
-	}
-	remote.FirstByteAt = remote.StartedAt.Add(250 * time.Millisecond)
-	remote.LastOutputAt = start
 	remote.ReceivedBytes = 512
 	b.activeRequests.update(remote)
-	event := next()
-	item := event.Request
-	if event.Name != "upsert" || item == nil || item.ID != remote.ID || item.Node == nil || *item.Node != "remote" || item.ProgressUnavailable ||
-		item.ReceivedBytes != 512 || item.FirstByteMS == nil || *item.FirstByteMS != 250 || item.LastOutputAt == nil || item.StationName == nil || *item.StationName != "测试站" || item.ReasoningEffort == nil || *item.ReasoningEffort != "high" {
-		t.Fatalf("remote progress: %+v", item)
-	}
-	remote.ReceivedBytes += 1024
-	b.activeRequests.update(remote)
-	if event := next(); event.Request == nil || event.Request.ReceivedBytes != 1536 {
-		t.Fatalf("second update: %+v", event)
-	}
-	if list := read("?scope=all"); len(list) != 2 || list[0].ReceivedBytes != 1536 {
-		t.Fatalf("HTTP fallback: %+v", list)
-	}
-	remote.Status = "disconnected"
-	remote.FinishedAt = time.Now().UTC()
-	b.activeRequests.update(remote)
-	recordTerminal := func(record responses.RequestRecord) error {
-		for attempt := 0; attempt < 3; attempt++ {
-			err := b.workspace.recordCodexRequest(record)
-			if err == nil || !strings.Contains(err.Error(), "Deadlock found") || attempt == 2 {
-				return err
-			}
-			time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
+	for _, scope := range []string{"", "?scope=current"} {
+		if list := read(scope); len(list) != 1 || list[0].ID != local.ID {
+			t.Fatal("snapshot included remote activity")
 		}
-		return nil
 	}
-	if err := recordTerminal(remote); err != nil {
+	res := callWeb(a, httptest.NewRequest(http.MethodGet, "/api/codex/overview", nil), cookie)
+	var overview codexOverview
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &overview) != nil || overview.Active != 1 || overview.Total != 0 {
+		t.Fatalf("active=%d history=%d", overview.Active, overview.Total)
+	}
+	// A stopped database must not hide local progress or resurrect another process's requests.
+	offline := newHandler(nil, false)
+	a = offline
+	cookie.Value = a.createSession()
+	local.ReceivedBytes = 1234
+	a.activeRequests.update(local)
+	if list := read(""); len(list) != 1 || list[0].ReceivedBytes != 1234 {
+		t.Fatal("lost local progress")
+	}
+}
+
+func TestServiceNodeHistoryMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	now := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Second)
+	codexOverviewFixture(t, a, "success-a", now.Add(-time.Hour), now, "success", codexOverviewTokens(42))
+	codexOverviewFixture(t, b, "success-b", now.Add(-time.Second), now, "success", codexOverviewTokens(70))
+	codexOverviewFixture(t, a, "active-a", now, time.Time{}, "running", nil)
+	codexOverviewFixture(t, a, "lost", now, time.Time{}, "interrupted", nil)
+	codexOverviewFixture(t, a, "error", now, now, "error", nil)
+	codexOverviewFixture(t, a, "cancel", now, now, "disconnected", nil)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_name,started_at,finished_at,status) VALUES ('old','gpt-5','',?,?,'success')`, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if event := next(); event.Name != "remove" || event.ID != remote.ID {
-		t.Fatalf("terminal: %+v", event)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		var count int
-		if err := db.QueryRow("SELECT COUNT(*) FROM codex_relay_active_progress WHERE request_id=?", remote.ID).Scan(&count); err != nil {
-			t.Fatal(err)
+	a.node = "renamed"
+	h := newHandler(a, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	get := func(path string, out any) {
+		t.Helper()
+		r := callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/"+path, nil), cookie)
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), out) != nil {
+			t.Fatalf("%s failed: %d", path, r.Code)
 		}
-		if count == 0 {
-			break
+	}
+	for _, tc := range []struct {
+		scope string
+		want  int64
+	}{{"", 6}, {"current", 4}} {
+		var history codexRequestListResult
+		if tc.scope == "" {
+			get("requests", &history)
+		} else {
+			get("requests?scope=current", &history)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("finished progress not cleaned up")
+		if history.Total != tc.want || int64(len(history.Requests)) != tc.want {
+			t.Errorf("history %s: %d", tc.scope, history.Total)
 		}
-		time.Sleep(50 * time.Millisecond)
+		var period codexPeriodResult
+		path := "overview/period?period=all"
+		if tc.scope != "" {
+			path += "&scope=current"
+		}
+		get(path, &period)
+		if period.Requests.Total != tc.want || period.Requests.Interrupted != 1 || period.Requests.Running != 0 {
+			t.Errorf("period %s: %+v", tc.scope, period.Requests)
+		}
 	}
-	orphan := local
-	orphan.ID = "orphan"
-	if err := recordTerminal(orphan); err != nil {
-		t.Fatal(err)
+	var live codexOverview
+	get("overview", &live)
+	if live.Total != 4 || live.RPM != 1 || live.TPM != "42" {
+		t.Errorf("local total=%d rpm=%d tpm=%s", live.Total, live.RPM, live.TPM)
 	}
-	if event := next(); event.Request == nil || event.Request.ID != orphan.ID {
-		t.Fatalf("orphan: %+v", event)
-	}
-	b.workspace.close()
-	if event := next(); event.Name != "remove" || event.ID != orphan.ID {
-		t.Fatalf("lost lock: %+v", event)
-	}
-	select {
-	case event := <-current.Events:
-		t.Fatalf("remote event on current stream: %+v", event)
-	default:
+	var page codexMinuteRequestPage
+	get("overview/minute?metric=rpm&minute="+now.Truncate(time.Minute).Format(time.RFC3339), &page)
+	if page.Total != 1 || page.Requests[0].ID != "success-a" {
+		t.Errorf("minute: %d", page.Total)
 	}
 }

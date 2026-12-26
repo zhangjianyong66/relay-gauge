@@ -39,7 +39,6 @@ type codexRelayRequestView struct {
 	FirstByteMS             *float64                   `json:"first_byte_ms"`
 	DurationMS              *float64                   `json:"duration_ms"`
 	OutputTPS               *float64                   `json:"output_tps"`
-	ProgressUnavailable     bool                       `json:"progress_unavailable,omitempty"`
 	ReceivedBytes           int64                      `json:"received_bytes"`
 	LastOutputAt            *string                    `json:"last_output_at"`
 	InputTokens             *int64                     `json:"input_tokens"`
@@ -169,7 +168,7 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 	if !record.FinishedAt.IsZero() {
 		finished = record.FinishedAt
 	}
-	// Live progress is synced separately from request history.
+	// Live progress stays in this process.
 	// The terminal snapshot persists it with the rest of the historical record.
 	if record.Status != "running" && !record.FirstByteAt.IsZero() {
 		firstByte = record.FirstByteAt
@@ -202,10 +201,6 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 		if err != nil {
 			return false, fmt.Errorf("phase=write_interruption: %w", err)
 		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM codex_relay_request_live_metrics WHERE request_id = ?", record.ID)
-	}
-	if err != nil {
-		return false, fmt.Errorf("phase=clear_legacy_live_metrics: %w", err)
 	}
 	if record.StationID != 0 {
 		_, err = tx.ExecContext(ctx, `INSERT INTO codex_relay_request_stations (request_id, station_id, station_name)
@@ -327,6 +322,13 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 	if err != nil {
 		return false, fmt.Errorf("phase=read_request_write_result: %w", err)
 	}
+	// Attach identity only to newly inserted requests. Missing rows are legacy,
+	// never inferred from the hostname or the process writing a later snapshot.
+	if affected == 1 && s.nodeID != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_nodes (request_id,node_id) VALUES (?,?)`, record.ID, s.nodeID); err != nil {
+			return false, fmt.Errorf("phase=write_service_node: %w", err)
+		}
+	}
 	return affected == 1, nil
 }
 
@@ -409,19 +411,24 @@ type codexRequestListResult struct {
 	PageSize int                     `json:"page_size"`
 }
 
-func (s *store) listCodexRequestsPage(parent context.Context, page, pageSize, offset int, failuresOnly bool) (codexRequestListResult, error) {
+func (s *store) listCodexRequestsPage(parent context.Context, page, pageSize, offset int, failuresOnly, current bool) (codexRequestListResult, error) {
 	parent = dbtraffic.History.Context(parent)
 	result := codexRequestListResult{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
-		where := ""
-		if failuresOnly {
-			where = " WHERE r.status = 'error'"
+		where := " WHERE " + codexTerminalSQL
+		var args []any
+		if current {
+			where += " AND " + codexNodeScopeSQL
+			args = append(args, s.nodeID)
 		}
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM codex_relay_requests r"+where).Scan(&result.Total); err != nil {
+		if failuresOnly {
+			where += " AND r.status = 'error'"
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM codex_relay_requests r"+where, args...).Scan(&result.Total); err != nil {
 			return err
 		}
 		query := where + codexRequestOrder + " LIMIT ? OFFSET ?"
-		items, err := queryCodexRequests(ctx, tx, query, pageSize, offset)
+		items, err := queryCodexRequests(ctx, tx, query, append(args, pageSize, offset)...)
 		result.Requests = items
 		return err
 	})
@@ -439,6 +446,7 @@ func (s *store) listCodexRequests() ([]codexRelayRequestView, error) {
 }
 
 const (
+	codexTerminalSQL        = "r.status IN ('success','error','disconnected')" // Includes recovered interruptions, even without finished_at.
 	codexInterruptionJoin   = " LEFT JOIN codex_relay_interruptions interruption ON interruption.request_id=r.id"
 	codexRequestStatus      = "IF(r.status='disconnected' AND interruption.request_id IS NOT NULL, 'interrupted', r.status)"
 	codexRequestDetailsJoin = " LEFT JOIN codex_relay_request_details d ON d.request_id = r.id"
