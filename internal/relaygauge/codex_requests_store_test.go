@@ -326,16 +326,9 @@ func TestCodexRequestBillingReadModelMySQL(t *testing.T) {
 	}
 	newRequest("pending-billing", "0.29")
 	newRequest("matched-zero-billing", "0.99")
-	obtainedAt := "2026-12-15 01:02:03.000000"
-	if _, err := db.Exec(`UPDATE codex_relay_billing SET status = 'matched', raw_amount = '0', raw_unit = 'quota', amount = '0', currency = 'USD'
-		WHERE request_id = 'matched-zero-billing'`); err != nil {
+	if _, err := db.Exec(`INSERT INTO codex_relay_billing(request_id,status,next_at,amount,currency) VALUES ('matched-zero-billing','matched',UTC_TIMESTAMP(),'0','USD'),('pending-billing','pending',UTC_TIMESTAMP(),NULL,NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE codex_relay_billing_metadata SET detail_id = 'bill-row-77', quota_per_unit = '500000', obtained_at = ?
-		WHERE request_id = 'matched-zero-billing'`, obtainedAt); err != nil {
-		t.Fatal(err)
-	}
-
 	items, err := s.listCodexRequests()
 	if err != nil {
 		t.Fatal(err)
@@ -347,50 +340,14 @@ func TestCodexRequestBillingReadModelMySQL(t *testing.T) {
 	if len(byID) != 3 {
 		t.Fatalf("request count = %d, want 3", len(byID))
 	}
-	var old, pending, matched struct {
-		Status       string  `json:"status"`
-		Reason       *string `json:"reason"`
-		Provider     *string `json:"provider"`
-		RequestID    *string `json:"request_id"`
-		DetailID     *string `json:"detail_id"`
-		RawAmount    *string `json:"raw_amount"`
-		RawUnit      *string `json:"raw_unit"`
-		Quota        *string `json:"quota"`
-		QuotaPerUnit *string `json:"quota_per_unit"`
-		Amount       *string `json:"amount"`
-		Currency     *string `json:"currency"`
-		BillingType  *string `json:"billing_type"`
-		ObtainedAt   *string `json:"obtained_at"`
-	}
-	decodeBilling := func(item codexRelayRequestView, out any) {
-		t.Helper()
-		data, err := json.Marshal(item.Billing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(data, out); err != nil {
-			t.Fatal(err)
+	for _, id := range []string{"pending-billing", "matched-zero-billing"} {
+		item := byID[id]
+		if item.Estimate == nil || item.Estimate.Amount == nil || *item.Estimate.Amount != "0.32" || item.Billing.Status != "disabled" || item.Billing.Amount != nil || item.Comparable {
+			t.Fatalf("legacy invoice or reported cost affected %s", id)
 		}
 	}
-	decodeBilling(byID["historical-billing"], &old)
-	decodeBilling(byID["pending-billing"], &pending)
-	decodeBilling(byID["matched-zero-billing"], &matched)
-	if old.Status != "historical_uncollected" {
-		t.Fatalf("old request billing = %+v", old)
-	}
-	if pending.Status != "pending" || pending.Provider == nil || *pending.Provider != "newapi" || pending.Amount != nil {
-		t.Fatalf("pending request billing = %+v", pending)
-	}
-	if matched.Status != "matched" || matched.RawAmount == nil || *matched.RawAmount != "0" ||
-		matched.RawUnit == nil || *matched.RawUnit != "quota" || matched.Quota == nil || *matched.Quota != "0" ||
-		matched.QuotaPerUnit == nil || *matched.QuotaPerUnit != "500000" || matched.Amount == nil || *matched.Amount != "0" ||
-		matched.Currency == nil || *matched.Currency != "USD" || matched.ObtainedAt == nil ||
-		matched.RequestID == nil || *matched.RequestID != "upstream-matched-zero-billing" ||
-		matched.DetailID == nil || *matched.DetailID != "bill-row-77" {
-		t.Fatalf("matched request billing = %+v", matched)
-	}
-	if !byID["matched-zero-billing"].Comparable || byID["matched-zero-billing"].ExcludedReason != nil {
-		t.Fatalf("zero matched bill should be comparable against positive standard cost: %+v", byID["matched-zero-billing"])
+	if byID["historical-billing"].Estimate != nil {
+		t.Fatal("old row gained an estimate")
 	}
 }
 

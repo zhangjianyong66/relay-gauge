@@ -15,6 +15,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source deploy/load-config.sh
 require_deploy_vars RELAYGAUGE_LOCAL_TUNNEL_SERVICE RELAYGAUGE_LOCAL_PORT
 source deploy/timing.sh
+source deploy/estimate-only.sh
 timing_start 本机 核验环境
 trap 'timing_finish "$?"' EXIT
 
@@ -23,7 +24,7 @@ tunnel=$RELAYGAUGE_LOCAL_TUNNEL_SERVICE
 url=http://127.0.0.1:$RELAYGAUGE_LOCAL_PORT/login
 
 fail() { echo "$*" >&2; exit 1; }
-for tool in systemctl curl flock sha256sum awk ss pgrep install date mkdir mktemp mv rm cp go sleep chmod; do
+for tool in systemctl curl flock sha256sum awk ss pgrep install date mkdir mktemp mv rm cp go sleep chmod grep; do
   command -v "$tool" >/dev/null || fail "缺少命令 $tool。"
 done
 
@@ -85,15 +86,6 @@ save_release() {
   mv -T -- "$destination.tmp.$$" "$destination"
 }
 
-load_previous() {
-  [[ -f $previous_file && ! -L $previous_file ]] || fail "没有可回滚的健康版本。"
-  previous=$(<"$previous_file")
-  [[ $previous =~ ^[0-9a-f]{64}$ ]] || fail "回滚版本记录格式无效。"
-  rollback_binary=$(release_path "$previous")
-  [[ -f $rollback_binary && ! -L $rollback_binary && $(hash_file "$rollback_binary") == "$previous" ]] ||
-    fail "回滚版本文件缺失或校验失败。"
-}
-
 write_previous() {
   local digest=$1 temporary="$releases/previous-good.tmp.$$"
   if [[ -n $digest ]]; then
@@ -108,6 +100,7 @@ write_previous() {
 install_binary() {
   local source=$1 temporary="$target_dir/.relaygauge-install.$$"
   install -m 755 -- "$source" "$temporary" || return 1
+  safe_release "$temporary" "$2" || { rm -f -- "$temporary"; return 1; }
   mv -T -- "$temporary" "$target"
 }
 
@@ -118,21 +111,20 @@ if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
   exec 9>"$target_dir/.relaygauge-deploy.lock"
   flock -n 9 || fail "已有本机部署操作正在运行。"
-  load_previous
+  load_safe_previous
   current_digest=$(hash_file "$target")
   current_was_healthy=false
   timing_phase 检查当前服务
-  ready_check && current_was_healthy=true
+  ready_check && estimate_only "$target" && current_was_healthy=true
   timing_phase 保存当前版本
-  save_release "$target" "$current_digest"
+  if [[ $current_was_healthy == true ]]; then save_release "$target" "$current_digest"; fi
   timing_phase 停止服务
   systemctl --user stop "$service" || fail "无法停止本机候选服务。"
   if [[ -n $(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") ]]; then
-    systemctl --user start "$service" >/dev/null 2>&1 || true
-    fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程，已恢复原服务，拒绝回滚。"
+    fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程，保持停止，拒绝回滚。"
   fi
   timing_phase 安装回滚版本
-  install_binary "$rollback_binary"
+  install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
   if ! systemctl --user start "$service" || ! { timing_phase 等待服务就绪; wait_ready; }; then
     systemctl --user stop "$service" >/dev/null 2>&1 || true
@@ -142,7 +134,7 @@ if [[ $mode == --rollback ]]; then
   if [[ $current_was_healthy == true ]]; then
     write_previous "$current_digest"
   else
-    write_previous ""
+    write_previous "$previous"
   fi
   echo "本机已回滚到健康版本 $previous。"
   exit 0
@@ -153,6 +145,7 @@ cleanup_work() { rm -rf -- "$work"; }
 trap 'timing_finish "$?"; cleanup_work' EXIT
 timing_phase 构建程序
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$work/relaygauge" ./cmd/relaygauge
+estimate_only "$work/relaygauge" || fail "候选程序不支持仅估算。"
 timing_phase 核验数据库
 "$work/relaygauge" -config-dir "$config_dir" -check-db
 
@@ -172,21 +165,14 @@ if ready_check; then
   current_was_healthy=true
 else
   state=$(systemctl --user show "$service" --property=ActiveState --value) || fail "无法读取本机服务状态。"
-  [[ $state == inactive || $state == failed ]] ||
-    fail "本机服务状态为 $state，未通过健康检查，拒绝替换。"
-  if [[ -e $previous_file || -L $previous_file ]]; then
-    load_previous
-    echo "本机服务已停止，沿用健康回滚版本 $previous。" >&2
-  else
-    echo "本机服务已停止且无健康回滚记录，部署失败时将恢复原文件并保持停止。" >&2
-  fi
+  [[ $state == inactive || $state == failed ]] || fail "本机服务未通过健康检查，拒绝替换。"
 fi
-timing_phase 保存当前版本
-old_digest=$(hash_file "$target")
-save_release "$target" "$old_digest"
-
-if [[ $current_was_healthy == true ]]; then
-  previous=$old_digest
+timing_phase 校验回滚版本
+if [[ $current_was_healthy == true ]] && estimate_only "$target"; then
+  previous=$(hash_file "$target")
+  save_release "$target" "$previous"
+else
+  load_safe_previous
 fi
 rollback_on_exit=$current_was_healthy
 rollback_deploy() {
@@ -196,11 +182,8 @@ rollback_deploy() {
     timing_phase 自动回滚 "$status"
     local recovery_status=1
     systemctl --user stop "$service" >/dev/null 2>&1 || true
-    if ! install_binary "$(release_path "${previous:-$old_digest}")"; then
+    if ! install_binary "$(release_path "$previous")" "$previous"; then
       echo "候选部署失败，恢复程序文件失败，请检查 $target。" >&2
-    elif [[ -z $previous ]]; then
-      echo "候选部署失败，已恢复原程序文件，服务保持停止。" >&2
-      recovery_status=0
     elif systemctl --user start "$service" >/dev/null 2>&1 && wait_ready; then
       recovery_status=0
       echo "候选部署失败，已自动恢复并启动健康版本 $previous。" >&2
@@ -225,14 +208,12 @@ systemctl --user stop "$service" || fail "无法停止本机服务。"
 if pgrep -x relaygauge >/dev/null; then fail "本机仍有 relaygauge 进程。"; fi
 rollback_on_exit=true
 timing_phase 安装新版本
-install_binary "$work/relaygauge"
+install_binary "$work/relaygauge" "$(hash_file "$work/relaygauge")"
 timing_phase 启动服务
 systemctl --user start "$service" || fail "候选程序启动失败。"
 timing_phase 等待服务就绪
 wait_ready || fail "候选服务或登录页健康检查失败。"
 timing_phase 更新版本记录
-if [[ $current_was_healthy == true ]]; then
-  write_previous "$old_digest"
-fi
+write_previous "$previous"
 rollback_on_exit=false
 echo "本机部署成功。上一个健康版本为 ${previous:-无}。"

@@ -31,13 +31,12 @@ type accessView struct {
 	Origin    string `json:"origin"`
 	Verified  int64  `json:"verified_ms"`
 	Issue     string `json:"issue"`
-	Billing   string `json:"billing"`
 }
 
 func accessViews(ctx context.Context, tx *sql.Tx, provider string) ([]accessView, error) {
-	extra := "COALESCE(a.billing,''),FALSE"
+	extra := "FALSE"
 	if provider == nexoTokenBrowserSite.provider {
-		extra = "'',COALESCE(a.reuse_only,FALSE)"
+		extra = "COALESCE(a.reuse_only,FALSE)"
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT c.id,COALESCE(c.station_id,0),c.panel_url,COALESCE(a.verified_ms,0),COALESCE(a.issue,''),`+extra+`
  FROM relay_connections c LEFT JOIN `+accessTable(provider)+` a ON a.connection_id=c.id
@@ -49,7 +48,7 @@ func accessViews(ctx context.Context, tx *sql.Tx, provider string) ([]accessView
 	views := []accessView{}
 	for rows.Next() {
 		v := accessView{Provider: accessSiteID(provider)}
-		if err := rows.Scan(&v.ID, &v.StationID, &v.Origin, &v.Verified, &v.Issue, &v.Billing, &v.ReuseOnly); err != nil {
+		if err := rows.Scan(&v.ID, &v.StationID, &v.Origin, &v.Verified, &v.Issue, &v.ReuseOnly); err != nil {
 			return nil, err
 		}
 		views = append(views, v)
@@ -228,9 +227,6 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 			if _, err = api.Keys(ctx, session, ""); err != nil {
 				return nil, failure("API 密钥 · 查看", err)
 			}
-			if err = api.(relayprotocol.NewAPIAccess).CheckUsage(ctx, session); err != nil {
-				return nil, failure("用量 · 查看", err)
-			}
 		}
 		if action == "verify" && token != "" {
 			return map[string]bool{"verified": true}, nil
@@ -294,7 +290,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
  ON DUPLICATE KEY UPDATE ciphertext=v.ciphertext,verified_ms=v.verified_ms,issue='',reuse_only=v.reuse_only`, c.ID, sealed, time.Now().UnixMilli(), in.ReuseOnly)
 			} else {
 				_, err = tx.ExecContext(ctx, `INSERT INTO relay_newapi_access(connection_id,ciphertext,verified_ms) VALUES(?,?,?) AS v
- ON DUPLICATE KEY UPDATE ciphertext=v.ciphertext,verified_ms=v.verified_ms,issue='',billing='ready',billing_after=0`, c.ID, sealed, time.Now().UnixMilli())
+ ON DUPLICATE KEY UPDATE ciphertext=v.ciphertext,verified_ms=v.verified_ms,issue=''`, c.ID, sealed, time.Now().UnixMilli())
 			}
 		}
 		if err != nil {
@@ -308,11 +304,6 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		}
 		if nexo {
 			if _, err = tx.ExecContext(ctx, "UPDATE relay_quote_checks SET failure='', due_ms=0,cooldown_ms=0,task_id='',lease_ms=0 WHERE connection_id=?", c.ID); err != nil {
-				return err
-			}
-		}
-		if !nexo && action == "save" && current.StationID != 0 {
-			if err := enqueueAccessRechecks(ctx, tx, c.ID); err != nil {
 				return err
 			}
 		}
@@ -334,9 +325,6 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 	})
 	if err != nil {
 		return nil, err
-	}
-	if !nexo && action == "save" {
-		s.db.wakeCodexBilling()
 	}
 	result := map[string]any{"connection_id": c.ID, "station_id": c.StationID}
 	if deferred {

@@ -98,7 +98,7 @@ class TrafficTests(unittest.TestCase):
             work[name] = dict(Started=count, Completed=count, Errors=0, P95MS=1 if count else 0)
         return work
 
-    def sample_report(self, smoke=True):
+    def sample_report(self, smoke=True, *, no_billing=''):
         stages = [dict(name=name, status='pass') for name in ('orchestrator', 'orchestrator_tests', 'db_traffic',
                                                               'mysql_lifecycle', 'mysql_startup', 'mysql_cleanup')]
         traffic = dict(smoke=smoke, dirty=False, paired_versions=not smoke, parameters=db_traffic.parameters(smoke, 8),
@@ -106,6 +106,12 @@ class TrafficTests(unittest.TestCase):
                        storage='tmpfs', interpolate=False, restored_attempts=0, errors=[], discarded=[], windows=[],
                        runner='a' * 64, builds=dict.fromkeys('AB', 'c' * 64), fixtures=dict.fromkeys('AB', 'd' * 64),
                        commits=dict.fromkeys('AB', 'b' * 40))
+        traffic['contracts'] = dict.fromkeys('AB', 'p0')
+        for arm in 'AB':
+            if arm in no_billing:
+                traffic['contracts'][arm] = 'no-billing'
+            else:
+                traffic['fixtures'][arm] = '8aef127fc2e4f88c414c35d093556b4f17e7ad176c89b4493e0e581200fa6bec'
         before = dict(Questions=0, Sent=0, Received=0, Connections=0, Flush=0, Uptime=0)
         counts = dict(SQL=1, Sent=1, Received=1, Connect=1, Quit=0, Failed=0, Affected=0, BatchRows=0,
                       Prepare=0, Close=0, Ping=0, Turns=1)
@@ -127,6 +133,9 @@ class TrafficTests(unittest.TestCase):
             raw = dict(Seconds=duration, Before=before.copy(), After=dict(before, Questions=size, Sent=size,
                        Received=size, Connections=size), Nodes=nodes, Checks=dict.fromkeys(counts, 0),
                        Warmup=warmup, Work=self.phase(scenario, duration, 16000 + warmup['Terminal']))
+            if arm in no_billing:
+                for phase in ('Warmup', 'Work'):
+                    raw[phase].update(Contract='no-billing', BillingCalls=0, Queued=0, Matched=0)
             traffic['windows'].append(db_traffic.measure(raw, scenario, pair, arm, smoke))
         traffic['verdict'] = db_traffic.evaluate(traffic)
         tests = [(arm, name) for arm in ('B' if smoke else 'AB') for name in test_manifest.TRAFFIC_CALIBRATIONS]
@@ -140,6 +149,50 @@ class TrafficTests(unittest.TestCase):
         return dict(mode='db-traffic', status='pass', cleanup='pass', mysql_storage='tmpfs', parallel=8,
                     orchestrator_passed=passed, orchestrator_count=len(passed),
                     stages=stages, traffic=traffic, go_runs=runs)
+
+    def test_report_binds_billing_contract_to_each_build(self):
+        report = self.sample_report(False, no_billing='B')
+        traffic = report['traffic']
+        check_db_traffic.verify_report(report)
+        for contracts in (None, dict(A='p0'), dict(A='no-billing', B='p0'), dict(A='p0', B='unknown')):
+            with self.subTest(contracts=contracts), patch.dict(traffic, contracts=contracts), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+        for key in ('builds', 'fixtures', 'commits'):
+            verdict = traffic['verdict'] if key == 'fixtures' else '同版基线'
+            with (self.subTest(key=key), patch.dict(traffic[key], A=traffic[key]['B']),
+                  patch.dict(traffic, verdict=verdict), self.assertRaises(ValueError)):
+                check_db_traffic.verify_report(report)
+
+    def test_replay_separates_removed_billing_from_retained_work(self):
+        windows = self.sample_report(False, no_billing='B')['traffic']['windows']
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.replay(directory, windows, smoke=False, no_billing='B')
+        check_db_traffic.verify_report(report)
+        summary = '\n'.join(check_db_traffic.markdown(report['traffic']))
+        self.assertIn('A=p0，B=no-billing', summary)
+        self.assertIn('非同范围调度收益', summary)
+        self.assertIn('SQL/s 降幅 99.00%，双向字节降幅 99.00%', summary)
+
+    def test_legacy_reports_still_require_p0_billing(self):
+        report = self.sample_report()
+        traffic = report['traffic']
+        traffic['parameters']['protocol'] = 2
+        del traffic['contracts']
+        passed = report['orchestrator_passed']
+        passed.remove('test_report_binds_billing_contract_to_each_build')
+        report['orchestrator_count'] = len(passed)
+        check_db_traffic.verify_report(report, True)
+        window = traffic['windows'][-1]
+        for changes in [dict(Queued=0, Matched=0), dict(Contract='no-billing', BillingCalls=0)]:
+            with patch.dict(window['Work'], changes), self.assertRaises(ValueError):
+                with patch.dict(report['go_runs'][-1], window=db_traffic.evidence(window, 1)):
+                    check_db_traffic.verify_report(report)
+        with patch.dict(traffic, contracts=dict.fromkeys('AB', 'no-billing')), self.assertRaises(ValueError):
+            check_db_traffic.verify_report(report)
+        traffic['parameters']['protocol'] = 3
+        traffic['contracts'] = dict.fromkeys('AB', 'p0')
+        with self.assertRaises(ValueError):
+            check_db_traffic.verify_report(report)
 
     def test_report_requires_consistent_stages_and_self_tests(self):
         report = self.sample_report()
@@ -169,8 +222,8 @@ class TrafficTests(unittest.TestCase):
                 check_db_traffic.verify_report(report, True)
 
     def replay(self, directory, samples, resume=False, cleanup_error=False, smoke=True, interrupted_exit=None,
-               mixed_only=False):
-        source = self.sample_report(smoke)
+               mixed_only=False, no_billing=''):
+        source = self.sample_report(smoke, no_billing=no_billing)
         mode = ['--smoke'] if smoke else ['--baseline', 'HEAD']
         options = ['--mixed-only'] if mixed_only else ['--resume' if resume else '--checkpoint',
                                                        str(Path(directory) / 'traffic')]
@@ -220,6 +273,57 @@ class TrafficTests(unittest.TestCase):
             with run_tests.measured_stage(report, 'orchestrator'):
                 run_tests.execute(args, None, {}, report)
         return report
+
+    def test_no_billing_resume_preserves_contract_for_discarded_and_retained_attempts(self):
+        windows = self.sample_report(no_billing='AB')['traffic']['windows']
+        retry = dict(windows[0], After=dict(windows[0]['After'], Sent=3))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [retry, windows[0], KeyboardInterrupt()], no_billing='AB')
+            with self.assertRaisesRegex(RuntimeError, '不匹配'):
+                self.replay(directory, windows[1:], resume=True)
+            report = self.replay(directory, windows[1:], resume=True, no_billing='AB')
+        traffic = report['traffic']
+        self.assertEqual(traffic['contracts'], dict(A='no-billing', B='no-billing'))
+        self.assertEqual(traffic['restored_attempts'], 2)
+        check_db_traffic.verify_report(report)
+        for window, run in [(traffic['discarded'][0], report['go_runs'][-11]),
+                            (traffic['windows'][-1], report['go_runs'][-1])]:
+            for phase in ('Warmup', 'Work'):
+                for field, value in [('BillingCalls', 1), ('BillingCalls', False), ('BillingCalls', 0.0),
+                                     ('BillingCalls', None), ('Queued', 1), ('Matched', 1), ('Contract', 'p0'),
+                                     ('Contract', None), ('Terminal', 1)]:
+                    with self.subTest(phase=phase, field=field, value=value), patch.dict(window[phase]):
+                        if value is None:
+                            del window[phase][field]
+                        else:
+                            window[phase][field] = value
+                        with patch.dict(run, window=db_traffic.evidence(window, 1)), self.assertRaises(ValueError):
+                            check_db_traffic.verify_report(report)
+
+    def test_no_billing_failure_cannot_be_resampled_or_erased_on_resume(self):
+        windows = self.sample_report(no_billing='AB')['traffic']['windows']
+        failed = deepcopy(windows[0])
+        failed['After']['Sent'] += 1
+        failed['Warmup']['BillingCalls'] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, '业务失败'):
+                self.replay(directory, [failed, *windows], no_billing='AB')
+            with self.assertRaisesRegex(RuntimeError, '批次'):
+                self.replay(directory, windows, resume=True, no_billing='AB')
+
+    def test_no_billing_diagnosis_reports_calls_separately(self):
+        report = self.sample_report(no_billing='AB')
+        report['status'] = 'fail'
+        report['traffic']['windows'][-1]['Work']['BillingCalls'] = 3
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'failed.json'
+            path.write_text(json.dumps(report))
+            result = subprocess.run([sys.executable, '-I', check_db_traffic.__file__, path, '--diagnose'],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Work.billing', result.stdout)
+        self.assertIn('主动调用(预热/采样) 0/3', result.stdout)
 
     def test_mixed_only_uses_original_windows_without_certifying_a_smoke_run(self):
         windows = self.sample_report()['traffic']['windows'][-4:]
@@ -524,7 +628,7 @@ class TrafficTests(unittest.TestCase):
         with patch.dict(candidate, Nodes=[candidate['Nodes'][0], dict(Total={}, Rows=[])]):
             self.assertEqual(verdict(), '业务失败')
         with patch.dict(candidate, Seconds=302, gaps=['duration']):
-            self.assertIn('duration', db_traffic.validate_work(candidate, False))
+            self.assertIn('duration', db_traffic.validate_work(candidate, False, 'p0'))
             self.assertEqual(verdict(), '业务失败')
         unrelated = next(window for window in windows if window['arm'] == 'A' and
                          window['scenario'] == 'mixed' and window['pair'] != candidate['pair'])

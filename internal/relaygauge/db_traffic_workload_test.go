@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type trafficOperations struct {
 }
 
 type trafficWork struct {
+	Contract                                   string
+	BillingCalls                               int64
 	Relay, Workspace, Subscriptions            trafficOperations
 	StartWrite, RouteWrite, FinishWrite        trafficOperations
 	History, Terminal, TerminalErrors          int
@@ -36,15 +39,16 @@ type trafficWork struct {
 }
 
 type trafficWorkload struct {
-	t          *testing.T
-	checkMeter *dbtraffic.Meter
-	check      *sql.DB
-	nodes      [2]*benchmarkHandler
-	cookies    [2]*http.Cookie
-	clientKey  string
-	generation detectionTarget
-	upstream   *httptest.Server
-	closeOnce  sync.Once
+	t            *testing.T
+	checkMeter   *dbtraffic.Meter
+	check        *sql.DB
+	nodes        [2]*benchmarkHandler
+	cookies      [2]*http.Cookie
+	clientKey    string
+	generation   detectionTarget
+	upstream     *httptest.Server
+	closeOnce    sync.Once
+	billingCalls atomic.Int64
 }
 
 type trafficTimings struct {
@@ -148,9 +152,11 @@ func newTrafficWorkload(t *testing.T, meters [2]*dbtraffic.Meter) *trafficWorklo
 			t.Fatal(err)
 		}
 		handler.responses.SetTransportOverride(transport)
-		handler.relay.factory = func(string, string) (relayprotocol.Protocol, error) {
-			return &billingWorkerProtocol{billingWorkerQuerier: &billingWorkerQuerier{}}, nil
-		}
+		// 本场景无导入、同步或核价。两节点的管理端请求一律计入并在模拟边界拒绝。
+		mockPersonal(t, handler.relay, func(*http.Request) (int, string) {
+			work.billingCalls.Add(1)
+			return http.StatusForbidden, ""
+		})
 		work.cookies[index] = &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	}
 	work.seed(db)
@@ -175,6 +181,9 @@ func (work *trafficWorkload) close() {
 				}
 				storage.db.Close()
 			}
+		}
+		if work.billingCalls.Load() != 0 {
+			work.t.Error("unexpected management requests after traffic sampling")
 		}
 		if work.upstream != nil {
 			work.upstream.Close()
@@ -391,7 +400,10 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 		})
 	}
 	before := work.snapshot()
-	result := trafficWork{History: before.terminal, BacklogBefore: work.backlog()}
+	if before.queued != 0 {
+		work.t.Fatal("unexpected billing jobs before traffic phase")
+	}
+	result := trafficWork{Contract: "no-billing", History: before.terminal, BacklogBefore: work.backlog()}
 	if scenario == "mixed" {
 		if _, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1 WHERE id=1`); err != nil {
 			work.t.Fatal(err)
@@ -450,6 +462,8 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 	}
 	after := work.snapshot()
 	result.Terminal, result.TerminalErrors = after.terminal-before.terminal, after.failed-before.failed
+	// 阶段结束才清零，启动和预热后至正式采样之间的调用也不能漏掉。
+	result.BillingCalls = work.billingCalls.Swap(0)
 	result.Queued, result.Matched = after.queued-before.queued, after.matched-before.matched
 	result.Generated, result.GenerationErrors = after.generated-before.generated, after.generationErrors-before.generationErrors
 	result.Relay, result.Workspace, result.Subscriptions = relayTimes.summary(), reads.summary(), subscriptions.summary()

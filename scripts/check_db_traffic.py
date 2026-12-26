@@ -22,14 +22,23 @@ REQUIRED_TRAFFIC_TESTS = {
     'test_invalid_work_types_rejected_even_in_discarded_attempts', 'test_report_requires_consistent_stages_and_self_tests',
 }
 
+CONTRACT_TESTS = {
+    'test_report_binds_billing_contract_to_each_build',
+    'test_no_billing_resume_preserves_contract_for_discarded_and_retained_attempts',
+    'test_legacy_reports_still_require_p0_billing',
+    'test_no_billing_failure_cannot_be_resampled_or_erased_on_resume',
+}
+
 
 def verify_manifest(traffic, parallel):
     if traffic.get('mixed_only'):
         raise ValueError('混合专项不能用于回放核验')
     smoke = traffic['smoke']
-    if (type(smoke) is not bool or type(traffic['paired_versions']) is not bool or type(traffic['dirty']) is not bool
+    protocol = traffic['parameters'].get('protocol')
+    if (type(protocol) is not int or protocol not in (2, 3) or type(smoke) is not bool
+            or type(traffic['paired_versions']) is not bool or type(traffic['dirty']) is not bool
             or (traffic['dirty'] and not smoke) or type(parallel) is not int or parallel not in (1, 2, 4, 8)
-            or not db_traffic.same_record(traffic['parameters'], db_traffic.parameters(smoke, parallel))
+            or not db_traffic.same_record(traffic['parameters'], db_traffic.parameters(smoke, parallel, protocol=protocol))
             or not re.fullmatch('[0-9a-f]{64}', traffic['runner'])):
         raise ValueError('版本或排程异常')
     for name, size in [('commits', 40), ('builds', 64), ('fixtures', 64)]:
@@ -37,6 +46,16 @@ def verify_manifest(traffic, parallel):
         if (set(values) != {'A', 'B'} or not all(re.fullmatch('[0-9a-f]{%d}' % size, value) for value in values.values())
                 or (not traffic['paired_versions'] and values['A'] != values['B'])):
             raise ValueError('版本标识不完整')
+    if protocol == 2:
+        if 'contracts' in traffic:
+            raise ValueError('旧协议不允许指定工作量契约')
+        return
+    contracts = db_traffic.build_contracts(traffic['fixtures'])
+    if traffic.get('contracts') != contracts:
+        raise ValueError('构建工作量契约与夹具不符')
+    if contracts['A'] != contracts['B'] and (traffic['builds']['A'] == traffic['builds']['B']
+            or (not traffic['dirty'] and traffic['commits']['A'] == traffic['commits']['B'])):
+        raise ValueError('同一构建或源码的工作量契约不一致')
 
 
 def verify_attempts(traffic):
@@ -50,9 +69,10 @@ def verify_attempts(traffic):
     retry = next(retries, None)
     for slot, window in zip(plan, traffic['windows']):
         attempts = 0
+        contract = db_traffic.contract_for(traffic, slot[2])
         while retry is not None and (retry['scenario'], retry['pair'], retry['arm']) == slot:
             attempts += 1
-            if (attempts > db_traffic.MAX_RETRIES or not retry['gaps'] or db_traffic.validate_work(retry, smoke)
+            if (attempts > db_traffic.MAX_RETRIES or not retry['gaps'] or db_traffic.validate_work(retry, smoke, contract)
                     or not db_traffic.same_record(db_traffic.measure(retry, *slot, smoke), retry)):
                 raise ValueError('非法补采')
             yield db_traffic.evidence(retry, attempts)
@@ -70,8 +90,11 @@ def verify_stages(report):
         verify_self_tests(passed)
     except RuntimeError as error:
         raise ValueError('编排器自测不完整') from error
+    tests = REQUIRED_TRAFFIC_TESTS
+    if report['traffic']['parameters']['protocol'] == 3:
+        tests = tests | CONTRACT_TESTS
     if (type(report.get('orchestrator_count')) is not int or report['orchestrator_count'] != len(passed)
-            or len(set(passed)) != len(passed) or not REQUIRED_TRAFFIC_TESTS.issubset(passed)):
+            or len(set(passed)) != len(passed) or not tests.issubset(passed)):
         raise ValueError('编排器自测计数或覆盖不完整')
     names = [stage['name'] for stage in report['stages']]
     required = {'orchestrator', 'orchestrator_tests', 'mysql_lifecycle', 'mysql_startup', 'db_traffic', 'mysql_cleanup'}
@@ -122,9 +145,9 @@ def verify_runs(traffic, runs):
 
 
 def verify_report(report, smoke=False):
-    verify_stages(report)
     traffic = report['traffic']
     verify_manifest(traffic, report['parallel'])
+    verify_stages(report)
     verify_batches(traffic, report['mysql_storage'], smoke)
     verify_runs(traffic, report['go_runs'])
     checked = dict(traffic, errors=[])
@@ -139,6 +162,7 @@ def markdown(traffic):
     yield ''
     kind = '短窗诊断' if traffic['smoke'] else '正式回放'
     yield f"{kind}：{traffic['verdict']}。{db_traffic.attempt_summary(traffic, verified=True)}。"
+    yield db_traffic.contract_summary(traffic)
     for arm in 'AB':
         yield f"- {arm}：`{traffic['commits'][arm]}`，构建 `{traffic['builds'][arm]}`"
     if traffic['dirty']:
@@ -175,8 +199,8 @@ def metric(value):
     return '?'
 
 
-def diagnose_window(window, smoke):
-    errors = list(dict.fromkeys(window['gaps'] + db_traffic.validate_work(window, smoke)))
+def diagnose_window(window, smoke, contract):
+    errors = list(dict.fromkeys(window['gaps'] + db_traffic.validate_work(window, smoke, contract)))
     if not any(name in ('nodes', 'checks') or name.endswith('.row') for name in errors):
         observed = Counter(window['total'])
         observed.update({key: window['Checks'][key] for key in db_traffic.COUNTS})
@@ -184,10 +208,14 @@ def diagnose_window(window, smoke):
             errors[errors.index(name)] = f'{name}={delta:+d}' if delta is not None else f'{name}=?'
     work = window['Work']
     counts = [work['Relay'].get('Started'), work.get('Terminal'), work.get('Queued'), work.get('Matched')]
+    calls = ''
+    if contract == 'no-billing':
+        values = [window[phase].get('BillingCalls') for phase in ('Warmup', 'Work')]
+        calls = ' 主动调用(预热/采样) ' + '/'.join(str(n) if db_traffic.nonnegative(n) else '?' for n in values)
     latency = '/'.join(metric(work[name].get('P95MS')) for name in db_traffic.WRITES)
     return (f"{','.join(errors) or '-'} {metric(window['Seconds'])}s 排空 {metric(work.get('DrainMS'))}ms "
             f"积压 {metric(work.get('BacklogAtStop'))}→{metric(work.get('BacklogAfter'))} "
-            f"中转/终态/入队/匹配 {'/'.join(map(metric, counts))} 写入P95(ms) {latency}")
+            f"中转/终态/入队/匹配 {'/'.join(map(metric, counts))}{calls} 写入P95(ms) {latency}")
 
 
 def diagnose(report):
@@ -217,7 +245,8 @@ def diagnose(report):
                 raise ValueError('排程外记录')
             attempts[slot] += 1
             window = db_traffic.measure(raw, *slot, smoke)
-            print(f'{label} {scenario}.{pair}.{arm} #{attempts[slot]}', diagnose_window(window, smoke))
+            print(f'{label} {scenario}.{pair}.{arm} #{attempts[slot]}',
+                  diagnose_window(window, smoke, db_traffic.contract_for(traffic, arm)))
 
 
 def main():

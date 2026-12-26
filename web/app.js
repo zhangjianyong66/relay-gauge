@@ -2159,15 +2159,13 @@ function renderAccessEditor(station) {
   const nexo = view.provider === "nexotoken";
   const title = nexo ? "NexoToken 全局访问令牌" : "New API 访问令牌";
   const verified = configured ? "上次验证 " + new Date(view.verified_ms).toLocaleString() : "";
-  const billing = { ready: "已启用", matched: "已匹配", retryable: "等待重试", not_found: "未找到记录", conflict: "记录冲突", unavailable: "不可用" };
   let summary = "当前通过浏览器扩展同步。配置令牌后将保留原绑定。";
   if (configured) {
     if (nexo) {
       summary = (view.issue ? "全局令牌验证失败，已暂停同步和核价。请更新令牌。" : "全局令牌已验证 · 服务端同步") +
         (view.reuse_only ? " · 仅复用本地 Key" : "") + " · " + verified;
     } else {
-      summary = view.issue ? "同步已暂停，请更新令牌并检查「" + view.issue + "」。查账将尝试原分组 Key。" :
-        verified + " · 查账" + (billing[view.billing] || "已启用");
+      summary = view.issue ? "同步已暂停，请更新令牌并检查「" + view.issue + "」。" : verified + " · 服务端同步";
     }
   }
   if (editor.firstChild && editor.dataset.connection === String(view.connection_id) && editor.dataset.configured === String(configured) && editor.dataset.reuseOnly === String(Boolean(view.reuse_only))) {

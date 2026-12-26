@@ -172,7 +172,8 @@ type store struct {
 	closed                   bool
 	group                    sync.WaitGroup
 	closeOnce                sync.Once
-	billingMu                sync.RWMutex
+	quoteHintMu              sync.Mutex
+	quoteHints               map[int64]quoteHint
 	proxyRefreshMu           sync.Mutex
 	probes                   probeScheduler
 	speedMu                  sync.Mutex
@@ -180,8 +181,6 @@ type store struct {
 	proxySubscriptionFetcher func(context.Context, string) ([]byte, error)
 	priceWake                chan struct{}
 	nextEstimateSweep        time.Time
-	billingWake              chan struct{}
-	billingRunner            codexBillingRunner
 }
 
 func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, error) {
@@ -257,7 +256,6 @@ func (s *store) start(ctx context.Context, database string) error {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.schedulerWake = make(chan struct{}, 1)
-	s.billingWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
 	s.fingerprintPackages = make(map[string]fingerprintPackage)
@@ -266,10 +264,9 @@ func (s *store) start(ctx context.Context, database string) error {
 	if err := s.markInterruptedProbes(); err != nil {
 		return err
 	}
-	s.group.Add(5)
+	s.group.Add(4)
 	go s.scheduleProbes()
 	go s.scheduleGenerations()
-	go s.scheduleCodexBilling()
 	go s.scheduleProxySubscriptions()
 	go s.watchLease()
 	return nil
@@ -819,30 +816,7 @@ func (s *store) initialize(ctx context.Context) error {
 	if err := s.initPrices(ctx); err != nil {
 		return err
 	}
-	// #201 stored the upstream request identifier in the billing table. Copy it
-	// into the metadata table while retaining the legacy value so a prior
-	// healthy binary can continue reading and writing the shared schema.
-	if _, err := s.conn.ExecContext(ctx, `INSERT INTO codex_relay_billing_metadata
-		(request_id, billing_request_id, billing_source, station_id, connection_id, provider, account_id_hash, remote_key_id, detail_id)
-		SELECT b.request_id,
-			COALESCE(u.upstream_id, IF(b.status = 'matched', NULL, b.billing_id)),
-			COALESCE(u.id_source, IF(b.status = 'matched', NULL, b.billing_source)),
-			b.station_id, b.connection_id, b.provider, b.account_id_hash, b.remote_key_id,
-			CASE WHEN u.upstream_id IS NOT NULL AND b.billing_id IS NOT NULL AND u.upstream_id <> b.billing_id THEN b.billing_id END
-		FROM codex_relay_billing b LEFT JOIN codex_relay_request_upstreams u ON u.request_id = b.request_id
-		WHERE b.billing_id IS NOT NULL
-		ON DUPLICATE KEY UPDATE request_id = VALUES(request_id)`); err != nil {
-		return err
-	}
-	// Keep the legacy request-id column intact so a prior healthy binary can
-	// continue reading and writing the shared schema after a failed upgrade.
 	if err := s.createRelayTables(ctx); err != nil {
-		return err
-	}
-	if err := s.backfillCodexBillingIdentities(ctx); err != nil {
-		return err
-	}
-	if err := s.enqueueLegacyNewAPIBrowserBillingRechecks(); err != nil {
 		return err
 	}
 	return inTransaction(ctx, s.conn, func(ctx context.Context, tx *sql.Tx) error {
@@ -889,85 +863,6 @@ func (s *store) initialize(ctx context.Context) error {
 			SET phase = 'finished' WHERE phase <> 'finished' AND runs.status <> 'running'`)
 		return err
 	})
-}
-
-func (s *store) backfillCodexBillingIdentities(parent context.Context) error {
-	return inTransaction(parent, s.conn, func(ctx context.Context, tx *sql.Tx) error {
-		if err := repairNewAPIDetailIdentityConflicts(ctx, tx); err != nil {
-			return err
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT b.request_id FROM codex_relay_billing b
-			JOIN codex_relay_billing_metadata metadata ON metadata.request_id = b.request_id
-			WHERE b.status = 'matched' AND (metadata.billing_request_id IS NOT NULL OR metadata.detail_id IS NOT NULL)
-			AND NOT EXISTS (SELECT 1 FROM codex_relay_billing_identity identities WHERE identities.request_id = b.request_id)
-			ORDER BY b.request_id`)
-		if err != nil {
-			return err
-		}
-		var requestIDs []string
-		for rows.Next() {
-			var requestID string
-			if err := rows.Scan(&requestID); err != nil {
-				rows.Close()
-				return err
-			}
-			requestIDs = append(requestIDs, requestID)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		for _, requestID := range requestIDs {
-			if err := registerCodexBillingIdentities(ctx, tx, requestID); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func repairNewAPIDetailIdentityConflicts(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE codex_relay_billing_identity
-		SET identity_kind = 'legacy_detail'
-		WHERE identity_kind = 'detail_id' AND provider IN ('newapi', 'new-api', 'newapi-generic-browser')`); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `UPDATE codex_relay_billing b
-		JOIN codex_relay_billing_metadata metadata ON metadata.request_id = b.request_id
-		SET b.status = 'matched', b.reason = NULL
-		WHERE b.status = 'conflict' AND b.reason = 'ownership_conflict'
-		AND COALESCE(metadata.provider, b.provider) IN ('newapi', 'new-api', 'newapi-generic-browser')
-		AND COALESCE(metadata.billing_source, b.billing_source) = 'X-Oneapi-Request-Id'
-		AND metadata.billing_request_id IS NOT NULL AND OCTET_LENGTH(metadata.billing_request_id) > 0
-		AND b.raw_amount IS NOT NULL AND b.raw_unit IS NOT NULL
-		AND COALESCE(metadata.station_id, b.station_id) IS NOT NULL
-		AND COALESCE(metadata.account_id_hash, b.account_id_hash) IS NOT NULL
-		AND COALESCE(metadata.remote_key_id, b.remote_key_id) IS NOT NULL
-		AND COALESCE(metadata.remote_key_id, b.remote_key_id) <> ''
-		AND EXISTS (SELECT 1 FROM codex_relay_billing_identity identity
-			WHERE identity.request_id = b.request_id
-			AND identity.billing_id = metadata.billing_request_id
-			AND LEFT(identity.identity_kind, 16) = 'billing_request_'
-			AND identity.provider = COALESCE(metadata.provider, b.provider)
-			AND identity.account_id_hash = COALESCE(metadata.account_id_hash, b.account_id_hash)
-			AND identity.remote_key_id = COALESCE(metadata.remote_key_id, b.remote_key_id)
-			AND identity.billing_source = COALESCE(metadata.billing_source, b.billing_source)
-			AND identity.station_id <=> COALESCE(metadata.station_id, b.station_id)
-			AND identity.connection_id <=> COALESCE(metadata.connection_id, b.connection_id))
-		AND NOT EXISTS (SELECT 1 FROM codex_relay_billing_metadata m2
-			WHERE m2.request_id <> b.request_id
-			AND BINARY m2.billing_request_id = BINARY metadata.billing_request_id
-			AND m2.provider = COALESCE(metadata.provider, b.provider)
-			AND m2.account_id_hash = COALESCE(metadata.account_id_hash, b.account_id_hash)
-			AND m2.remote_key_id = COALESCE(metadata.remote_key_id, b.remote_key_id)
-			AND m2.billing_source = COALESCE(metadata.billing_source, b.billing_source)
-			AND m2.station_id <=> COALESCE(metadata.station_id, b.station_id)
-			AND (COALESCE(metadata.station_id, b.station_id) IS NOT NULL OR
-				m2.connection_id = COALESCE(metadata.connection_id, b.connection_id)))`)
-	return err
 }
 
 func (s *store) migrateSecrets(ctx context.Context, tx *sql.Tx) error {

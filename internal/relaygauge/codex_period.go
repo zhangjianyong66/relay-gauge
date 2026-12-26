@@ -209,15 +209,10 @@ func codexPeriodWhere(result codexPeriodResult, node string) (string, []any) {
 
 func readCodexPeriodEstimates(ctx context.Context, tx *sql.Tx, result *codexPeriodResult, node string) error {
 	where, args := codexPeriodWhere(*result, node)
-	filter := where
-	if filter == "" {
-		filter = " WHERE f.estimate_amount IS NOT NULL"
-	} else {
-		filter += " AND f.estimate_amount IS NOT NULL"
-	}
-	query := `SELECT COALESCE(f.currency,''), f.estimate_amount FROM codex_relay_requests r` + codexRequestDetailsJoin + `
-		LEFT JOIN codex_relay_request_costs f ON f.request_id=r.id
-		LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id` + filter
+	query := `SELECT COALESCE(f.currency,''), COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.basis,'$.amount')),'null'),f.estimate_amount)
+        FROM codex_relay_requests r` + codexRequestDetailsJoin + `
+        JOIN codex_relay_request_costs f ON f.request_id=r.id
+        LEFT JOIN codex_cache_estimates e ON e.request_id=r.id` + where
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -231,13 +226,11 @@ func readCodexPeriodEstimates(ctx context.Context, tx *sql.Tx, result *codexPeri
 		if err := rows.Scan(&currency, &raw); err != nil {
 			return err
 		}
-		if !raw.Valid {
-			result.Unestimated++
+		if !raw.Valid || currency == "" {
 			continue
 		}
 		amount, ok := new(big.Rat).SetString(raw.String)
-		if !ok {
-			result.Unestimated++
+		if !ok || amount.Sign() < 0 {
 			continue
 		}
 		if totals[currency] == nil {

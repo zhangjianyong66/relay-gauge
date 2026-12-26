@@ -89,7 +89,6 @@ func newParityRelay(t *testing.T, owner *store, db *sql.DB) *parityRelay {
 		}
 	})
 	relay.handler = newHandler(owner, false)
-	owner.setCodexBillingRunner(nil)
 	return relay
 }
 

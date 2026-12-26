@@ -25,14 +25,14 @@ if [[ $mode != --rollback ]]; then
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$work/relaygauge" ./cmd/relaygauge
 fi
 timing_phase 准备上传文件
-cp deploy/timing.sh deploy/ecs2-upgrade.sh "$work/"
+cp deploy/timing.sh deploy/estimate-only.sh deploy/ecs2-upgrade.sh "$work/"
 render_deploy_template deploy/relaygauge-mc.service "$work/relaygauge-mc.service"
 render_deploy_template deploy/relaygauge-mc.nginx.conf "$work/relaygauge-mc.nginx.conf"
 render_deploy_template deploy/relaygauge.nginx.conf "$work/relaygauge.nginx.conf"
 write_remote_config() {
   local name
   : >"$work/deploy.env"
-  for name in RELAYGAUGE_REMOTE_WORK_ROOT RELAYGAUGE_DNS_TARGET RELAYGAUGE_MC_DOMAIN RELAYGAUGE_LEGACY_DOMAIN RELAYGAUGE_MC_APP_DIR RELAYGAUGE_LEGACY_APP_DIR RELAYGAUGE_CONFIG_DIR RELAYGAUGE_NGINX_CONF RELAYGAUGE_NGINX_SITE_DIR RELAYGAUGE_CERT_DIR RELAYGAUGE_ACME_WEB_ROOT RELAYGAUGE_MC_PORT RELAYGAUGE_LEGACY_PORT RELAYGAUGE_REMOTE_MYSQL_SOCKET RELAYGAUGE_MC_SERVICE RELAYGAUGE_LEGACY_SERVICE RELAYGAUGE_PROXY_SERVICE; do
+  for name in RELAYGAUGE_SAFE_ROLLBACK_SHA256 RELAYGAUGE_REMOTE_WORK_ROOT RELAYGAUGE_DNS_TARGET RELAYGAUGE_MC_DOMAIN RELAYGAUGE_LEGACY_DOMAIN RELAYGAUGE_MC_APP_DIR RELAYGAUGE_LEGACY_APP_DIR RELAYGAUGE_CONFIG_DIR RELAYGAUGE_NGINX_CONF RELAYGAUGE_NGINX_SITE_DIR RELAYGAUGE_CERT_DIR RELAYGAUGE_ACME_WEB_ROOT RELAYGAUGE_MC_PORT RELAYGAUGE_LEGACY_PORT RELAYGAUGE_REMOTE_MYSQL_SOCKET RELAYGAUGE_MC_SERVICE RELAYGAUGE_LEGACY_SERVICE RELAYGAUGE_PROXY_SERVICE; do
     printf '%s=%q\n' "$name" "${!name:-}" >>"$work/deploy.env"
   done
 }

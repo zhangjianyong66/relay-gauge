@@ -106,7 +106,7 @@ func (s *relayService) startQuote(ctx context.Context, in quoteRequest, session 
 		if _, ok := browserRelaySiteForConnection(conn); !ok || conn.Personal != personal || in.StationID != 0 && conn.StationID != in.StationID {
 			return relayConnectionChanged
 		}
-		q, err := readQuoteStatus(ctx, tx, conn, now)
+		q, err := s.db.readQuoteStatus(ctx, tx, conn, now)
 		if err != nil {
 			return err
 		}

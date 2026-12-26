@@ -1920,6 +1920,7 @@ test("station settings keep connection controls while site egress stays in model
   assert.equal(app.context.stationDialogHasChanges(), false);
   assert.equal(app.nodes.get("station-access-editor").hidden, false);
   assert.match(app.nodes.get("station-access-editor").children[0].textContent, /New API 访问令牌/);
+  assert.doesNotMatch(app.nodes.get("station-access-editor").children[1].textContent, /查账|用量|usage:read/);
   app.context.closeStationDialog();
   assert.equal(app.nodes.get("station-access-editor").children.length, 0);
 });

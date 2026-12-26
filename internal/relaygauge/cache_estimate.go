@@ -31,35 +31,6 @@ type estimateBasis struct {
 	Original        *string `json:"original,omitempty"`
 	Warning         string  `json:"warning,omitempty"`
 	CalculatedAt    string  `json:"calculated_at,omitempty"`
-	Difference      string  `json:"difference,omitempty"`
-	Percent         string  `json:"percent,omitempty"`
-	CheckQuote      bool    `json:"check_quote,omitempty"`
-}
-
-func (b *estimateBasis) compare(bill codexRequestBilling, currency string) {
-	if bill.Status != "matched" || (bill.Reason != nil && *bill.Reason != "") {
-		return
-	}
-	if bill.Amount == nil || bill.Currency == nil || currency == "" || !strings.EqualFold(*bill.Currency, currency) || b.Amount == nil {
-		return
-	}
-	a, ok := new(big.Rat).SetString(*bill.Amount)
-	if !ok || a.Sign() < 0 {
-		return
-	}
-	e, ok := new(big.Rat).SetString(*b.Amount)
-	if !ok || e.Sign() < 0 {
-		return
-	}
-	diff := new(big.Rat).Sub(e, a)
-	b.Difference = formatRequestCost(diff)
-	if a.Sign() == 0 {
-		return
-	}
-	percent := new(big.Rat).Quo(diff, a)
-	percent.Mul(percent, big.NewRat(100, 1))
-	b.Percent = percent.FloatString(2)
-	b.CheckQuote = percent.Abs(percent).Cmp(big.NewRat(5, 1)) > 0 && diff.Abs(diff).Cmp(big.NewRat(1, 100000)) > 0
 }
 
 type estimateBatch []any

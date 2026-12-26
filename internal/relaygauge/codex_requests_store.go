@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -151,7 +150,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		}
 	}
 	if err == nil && !record.FinishedAt.IsZero() {
-		s.wakeCodexBilling()
+		if record.Status == "success" && record.QuoteEvidence != nil {
+			s.observeQuote(record)
+		}
 		if autoDue {
 			s.wakeScheduler()
 		}
@@ -322,9 +323,6 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 			return false, fmt.Errorf("phase=write_cost_snapshot: %w", err)
 		}
 	}
-	if err := enqueueCodexBilling(ctx, tx, record); err != nil {
-		return false, fmt.Errorf("phase=enqueue_billing: %w", err)
-	}
 	affected, err := base.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("phase=read_request_write_result: %w", err)
@@ -444,13 +442,11 @@ const (
 	codexInterruptionJoin   = " LEFT JOIN codex_relay_interruptions interruption ON interruption.request_id=r.id"
 	codexRequestStatus      = "IF(r.status='disconnected' AND interruption.request_id IS NOT NULL, 'interrupted', r.status)"
 	codexRequestDetailsJoin = " LEFT JOIN codex_relay_request_details d ON d.request_id = r.id"
-	codexRequestBillingJoin = ` LEFT JOIN codex_relay_billing bill ON bill.request_id = r.id
-		LEFT JOIN codex_relay_billing_metadata billing_metadata ON billing_metadata.request_id = r.id`
-	codexRequestJoins = ` FROM codex_relay_requests r
+	codexRequestJoins       = ` FROM codex_relay_requests r
 		LEFT JOIN codex_relay_request_stations s ON s.request_id = r.id` + codexRequestDetailsJoin +
 		` LEFT JOIN codex_relay_request_routes route_snapshot ON route_snapshot.request_id = r.id` +
 		` LEFT JOIN codex_relay_request_attempts attempt ON attempt.request_id = r.id` +
-		` LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id` + codexRequestBillingJoin
+		` LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id`
 	codexRequestStationID   = "COALESCE(s.station_id, d.station_id)"
 	codexRequestStationName = "IF(s.request_id IS NULL, d.station_name, s.station_name)"
 	codexRequestGroupID     = "COALESCE(r.group_id, 0)"
@@ -482,11 +478,6 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			COALESCE(request_usage.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END),
 			d.cost_amount, d.cost_unit,
 			ce.basis,DATE_FORMAT(ce.calculated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),fees.standard_amount, fees.estimate_amount, fees.currency, fees.estimate_reason,
-			bill.request_id IS NOT NULL, bill.status, bill.reason, COALESCE(NULLIF(bill.provider, ''), fees.provider),
-			bill.raw_amount, bill.raw_unit, bill.amount, bill.currency, bill.billing_type,
-			billing_metadata.billing_request_id, billing_metadata.detail_id, billing_metadata.quota_per_unit,
-			DATE_FORMAT(billing_metadata.obtained_at, '%Y-%m-%dT%H:%i:%s.%fZ'),
-			fees.request_id IS NOT NULL,
 			price_fill.version, price_fill.kind, DATE_FORMAT(price_fill.at, '%Y-%m-%dT%H:%i:%s.%fZ'),
 			price_fill.observed_at, price_fill.input_price, price_fill.output_price,
 			`+codexRequestStatus+`, COALESCE(r.error, ''), upstreams.upstream_id, upstreams.id_source, upstreams.id_status, upstreams.forwarding, upstreams.http_status,
@@ -509,11 +500,7 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 		var upstreamHTTPStatus sql.NullInt16
 		var rawBasis, calculatedAt sql.NullString
 		var standardAmount, estimateAmount, costCurrency, estimateReason sql.NullString
-		var billingPresent, costSnapshotPresent bool
 		var fillVersion, fillKind, fillAt, fillObserved, fillInput, fillOutput sql.NullString
-		var billingStatus sql.NullString
-		var billingReasonValue, billingProvider, rawAmount, rawUnit, billingAmount, billingCurrency sql.NullString
-		var billingType, billingRequestID, billingDetailID, quotaPerUnit, billingObtainedAt sql.NullString
 		var routePosition sql.NullInt64
 		var routeSwitched sql.NullBool
 		var routeReason sql.NullString
@@ -527,9 +514,6 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			&item.InputTokens, &item.OutputTokens, &item.TotalTokens, &item.CachedTokens,
 			&item.InputTokensStatus, &item.CachedTokensStatus,
 			&item.CostAmount, &item.CostUnit, &rawBasis, &calculatedAt, &standardAmount, &estimateAmount, &costCurrency, &estimateReason,
-			&billingPresent, &billingStatus, &billingReasonValue, &billingProvider,
-			&rawAmount, &rawUnit, &billingAmount, &billingCurrency, &billingType,
-			&billingRequestID, &billingDetailID, &quotaPerUnit, &billingObtainedAt, &costSnapshotPresent,
 			&fillVersion, &fillKind, &fillAt, &fillObserved, &fillInput, &fillOutput,
 			&item.Status, &item.Error,
 			&upstreamID, &upstreamSource, &upstreamIDStatus, &upstreamForwarding, &upstreamHTTPStatus,
@@ -569,52 +553,19 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			item.Estimate = &codexRequestMoney{Amount: nullableStringPointer(estimateAmount), Currency: currency,
 				Reason: nullableStringPointer(estimateReason)}
 		}
-		item.Billing = codexRequestBilling{
-			Provider: nullableStringPointer(billingProvider), RawAmount: nullableStringPointer(rawAmount),
-			RawUnit: nullableStringPointer(rawUnit), Amount: nullableStringPointer(billingAmount),
-			Currency: nullableStringPointer(billingCurrency), BillingType: nullableStringPointer(billingType),
-			RequestID: nullableStringPointer(billingRequestID), DetailID: nullableStringPointer(billingDetailID),
-			QuotaPerUnit: nullableStringPointer(quotaPerUnit), ObtainedAt: nullableStringPointer(billingObtainedAt),
-		}
-		if billingPresent {
-			source := "station_bill"
-			item.Billing.Source = &source
-			item.Billing.Status = billingStatus.String
-			item.Billing.Reason = nullableStringPointer(billingReasonValue)
-			if rawUnit.Valid && strings.EqualFold(rawUnit.String, "quota") {
-				item.Billing.Quota = nullableStringPointer(rawAmount)
-			}
-		} else {
-			item.Billing.Status = "historical_uncollected"
-			switch {
-			case item.Status == "running":
-				item.Billing.Status = "in_progress"
-			case upstreamForwarding.Valid && upstreamForwarding.String == "not_forwarded":
-				item.Billing.Status = "not_forwarded"
-			case upstreamForwarding.Valid && upstreamForwarding.String == "forwarded" &&
-				(!upstreamIDStatus.Valid || upstreamIDStatus.String != "protocol"):
-				item.Billing.Status = "unavailable"
-				item.Billing.Reason = billingReason("request_id_missing")
-			case costSnapshotPresent || upstreamIDStatus.Valid && upstreamIDStatus.String == "protocol":
-				item.Billing.Status = "historical_uncollected"
-			}
-		}
+		// Keep the legacy wire shape without implying a settlement or pending work.
+		item.Billing.Status = "disabled"
+		item.ExcludedReason = billingReason("billing_disabled")
 		if rawBasis.Valid && item.Estimate != nil {
 			var basis estimateBasis
 			if err := json.Unmarshal([]byte(rawBasis.String), &basis); err != nil {
 				return nil, err
 			}
 			basis.CalculatedAt = calculatedAt.String
-			item.Estimate.Amount = basis.Amount
-			basis.compare(item.Billing, costCurrency.String)
+			if basis.Amount != nil {
+				item.Estimate.Amount = basis.Amount
+			}
 			item.EstimateBasis = &basis
-		}
-		item.Comparable, _ = codexRequestBillingComparison(item.Billing.Status, item.Billing.Amount, item.Billing.Currency,
-			item.StandardCost, item.InputTokens, item.OutputTokens)
-		if !item.Comparable {
-			_, reason := codexRequestBillingComparison(item.Billing.Status, item.Billing.Amount, item.Billing.Currency,
-				item.StandardCost, item.InputTokens, item.OutputTokens)
-			item.ExcludedReason = billingReason(reason)
 		}
 		if item.OutputTokens != nil && item.DurationMS != nil && *item.DurationMS > 0 {
 			speed := float64(*item.OutputTokens) * 1000 / *item.DurationMS

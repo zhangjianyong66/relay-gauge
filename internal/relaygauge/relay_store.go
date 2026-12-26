@@ -200,6 +200,8 @@ func (s *store) createRelayTables(ctx context.Context) error {
 			key_ciphertext MEDIUMBLOB NULL,
 			UNIQUE KEY relay_active_key_operation (connection_id, active_group_hash)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		// An obsolete log-only permission failure must not block sync or quotes.
+		`UPDATE relay_newapi_access SET issue='' WHERE issue='用量 · 查看'`,
 		`CREATE TABLE IF NOT EXISTS codex_relay_billing_recheck_runs (
 			run_key VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)

@@ -22,32 +22,7 @@ type codexRequestBilling struct {
 	ObtainedAt   *string `json:"obtained_at"`
 }
 
-func codexRequestBillingComparison(status string, amount, currency *string, standard *codexRequestMoney,
-	inputTokens, outputTokens *int64) (bool, string) {
-	if status != "matched" {
-		return false, "billing_not_matched"
-	}
-	billAmount, ok := requestBillingDecimal(amount)
-	if !ok || billAmount.Sign() < 0 {
-		return false, "amount_unavailable"
-	}
-	if inputTokens == nil || outputTokens == nil || *inputTokens < 0 || *outputTokens < 0 {
-		return false, "usage_missing"
-	}
-	if standard == nil || standard.Amount == nil || standard.Currency == nil {
-		return false, "official_price_missing"
-	}
-	if currency == nil || !strings.EqualFold(strings.TrimSpace(*currency), strings.TrimSpace(*standard.Currency)) {
-		return false, "currency_mismatch"
-	}
-	standardAmount, ok := requestBillingDecimal(standard.Amount)
-	if !ok || standardAmount.Sign() <= 0 {
-		return false, "standard_cost_nonpositive"
-	}
-	return true, ""
-}
-
-func requestBillingDecimal(value *string) (*big.Rat, bool) {
+func requestDecimal(value *string) (*big.Rat, bool) {
 	if value == nil || strings.TrimSpace(*value) == "" {
 		return nil, false
 	}

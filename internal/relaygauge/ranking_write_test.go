@@ -66,8 +66,6 @@ func TestGroupRankingsWriteGateMySQL(t *testing.T) {
 				for _, item := range []struct{ name, q string }{
 					{"cost", "UPDATE codex_relay_request_costs SET standard_amount='1.21' WHERE request_id=?"},
 					{"cache", `UPDATE codex_cache_estimates SET basis='{"version":2,"cached_price":"0.45"}' WHERE request_id=?`},
-					{"lease", "UPDATE codex_relay_billing SET lease_version=lease_version+1 WHERE request_id=?"},
-					{"billing", "UPDATE codex_relay_billing SET status='matched',amount='0.2',currency='USD' WHERE request_id=?"},
 				} {
 					measure(item.name, i, func() error {
 						result, err := db.Exec(item.q, id)
@@ -87,7 +85,7 @@ func TestGroupRankingsWriteGateMySQL(t *testing.T) {
 				wg.Go(func() {
 					for i := 0; i < warm+samples/4; i++ {
 						start := time.Now()
-						if _, err := db.Exec("UPDATE codex_relay_billing SET amount=IF(amount='0.3','0.4','0.3') WHERE request_id=?", fmt.Sprintf("w-%d-%d-%06d", round, mode, (4*i+j)%(samples+warm))); err != nil {
+						if _, err := db.Exec("UPDATE codex_relay_request_costs SET standard_amount=IF(standard_amount='0.3','0.4','0.3') WHERE request_id=?", fmt.Sprintf("w-%d-%d-%06d", round, mode, (4*i+j)%(samples+warm))); err != nil {
 							t.Error(err)
 							return
 						}

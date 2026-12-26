@@ -48,45 +48,6 @@ func TestCacheEstimate(t *testing.T) {
 	}
 }
 
-func TestEstimateDifference(t *testing.T) {
-	usd, amount := "USD", "0.008"
-	for _, tc := range []struct {
-		a, c, percent, diff string
-		warn                bool
-	}{
-		{"0.007", "USD", "14.29", "0.001", true}, {"0", "USD", "", "0.008", false}, {"0.01", "CNY", "", "", false},
-	} {
-		b := estimateBasis{Amount: &amount}
-		b.compare(codexRequestBilling{Status: "matched", Amount: &tc.a, Currency: &tc.c}, usd)
-		if b.Percent != tc.percent || b.Difference != tc.diff || b.CheckQuote != tc.warn {
-			t.Fatal(b)
-		}
-	}
-}
-
-func TestEstimateCheckQuote(t *testing.T) {
-	usd := "USD"
-	for _, tc := range []struct {
-		status, reason, estimate, actual string
-		warn                             bool
-	}{
-		{"matched", "", "1.05", "1", false},
-		{"matched", "", "0.00011", "0.0001", false},
-		{"matched", "", "0.000089", "0.0001", true},
-		{"matched", "ownership_conflict", "2", "1", false},
-		{"matched", "amount_conflict", "2", "1", false},
-		{"matched", "settlement_anomaly", "2", "1", false},
-		{"conflict", "", "2", "1", false},
-		{"pending", "", "2", "1", false},
-	} {
-		b := estimateBasis{Amount: &tc.estimate}
-		b.compare(codexRequestBilling{Status: tc.status, Reason: billingReason(tc.reason), Amount: &tc.actual, Currency: &usd}, usd)
-		if b.CheckQuote != tc.warn || ((tc.status != "matched" || tc.reason != "") && (b.Percent != "" || b.Difference != "")) {
-			t.Errorf("%+v: unexpected comparison %+v", tc, b)
-		}
-	}
-}
-
 func TestCacheEstimateHistoryMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
 	s, db := openRelayTestStore(t)
@@ -148,5 +109,26 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	period, err := s.codexPeriod(t.Context(), "", "all", "", "", "", time.Now())
+	if err != nil || len(period.Estimates) != 1 || period.Estimates[0].Amount != "0.205" {
+		t.Fatalf("summary ignored cache backfill: %+v %v", period.Estimates, err)
+	}
+	zero, one := "0", "1"
+	r.ID, r.CostSnapshot.Currency, r.CostSnapshot.GroupMultiplier = "free", "CNY", &zero
+	if err = s.recordCodexRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	in, out, k = 1, 0, 0
+	r.ID, r.CostSnapshot.Currency, r.CostSnapshot.GroupMultiplier = "tiny", "USD", &one
+	r.CostSnapshot.InputPricePerMillion = "0.000000000001"
+	if err = s.recordCodexRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	period, err = s.codexPeriod(t.Context(), "", "all", "", "", "", time.Now())
+	if err != nil || period.Estimated != 3 || len(period.Estimates) != 2 ||
+		period.Estimates[0] != (codexPeriodEstimate{Currency: "CNY", Amount: "0", Requests: 1}) ||
+		period.Estimates[1] != (codexPeriodEstimate{Currency: "USD", Amount: "0.205000000000000001", Requests: 2}) {
+		t.Fatalf("currency totals or sample counts lost: %+v %v", period.Estimates, err)
 	}
 }

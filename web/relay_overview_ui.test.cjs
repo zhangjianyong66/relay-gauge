@@ -594,7 +594,7 @@ test("the active-request table shows live fields while historical details retain
       assert.equal(details["估算偏差"], undefined);
       assert.equal(details["请求时分组报价"], "0.035×");
       assert.equal(details["原估算"], "0.009 USD");
-      assert.match(details["偏差提示"], /核查分组报价/);
+      assert.equal(details["偏差提示"], undefined);
     }
     assert.equal(details["模型"], item.model);
     assert.equal(details["协议"], protocol);

@@ -95,6 +95,20 @@ type CostSnapshot struct {
 	LongContextOutputMultiplier                  string
 }
 
+// QuoteEvidence is only for a protocol adapter that authenticated the billing
+// identity and the meaning of a response multiplier. Neither ordinary New API
+// nor Sub2API responses currently qualify. Never infer this from usage.cost.
+type QuoteEvidence struct {
+	Verified                               bool
+	StationID, ConnectionID                int64
+	Provider, AccountIDHash, RemoteGroupID string
+	Basis, Multiplier                      string
+}
+
+// AccountGroupRate is the account override (otherwise the base group rate),
+// excluding transient surcharges and model-specific price adjustments.
+const AccountGroupRate = "account_group_rate"
+
 type RequestRecord struct {
 	CodexCLI          bool
 	ID                string
@@ -136,6 +150,7 @@ type RequestRecord struct {
 	CostUnit          string
 	UpstreamRequest   UpstreamRequest
 	CostSnapshot      CostSnapshot
+	QuoteEvidence     *QuoteEvidence `json:"-"`
 }
 
 type Proxy struct {

@@ -3,7 +3,6 @@ package relayprotocol
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 )
@@ -11,9 +10,7 @@ import (
 // Personal access tokens never acquire a dashboard refresh cookie.
 type NewAPIAccess interface {
 	Protocol
-	BillingQuerier
 	Account(context.Context, *Session) (string, error)
-	CheckUsage(context.Context, *Session) error
 	RevealBatch(context.Context, *Session, []Key) (map[string]string, error)
 }
 
@@ -40,27 +37,6 @@ func (r *newAPIRelay) Account(ctx context.Context, session *Session) (string, er
 	}
 	session.UserID = strconv.FormatInt(res.Data.ID, 10)
 	return session.UserID, nil
-}
-
-func (r *newAPIRelay) CheckUsage(ctx context.Context, session *Session) error {
-	headers, _, err := newAPISessionAuth(session)
-	if err != nil {
-		return err
-	}
-	var res newAPIResponse[struct {
-		Items []struct{} `json:"items"`
-	}]
-	query := url.Values{"type": {"2"}, "p": {"1"}, "page_size": {"1"}}
-	if _, err = r.request(ctx, http.MethodGet, "/api/log/self", query, headers, nil, nil, &res); err != nil {
-		return err
-	}
-	if err = res.result(); err != nil {
-		return err
-	}
-	if res.Data.Items == nil {
-		return ErrUnavailable
-	}
-	return nil
 }
 
 func (r *newAPIRelay) RevealBatch(ctx context.Context, session *Session, keys []Key) (map[string]string, error) {

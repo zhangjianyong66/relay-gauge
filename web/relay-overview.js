@@ -2574,7 +2574,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const calc = item.estimate_basis;
     if (calc) {
       if (window.relaygaugeQuoteStatus?.(item.station_id)?.deviation) costs.push(["偏差提示", "报价可能已变化，请核查站点报价。", true]);
-      else if (calc.check_quote) costs.push(["偏差提示", "请核查分组报价和站点计费规则。核价仅影响后续请求。", true]);
       const warnings = {
         cache_usage_missing: "未取得缓存用量，全部输入按普通输入价估算。",
         cache_price_missing: "缺少对应档位缓存价，未计缓存优惠。",

@@ -29,7 +29,6 @@ const groupRankingRequestsSQL = groupRankingScopeSQL + `
 	LEFT JOIN codex_relay_request_details d ON d.request_id = r.id
 	LEFT JOIN codex_cache_estimates cache ON cache.request_id=r.id
  LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id
-	LEFT JOIN codex_relay_billing bill ON bill.request_id = r.id
 	LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id
 	WHERE g.active = 1 AND COALESCE(b.unavailable,0)=0 AND COALESCE(rs.station_id, d.station_id, g.station_id) = g.station_id`
 
@@ -318,7 +317,7 @@ func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]
 			return nil, err
 		}
 		group.Source = "unknown"
-		if quote, ok := requestBillingDecimal(group.quote); ok && quote.Sign() >= 0 {
+		if quote, ok := requestDecimal(group.quote); ok && quote.Sign() >= 0 {
 			value, _ := quote.Float64()
 			group.DeclaredMultiplier = &value
 		}
@@ -393,37 +392,33 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 	if err != nil {
 		return err
 	}
-	query := `SELECT r.group_id, bill.status, bill.reason, bill.amount, bill.currency,
+	query := `SELECT r.group_id,
 		fees.standard_amount, fees.currency, d.input_tokens, d.output_tokens,
-        r.model, r.status='success' AND COALESCE(u.input_status,'valid')='valid' AND COALESCE(u.cached_status,'valid')='valid',
+        r.model, COALESCE(u.input_status,'valid')='valid' AND COALESCE(u.cached_status,'valid')='valid',
         d.cached_tokens, COALESCE(fees.price_version,''), COALESCE(fees.input_price_per_million,''), COALESCE(fees.output_price_per_million,''),
         COALESCE(fees.long_context,0), COALESCE(fees.long_context_threshold,0),
         COALESCE(fees.long_context_input_multiplier,''), COALESCE(fees.long_context_output_multiplier,''), cache.basis ` +
 		scope
-	rows, err := tx.QueryContext(ctx, query+" AND (r.status='success' OR bill.status='matched')", args...)
+	rows, err := tx.QueryContext(ctx, query+" AND r.status='success'", args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
 	indexes := make(map[int64]int, len(groups))
-	type costTotals struct {
-		amount, standard big.Rat
-		pricing          rankingPricing
-	}
-	costs := make([]costTotals, len(groups))
+	costs := make([]rankingPricing, len(groups))
 	for index, group := range groups {
 		indexes[group.GroupID] = index
 	}
 	for rows.Next() {
 		var groupID int64
-		var status, reason, amount, currency, standardAmount, standardCurrency sql.NullString
+		var standardAmount, standardCurrency sql.NullString
 		var input, output sql.NullInt64
 		var eligible bool
 		var version string
 		var basis []byte
 		var snap codexRequestCostSnapshot
-		if err := rows.Scan(&groupID, &status, &reason, &amount, &currency, &standardAmount, &standardCurrency, &input, &output,
+		if err := rows.Scan(&groupID, &standardAmount, &standardCurrency, &input, &output,
 			&snap.Model, &eligible, &snap.CachedTokens, &version, &snap.InputPricePerMillion, &snap.OutputPricePerMillion,
 			&snap.LongContext, &snap.LongContextThreshold, &snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis); err != nil {
 			return err
@@ -433,36 +428,18 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 			continue
 		}
 		group := &groups[index]
-		if status.Valid && status.String == "matched" && (!reason.Valid ||
-			reason.String != "ownership_conflict" && reason.String != "amount_conflict" && reason.String != "settlement_anomaly") {
-			group.Matched++
-		}
-		billAmount, billCurrency := nullableStringPointer(amount), nullableStringPointer(currency)
-		standard := &codexRequestMoney{Amount: nullableStringPointer(standardAmount), Currency: nullableStringPointer(standardCurrency)}
 		inputTokens, outputTokens := nullableInt64Pointer(input), nullableInt64Pointer(output)
-		totals := &costs[index]
 		if eligible && group.DeclaredMultiplier != nil && standardCurrency.String == "USD" {
 			snap.Currency, snap.GroupMultiplier = standardCurrency.String, group.quote
 			rate := prices[[2]string{priceModel(snap.Model), version}]
-			totals.pricing.record(snap, inputTokens, outputTokens, standard.Amount, basis, rate)
+			costs[index].record(snap, inputTokens, outputTokens, nullableStringPointer(standardAmount), basis, rate)
 		}
-		comparable, _ := codexRequestBillingComparison(status.String, billAmount, billCurrency, standard, inputTokens, outputTokens)
-		if !comparable {
-			continue
-		}
-		billValue, _ := requestBillingDecimal(billAmount)
-		standardValue, _ := requestBillingDecimal(standard.Amount)
-		totals.amount.Add(&totals.amount, billValue)
-		totals.standard.Add(&totals.standard, standardValue)
-		group.Comparable++
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	for index := range groups {
-		group, totals := &groups[index], &costs[index]
-		group.ActualMultiplier = rankingRatio(&totals.amount, &totals.standard)
-		totals.pricing.apply(group)
+		costs[index].apply(&groups[index])
 	}
 	return nil
 }
@@ -486,7 +463,7 @@ type rankingPricing struct {
 }
 
 func (p *rankingPricing) record(snap codexRequestCostSnapshot, input, output *int64, standard *string, raw []byte, rate priceRate) {
-	base, ok := requestBillingDecimal(standard)
+	base, ok := requestDecimal(standard)
 	if !ok || base.Sign() <= 0 || snap.CachedTokens == nil || (snap.LongContext && snap.LongContextThreshold <= 0) {
 		return
 	}
@@ -530,7 +507,7 @@ func (p *rankingPricing) apply(g *groupRanking) {
 	if g.DeclaredMultiplier == nil || p.Count == 0 {
 		return
 	}
-	quote, ok := requestBillingDecimal(g.quote)
+	quote, ok := requestDecimal(g.quote)
 	if !ok {
 		return
 	}

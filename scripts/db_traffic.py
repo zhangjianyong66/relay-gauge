@@ -20,6 +20,24 @@ OPERATIONS = ('Workspace', 'Subscriptions', 'Relay', *WRITES)
 COUNTS = ('SQL', 'Failed', 'Affected', 'BatchRows', 'Connect', 'Prepare', 'Close', 'Quit', 'Ping',
           'Turns', 'Sent', 'Received')
 MAX_RETRIES = 2
+# P0 的两份 Go 夹具联合摘要。旧二进制没有契约字段，不能根据实测入队量推断版本。
+P0_FIXTURES = {
+    'e10b813358b3397d21d2474887fb30a61dc24f04d792368f8b6a52186d0f33a0',  # 119b4b6
+    'ffe1dee627f4e2a070799d1998d49a365bbd092a0fbd62b9647f0be09d68e6d9',  # 55a03fd
+    '1452a2991ab53f68973242ef4bb68addc685a093b3b16e31866aa161a464580a',  # 66f9829
+    '6eee13590d06415007c59f4bc8b24f270f42261a81f8e6235cf44a7016811bff',  # 7eeeef7
+    '8aef127fc2e4f88c414c35d093556b4f17e7ad176c89b4493e0e581200fa6bec',  # 201748a
+}
+
+
+def build_contracts(fixtures):
+    return {arm: 'p0' if digest in P0_FIXTURES else 'no-billing' for arm, digest in fixtures.items()}
+
+
+def contract_for(traffic, arm):
+    if traffic['parameters']['protocol'] == 2:
+        return 'p0'
+    return traffic['contracts'][arm]
 
 
 class SamplingInterrupted(KeyboardInterrupt):
@@ -308,7 +326,7 @@ def expected(scenario, seconds):
     return Workload(relay, requests, 2 * int(watch), int(scenario == 'mixed'), seconds * 1000 if watch else 0)
 
 
-def validate_work(window, smoke):
+def validate_work(window, smoke, contract):
     errors = []
     warmup, duration = durations(smoke)
     if window['Seconds'] > duration + 1:
@@ -333,7 +351,14 @@ def validate_work(window, smoke):
             errors.append(f'{phase}.workload')
         if any(work[key]['Started'] != actual.relay for key in WRITES):
             errors.append(f'{phase}.writes')
-        if work['Matched'] != work['Queued'] or work['Queued'] != actual.relay:
+        if contract == 'p0':
+            valid = ('Contract' not in work and 'BillingCalls' not in work
+                     and work['Matched'] == work['Queued'] == actual.relay)
+        else:
+            valid = (contract == 'no-billing' and work.get('Contract') == contract
+                     and nonnegative(work.get('BillingCalls'))
+                     and work['BillingCalls'] == work['Matched'] == work['Queued'] == 0)
+        if not valid:
             errors.append(f'{phase}.billing')
         history += actual.relay
     return errors
@@ -358,7 +383,8 @@ def evaluate(traffic):
         return '不可判定'
     for window in windows:
         prefix = f"{window['scenario']}.{window['pair']}.{window['arm']}"
-        traffic['errors'].extend(f'{prefix}.{error}' for error in validate_work(window, traffic['smoke']))
+        contract = contract_for(traffic, window['arm'])
+        traffic['errors'].extend(f'{prefix}.{error}' for error in validate_work(window, traffic['smoke'], contract))
     comparisons = {'overall': compare(windows)}
     for scenario in SCENARIOS:
         group = [window for window in windows if window['scenario'] == scenario]
@@ -397,12 +423,24 @@ def attempt_summary(traffic, *, verified):
             f'恢复尝试 {restored}，本批新增 {total - restored}')
 
 
-def print_comparisons(traffic):
-    def describe(delta):
-        if 'added' in delta:
-            return f"新增 {delta['added']:.3f}"
-        return f"降幅 {delta['reduction']:.2%}"
+def describe(delta):
+    if 'added' in delta:
+        return f"新增 {delta['added']:.3f}"
+    return f"降幅 {delta['reduction']:.2%}"
 
+
+def contract_summary(traffic):
+    a, b = (contract_for(traffic, arm) for arm in 'AB')
+    summary = f'工作量契约：A={a}，B={b}。'
+    if a != b:
+        overall = traffic['comparisons']['overall']
+        summary += (f"查账范围变化对照（非同范围调度收益）：SQL/s {describe(overall['sql'])}，"
+                    f"双向字节{describe(overall['bytes'])}。")
+    return summary
+
+
+def print_comparisons(traffic):
+    print(contract_summary(traffic))
     for scenario, comparison in traffic['comparisons'].items():
         for arm in 'AB':
             summary = comparison[arm]
@@ -420,10 +458,10 @@ def print_comparisons(traffic):
     print('流量判定：', traffic['verdict'], '未覆盖：', '、'.join(traffic['untested']))
 
 
-def parameters(smoke, parallel, *, mixed_only=False):
+def parameters(smoke, parallel, *, mixed_only=False, protocol=3):
     warmup, duration = durations(smoke)
     scenarios = ('mixed',) if mixed_only else SCENARIOS
-    return dict(protocol=2, parallel=parallel, warmup=warmup, duration=duration, history=16000,
+    return dict(protocol=protocol, parallel=parallel, warmup=warmup, duration=duration, history=16000,
                 scenarios={name: expected(name, duration)._asdict() for name in scenarios},
                 plan=[list(slot) for slot in schedule(smoke) if slot[0] in scenarios])
 
@@ -460,7 +498,7 @@ def collect(args, env, report, invoke, binaries, checkpoint, saved):
                 report['go_runs'][-1]['window'] = evidence(window, attempt + 1)
                 if checkpoint:
                     checkpoint.save(dict(window=window, run=report['go_runs'][-1]))
-            errors = validate_work(window, args.smoke)
+            errors = validate_work(window, args.smoke, traffic['contracts'][arm])
             if not window['gaps'] or errors or attempt == MAX_RETRIES:
                 break
             traffic['discarded'].append(window)
@@ -497,6 +535,7 @@ def run(args, env, report, invoke, frozen, database):
         try:
             with database:
                 manifest = dict(**frozen, paired_versions=bool(args.baseline), smoke=args.smoke,
+                                contracts=build_contracts(frozen['fixtures']),
                                 parameters=parameters(args.smoke, args.parallel, mixed_only=args.mixed_only),
                                 storage=report['mysql_storage'],
                                 interpolate=env.get('RELAYGAUGE_TEST_INTERPOLATE') == '1')

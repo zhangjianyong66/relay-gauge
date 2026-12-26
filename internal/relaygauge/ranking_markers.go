@@ -16,7 +16,6 @@ var rankingSources = []struct{ table, key string }{
 	{"codex_relay_request_usage", "request_id"},
 	{"codex_relay_request_costs", "request_id"},
 	{"codex_cache_estimates", "request_id"},
-	{"codex_relay_billing", "request_id"},
 }
 
 var rankingMarkerSQL = func() string {
