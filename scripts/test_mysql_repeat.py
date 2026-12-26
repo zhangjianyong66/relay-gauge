@@ -113,8 +113,11 @@ if scenario == 'skip':
     emit('pass', '')
     sys.exit()
 emit('run', name+'/child')
-emit('skip' if scenario in ('child_skip', 'mixed') else 'pass', name+'/child')
-if scenario == 'mixed':
+if scenario in ('assertions', 'child_failure'):
+    emit('output', name+'/child', '    fixture_test.go:3: private-marker')
+child_status = 'skip' if scenario in ('child_skip', 'mixed') else 'pass'
+emit('fail' if scenario == 'child_failure' else child_status, name+'/child')
+if scenario in ('mixed', 'child_failure'):
     scenario = 'fail'
 for phase in ('create_database', 'drop_database', 'drop_user'):
     if scenario != phase:
@@ -124,6 +127,19 @@ if scenario in ('database', 'account', 'offline'):
     scenario = 'fail'
 if scenario == 'late':
     (root/'late').touch()
+if scenario in ('assertions', 'unknown'):
+    emit('output', output='    private_marker_test.go:2: private-marker')
+    emit('output', output='    /private-marker/fixture_test.go:3: private-marker')
+    emit('output', output='    fixture_test.go:1: private-marker')
+    emit('output', output='fixture_test.go:3')
+    emit('output', output='        fixture_test.go:3: private-marker')
+    if scenario == 'assertions':
+        emit('output', output='    fixture_test.go:2: private-marker')
+        emit('output', output='    fixture_test.go:3: private-marker')
+    scenario = 'fail'
+if scenario == 'helper':
+    emit('output', output='    fixture_test.go:4: private-marker')
+    scenario = 'fail'
 if scenario == 'mismatch':
     emit('output', output='fixture_test.go:99: server mismatch: private-marker')
     scenario = 'fail'
@@ -367,6 +383,22 @@ sys.exit(int(scenario == 'fail'))
         self.assertEqual(batch['timeout'], 300)
         self.assertEqual(batch['batch_timeout'], 3600)
         self.assertTrue(batch['instance_removed'])
+
+    def test_mysql_repeat_reports_only_verified_failure_sites(self):
+        self.repeat_tools('assertions', 'unknown', 'child_failure', 'helper', 'pass')
+        (self.repo / 'internal/relaygauge/fixture_test.go').write_text(
+            't.Log("private-marker")\nt.Errorf("private-marker")\nt.Fatal("private-marker")\ncheckFixture(t)\n')
+        self.commit()
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--count', '5', '--statistics')
+        self.assertEqual(result.returncode, 1)
+        batch = report['diagnostic']
+        self.assertEqual(batch['first_failure'], 1)
+        self.assertEqual([entry.get('assertion_site') for entry in batch['rounds']],
+                         ['fixture_test.go:2', None, 'fixture_test.go:3', 'fixture_test.go:4', None])
+        self.assertEqual(result.stdout.count('fixture_test.go:2'), 1)
+        self.assertEqual(result.stdout.count('fixture_test.go:3'), 1)
+        for forbidden in ('private-marker', 'private_marker', 'fixture_test.go:1'):
+            self.assertNotIn(forbidden, result.stdout + json.dumps(report))
 
     def test_mysql_repeat_statistics_never_overwrites_failure(self):
         self.repeat_tools('fail', 'fail', 'pass', 'fail', 'pass')
