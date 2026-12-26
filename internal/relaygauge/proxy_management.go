@@ -214,6 +214,8 @@ func (s *store) createProxySubscription(ctx context.Context, input proxySubscrip
 	if err != nil {
 		return proxyManagementView{}, err
 	}
+	s.proxyRefreshMu.Lock()
+	defer s.proxyRefreshMu.Unlock()
 	var id int64
 	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `INSERT INTO proxy_subscriptions
@@ -237,7 +239,8 @@ func (s *store) createProxySubscription(ctx context.Context, input proxySubscrip
 	if err != nil {
 		return proxyManagementView{}, err
 	}
-	if refreshErr := s.refreshProxySubscription(ctx, id); refreshErr != nil {
+	defer signalBackground(s.proxyWake)
+	if refreshErr := s.refreshProxySubscriptionLocked(ctx, id, false); refreshErr != nil {
 		if _, savedFailure := refreshErr.(validationError); !savedFailure {
 			return proxyManagementView{}, refreshErr
 		}
@@ -248,16 +251,21 @@ func (s *store) createProxySubscription(ctx context.Context, input proxySubscrip
 func (s *store) refreshProxySubscription(parent context.Context, subscriptionID int64) error {
 	s.proxyRefreshMu.Lock()
 	defer s.proxyRefreshMu.Unlock()
-	return s.refreshProxySubscriptionLocked(parent, subscriptionID)
+	defer signalBackground(s.proxyWake)
+	return s.refreshProxySubscriptionLocked(parent, subscriptionID, false)
 }
-func (s *store) refreshProxySubscriptionLocked(parent context.Context, subscriptionID int64) error {
+func (s *store) refreshProxySubscriptionLocked(parent context.Context, subscriptionID int64, automatic bool) error {
 	if parent == nil {
 		parent = context.Background()
 	}
 	var rawURL string
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		var sealed []byte
-		if err := tx.QueryRowContext(ctx, `SELECT url_ciphertext FROM proxy_subscriptions WHERE id = ? AND node_id = ?`, subscriptionID, s.nodeID).Scan(&sealed); err != nil {
+		query := `SELECT url_ciphertext FROM proxy_subscriptions WHERE id = ? AND node_id = ?`
+		if automatic {
+			query += ` AND auto_refresh_hours>0 AND (last_refresh_at IS NULL OR TIMESTAMPADD(HOUR,auto_refresh_hours,last_refresh_at)<=UTC_TIMESTAMP(3))`
+		}
+		if err := tx.QueryRowContext(ctx, query, subscriptionID, s.nodeID).Scan(&sealed); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return validationError("订阅不存在。")
 			}
@@ -313,49 +321,66 @@ func fetchProxySubscriptionBody(ctx context.Context, rawURL string) ([]byte, err
 
 func (s *store) scheduleProxySubscriptions() {
 	defer s.group.Done()
-	refreshDue := func() {
+	runBackground(s.ctx, s.proxyWake, func() (time.Time, error) {
 		var due []int64
-		_ = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			rows, err := tx.QueryContext(ctx, `SELECT id FROM proxy_subscriptions WHERE node_id = ?
-				AND auto_refresh_hours > 0 AND (last_refresh_at IS NULL OR
-				last_refresh_at <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL auto_refresh_hours HOUR))
-				ORDER BY COALESCE(last_refresh_at, '1970-01-01'), id LIMIT 8`, s.nodeID)
+		var next time.Time
+		err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+			rows, err := c.QueryContext(ctx, `SELECT id,COALESCE(TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),
+    TIMESTAMPADD(HOUR,auto_refresh_hours,last_refresh_at)),0) AS wait_us
+    FROM proxy_subscriptions WHERE node_id=? AND auto_refresh_hours>0 ORDER BY wait_us,id LIMIT 8`, s.nodeID)
 			if err != nil {
 				return err
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var id int64
-				if err := rows.Scan(&id); err != nil {
+				var id, us int64
+				if err := rows.Scan(&id, &us); err != nil {
 					return err
+				}
+				if us > 0 {
+					next = time.Now().Add(time.Duration(us) * time.Microsecond)
+					break
 				}
 				due = append(due, id)
 			}
 			return rows.Err()
 		})
+		if err != nil || len(due) == 0 {
+			return next, err
+		}
 		for _, id := range due {
 			if s.ctx.Err() != nil {
-				return
+				return time.Time{}, s.ctx.Err()
 			}
-			_ = s.refreshProxySubscription(s.ctx, id)
+			// Recheck the deadline under the manual refresh lock. A saved fetch
+			// failure advances last_refresh_at just like a successful response.
+			s.proxyRefreshMu.Lock()
+			refreshErr := s.refreshProxySubscriptionLocked(s.ctx, id, true)
+			s.proxyRefreshMu.Unlock()
+			var saved validationError
+			if refreshErr != nil && !errors.As(refreshErr, &saved) {
+				err = errors.Join(err, refreshErr)
+			}
 		}
-	}
-	refreshDue()
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-			refreshDue()
+		if err != nil {
+			return next, err
 		}
+		return time.Now(), nil
+	})
+}
+
+func (s *store) proxyPoolChange(change func(context.Context, *sql.Tx) error) error {
+	err := s.transaction(change)
+	if err == nil {
+		s.probes.invalidate(true)
+		signalBackground(s.autoWake)
+		s.wakePrices()
 	}
+	return err
 }
 
 func (s *store) commitProxyRefresh(subscriptionID int64, parsed []proxysub.Node) error {
-	defer s.probes.wakeUp()
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.proxyPoolChange(func(ctx context.Context, tx *sql.Tx) error {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM proxy_subscriptions WHERE id = ? AND node_id = ?)`, subscriptionID, s.nodeID).Scan(&exists); err != nil {
 			return err
@@ -443,7 +468,6 @@ func (s *store) recordProxyRefreshFailureWithMessage(subscriptionID int64, messa
 }
 
 func (s *store) createProxyEndpoint(input proxyEndpointInput) (proxyManagementView, error) {
-	defer s.probes.wakeUp()
 	input.Name = strings.TrimSpace(input.Name)
 	if input.Name == "" || len(input.Name) > 256 {
 		return proxyManagementView{}, validationError("代理端点名称无效。")
@@ -458,7 +482,7 @@ func (s *store) createProxyEndpoint(input proxyEndpointInput) (proxyManagementVi
 	endpoint, _ := url.Parse(proxyURL)
 	idDigest := sha256.Sum256([]byte("external-http:" + s.nodeID + ":" + proxyURL))
 	id := hex.EncodeToString(idDigest[:])
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.proxyPoolChange(func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO proxy_nodes
 			(id, node_id, subscription_id, source_type, name, type, server, port, tls, proxy_url, available)
 			VALUES (?, ?, NULL, 'external', ?, 'http-external', ?, ?, FALSE, ?, TRUE)
@@ -513,8 +537,10 @@ func (s *store) ensureLegacyProxyNode(parent context.Context) error {
 }
 
 func (s *store) deleteProxySubscription(subscriptionID int64) error {
-	defer s.probes.wakeUp()
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	s.proxyRefreshMu.Lock()
+	defer s.proxyRefreshMu.Unlock()
+	defer signalBackground(s.proxyWake)
+	return s.proxyPoolChange(func(ctx context.Context, tx *sql.Tx) error {
 		var referenced bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM (SELECT node_id,current_proxy_node_id AS proxy_node_id FROM station_egress_settings WHERE mode='fixed' UNION ALL SELECT node_id,proxy_node_id FROM official_price_proxy_bindings) bindings JOIN proxy_nodes nodes
 			ON nodes.id = bindings.proxy_node_id JOIN proxy_subscriptions subscriptions ON subscriptions.id = nodes.subscription_id
@@ -697,8 +723,9 @@ func (s *store) updateProxySubscription(parent context.Context, id int64, input 
 	if err != nil {
 		return proxyManagementView{}, err
 	}
+	defer signalBackground(s.proxyWake)
 	if sealed != nil {
-		if err := s.refreshProxySubscriptionLocked(parent, id); err != nil {
+		if err := s.refreshProxySubscriptionLocked(parent, id, false); err != nil {
 			if _, ok := err.(validationError); !ok {
 				return proxyManagementView{}, err
 			}

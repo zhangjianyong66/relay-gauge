@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 func (s *store) processAutoPelican() error {
@@ -76,4 +77,57 @@ func cancelQueuedAutoPelican(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `DELETE a,d FROM auto_pelican_targets a LEFT JOIN generation_jobs j ON j.run_id=a.run_id
 		LEFT JOIN pelican_demand_details d ON d.target_id=a.id AND d.run_id IS NULL WHERE a.run_id IS NULL OR j.phase='finished'`)
 	return err
+}
+
+// Ordinary validity and request-count triggers remain on the request path.
+// Only recovery plans have a wall-clock trigger. Read the DB-relative delay
+// on the work session so client clock skew cannot move a plan.
+func (s *store) autoPelicanTick() (time.Time, error) {
+	start := time.Now()
+	var pending bool
+	var recovery sql.NullInt64
+	var observed time.Time
+	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT UTC_TIMESTAMP(3),IF(a.enabled,EXISTS(SELECT 1 FROM auto_pelican_targets WHERE run_id IS NULL),0),
+   IF(a.enabled AND r.enabled,TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(due_at) FROM pelican_recovery_plans)),NULL)
+   FROM auto_pelican_settings a JOIN pelican_recovery_settings r ON r.id=1 WHERE a.id=1`).Scan(&observed, &pending, &recovery)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	var next time.Time
+	if recovery.Valid {
+		next = start.Add(time.Duration(recovery.Int64) * time.Microsecond)
+	}
+	if !pending && (!recovery.Valid || recovery.Int64 > 0) {
+		return next, nil
+	}
+	if err := s.processAutoPelican(); err != nil {
+		return time.Time{}, err
+	}
+	if !recovery.Valid || recovery.Int64 > 0 {
+		// A slot may be held on another node. Recheck while work is queued.
+		return earlier(next, start.Add(900*time.Millisecond)), nil
+	}
+	// An expired plan may have no configured route. Do not keep acquiring
+	// scheduler locks for it. Route/egress changes wake this worker. Keep the
+	// next *other* deadline, even if it elapsed during this batch.
+	err = s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets WHERE run_id IS NULL),
+   TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),MIN(GREATEST(p.due_at,COALESCE(b.retry_at,p.due_at))))
+   FROM pelican_recovery_plans p LEFT JOIN pelican_backoffs b ON b.station_id=p.station_id
+   AND b.group_id=p.group_id AND b.model_digest=p.model_key
+   WHERE p.due_at IS NOT NULL AND (p.due_at>? OR b.retry_at>?)`, observed, observed).Scan(&pending, &recovery)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	next = time.Time{}
+	if recovery.Valid {
+		next = time.Now().Add(time.Duration(recovery.Int64) * time.Microsecond)
+	}
+	if pending {
+		next = earlier(next, start.Add(900*time.Millisecond))
+	}
+	return next, nil
 }

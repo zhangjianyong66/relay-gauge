@@ -31,23 +31,24 @@ const egressDDL = `CREATE TABLE IF NOT EXISTS station_egress_settings (
 
 type siteEgress struct {
 	routeprobe.State
-	StationID   int64  `json:"station_id"`
-	StationName string `json:"station_name"`
-	Mode        string `json:"mode"`
-	Version     int64  `json:"config_version"`
-	Probing     bool   `json:"probing"`
-	seq         int64
-	fingerprint string
+	StationID     int64  `json:"station_id"`
+	StationName   string `json:"station_name"`
+	Mode          string `json:"mode"`
+	Version       int64  `json:"config_version"`
+	Probing       bool   `json:"probing"`
+	seq           int64
+	fingerprint   string
+	inputsChanged bool
 }
 
 func (s *store) readEgress(ctx context.Context, tx *sql.Tx, id int64, lock bool) (siteEgress, error) {
 	e := siteEgress{StationID: id, Mode: "direct", State: routeprobe.State{Current: routeprobe.Direct, Routes: map[string]*routeprobe.Route{}}}
-	query := `SELECT mode,config_version,sequence_no,fingerprint,snapshot FROM station_egress_settings WHERE node_id=? AND station_id=?`
+	query := `SELECT mode,config_version,sequence_no,fingerprint,snapshot,due_at<0 FROM station_egress_settings WHERE node_id=? AND station_id=?`
 	if lock {
 		query += " FOR UPDATE"
 	}
 	var data []byte
-	err := tx.QueryRowContext(ctx, query, s.nodeID, id).Scan(&e.Mode, &e.Version, &e.seq, &e.fingerprint, &data)
+	err := tx.QueryRowContext(ctx, query, s.nodeID, id).Scan(&e.Mode, &e.Version, &e.seq, &e.fingerprint, &data, &e.inputsChanged)
 	if errors.Is(err, sql.ErrNoRows) {
 		return e, nil
 	}
@@ -68,9 +69,13 @@ func (s *store) writeEgress(ctx context.Context, tx *sql.Tx, e siteEgress) error
 	}
 	due := e.Next
 	for _, r := range e.Routes {
-		if r.Until > 0 && (due == 0 || r.Until < due) {
+		if r.Until > 0 && r.Until < due {
 			due = r.Until
 		}
+	}
+	// Progress/traffic writes must not consume a pending configuration change.
+	if e.inputsChanged && e.Mode == "auto" {
+		due = -1
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO station_egress_settings(node_id,station_id,mode,current_proxy_node_id,blocked,config_version,sequence_no,due_at,fingerprint,snapshot)
  VALUES(?,?,?,NULLIF(?,'direct'),?,?,?,?,?,?) ON DUPLICATE KEY UPDATE mode=VALUES(mode),current_proxy_node_id=VALUES(current_proxy_node_id),blocked=VALUES(blocked),config_version=VALUES(config_version),sequence_no=VALUES(sequence_no),due_at=VALUES(due_at),fingerprint=VALUES(fingerprint),snapshot=VALUES(snapshot)`,
@@ -165,7 +170,8 @@ func (s *store) configureEgress(in egressInput) error {
 		return s.writeEgress(ctx, tx, e)
 	})
 	if err == nil {
-		s.probes.wakeUp()
+		s.probes.invalidate(false)
+		signalBackground(s.autoWake)
 	}
 	return err
 }

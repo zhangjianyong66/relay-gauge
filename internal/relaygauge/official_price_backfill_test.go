@@ -56,7 +56,7 @@ func TestOfficialPriceBackfillPreservesSnapshotsMySQL(t *testing.T) {
 		n := 0
 		if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			var err error
-			n, err = backfillPrices(ctx, tx)
+			n, err = s.backfillPrices(ctx, tx)
 			return err
 		}); err != nil {
 			t.Fatal(err)

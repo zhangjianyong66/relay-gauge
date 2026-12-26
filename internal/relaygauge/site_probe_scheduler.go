@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
-	"hash"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -133,11 +133,12 @@ type probeJob struct {
 	progress              func(string, int, int)
 }
 type probeScheduler struct {
-	mu               sync.Mutex
-	jobs             map[int64]*probeJob
-	wake             chan struct{}
-	headers, catalog probeSlots
-	traffic          map[trafficKey]*trafficWindow
+	mu                 sync.Mutex
+	jobs               map[int64]*probeJob
+	wake               chan struct{}
+	dirty, poolChanged bool
+	headers, catalog   probeSlots
+	traffic            map[trafficKey]*trafficWindow
 	// Optional local test transport, installed before enabling any probes.
 	transport func(*proxysub.Node) http.RoundTripper
 }
@@ -147,12 +148,23 @@ func (p *probeScheduler) init() {
 	p.jobs = make(map[int64]*probeJob)
 	p.traffic = make(map[trafficKey]*trafficWindow)
 }
-func (p *probeScheduler) wakeUp() {
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
+func (p *probeScheduler) wakeUp() { signalBackground(p.wake) }
+
+func (p *probeScheduler) invalidate(pool bool) {
+	p.mu.Lock()
+	p.dirty = true
+	p.poolChanged = p.poolChanged || pool
+	p.mu.Unlock()
+	p.wakeUp()
 }
+
+// A group change must be visible to all nodes even if the writer exits
+// immediately after commit. Keep the original fingerprint for comparison.
+func invalidateProbeInputs(ctx context.Context, tx *sql.Tx, station int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE station_egress_settings SET due_at=-1 WHERE station_id=? AND mode='auto'`, station)
+	return err
+}
+
 func (p *probeScheduler) running(id, version int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -160,77 +172,36 @@ func (p *probeScheduler) running(id, version int64) bool {
 	return j != nil && j.version == version
 }
 
-// Poll only the indexed configuration and input identities. A large candidate
-// pool is shared by every site; don't fetch/decrypt it per idle station per tick.
-func (s *store) probeQueue(now time.Time, prune bool) ([]int64, map[int64]bool, error) {
+// Discover only routing metadata. Never transfer group secrets or the proxy
+// pool to decide whether a future deadline has arrived.
+func (s *store) probeQueue(now time.Time, prune, pool bool) ([]int64, map[int64]bool, time.Time, error) {
 	var ids []int64
-	enabled := map[int64]bool{}
+	enabled := make(map[int64]bool)
+	next := now.Add(30 * time.Second)
 	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		rows, err := c.QueryContext(ctx, `SELECT e.station_id,e.mode,e.fingerprint,e.due_at,st.base_url,g.id,g.name,k.ciphertext,COALESCE(m.base_url,st.base_url)
- FROM station_egress_settings e JOIN stations st ON st.id=e.station_id
- LEFT JOIN (station_groups g JOIN station_group_secrets k ON k.group_id=g.id LEFT JOIN station_group_models m ON m.group_id=g.id LEFT JOIN relay_group_bindings b ON b.group_id=g.id)
- ON g.station_id=e.station_id AND g.active=1 AND COALESCE(b.unavailable,0)=0 AND (m.group_id IS NULL OR BINARY m.base_url=BINARY st.base_url)
- WHERE e.node_id=? AND (e.mode='auto' OR ? OR (e.mode='fixed' AND e.current_proxy_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM proxy_nodes n WHERE n.id=e.current_proxy_node_id AND n.node_id=e.node_id AND n.available=1))) ORDER BY e.station_id,g.id`, s.nodeID, prune)
+		rows, err := c.QueryContext(ctx, `SELECT e.station_id,e.mode,e.due_at FROM station_egress_settings e
+ WHERE e.node_id=? AND (e.mode='auto' OR ? OR (e.mode='fixed' AND e.blocked=EXISTS(
+ SELECT 1 FROM proxy_nodes n WHERE n.id=e.current_proxy_node_id AND n.node_id=e.node_id AND n.available=1))) ORDER BY e.station_id`, s.nodeID, prune)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		type check struct {
-			id, due     int64
-			fingerprint string
-			hash        hash.Hash
-		}
-		var checks []*check
 		for rows.Next() {
 			var id, due int64
-			var mode, fingerprint, base string
-			var group sql.NullInt64
-			var name, groupBase sql.NullString
-			var sealed []byte
-			if err := rows.Scan(&id, &mode, &fingerprint, &due, &base, &group, &name, &sealed, &groupBase); err != nil {
+			var mode string
+			if err := rows.Scan(&id, &mode, &due); err != nil {
 				return err
 			}
-			if len(checks) == 0 || checks[len(checks)-1].id != id {
-				enabled[id] = mode == "auto"
-				h := sha256.New()
-				fmt.Fprintf(h, "%q", base)
-				checks = append(checks, &check{id, due, fingerprint, h})
-			}
-			if group.Valid {
-				key, err := s.decryptGroupKey(group.Int64, sealed)
-				if err != nil {
-					return err
-				}
-				if key != "" {
-					fmt.Fprintf(checks[len(checks)-1].hash, "|%d:%q:%q:%x", group.Int64, name.String, groupBase.String, sha256.Sum256([]byte(key)))
-				}
+			enabled[id] = mode == "auto"
+			if prune || pool || mode != "auto" || due <= now.UnixMilli() {
+				ids = append(ids, id)
+			} else {
+				next = earlier(next, time.UnixMilli(due))
 			}
 		}
-		if err := rows.Err(); err != nil || len(checks) == 0 {
-			return err
-		}
-		nodes, err := c.QueryContext(ctx, `SELECT id FROM proxy_nodes WHERE node_id=? AND available=1 ORDER BY id`, s.nodeID)
-		if err != nil {
-			return err
-		}
-		defer nodes.Close()
-		pool := sha256.New()
-		for nodes.Next() {
-			var id string
-			if err := nodes.Scan(&id); err != nil {
-				return err
-			}
-			fmt.Fprintf(pool, "|%s", id)
-		}
-		for _, ch := range checks {
-			ch.hash.Write(pool.Sum(nil))
-			if prune || ch.due <= now.UnixMilli() || fmt.Sprintf("%x", ch.hash.Sum(nil)) != ch.fingerprint {
-				ids = append(ids, ch.id)
-			}
-		}
-		return nodes.Err()
+		return rows.Err()
 	})
-	return ids, enabled, err
+	return ids, enabled, next, err
 }
 
 // One pending deadline per station. Advancing it at launch (not completion)
@@ -239,84 +210,100 @@ func (s *store) probeQueue(now time.Time, prune bool) ([]int64, map[int64]bool, 
 func (s *store) scheduleProbes() {
 	defer s.group.Done()
 	p := &s.probes
-	tick := time.NewTicker(5 * time.Second)
-	defer tick.Stop()
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	var lastPrune time.Time
-	for s.ctx.Err() == nil {
+	var lastPrune, next time.Time
+	runBackground(s.ctx, p.wake, func() (time.Time, error) {
 		now := time.Now()
+		p.mu.Lock()
+		dirty, pool := p.dirty, p.poolChanged
+		p.dirty, p.poolChanged = false, false
+		p.mu.Unlock()
+		if !dirty && now.Before(next) {
+			return next, nil
+		}
 		prune := now.Sub(lastPrune) >= time.Hour
-		ids, enabled, err := s.probeQueue(now, prune)
-		if err == nil {
-			if prune {
-				lastPrune = now
+		ids, enabled, due, err := s.probeQueue(now, prune, pool)
+		if err != nil {
+			next = time.Time{}
+			p.mu.Lock()
+			p.poolChanged = p.poolChanged || pool
+			p.mu.Unlock()
+			return next, err
+		}
+		next = due
+		if prune {
+			lastPrune = now
+		}
+		p.mu.Lock()
+		for id, j := range p.jobs {
+			if !enabled[id] {
+				j.cancel()
+			}
+		}
+		for k, w := range p.traffic {
+			if now.Sub(w.last) > 10*time.Minute {
+				delete(p.traffic, k)
+			}
+		}
+		p.mu.Unlock()
+		for _, id := range ids {
+			if s.ctx.Err() != nil {
+				return time.Time{}, s.ctx.Err()
+			}
+			j, deadline, probeErr := s.nextProbe(id, now)
+			next = earlier(next, deadline)
+			if probeErr != nil {
+				if probeErr != sql.ErrNoRows {
+					err = errors.Join(err, probeErr)
+					slog.Warn("egress.schedule_failed", "station", id)
+				}
+				continue
+			}
+			if j == nil {
+				continue
 			}
 			p.mu.Lock()
-			for id, j := range p.jobs {
-				if !enabled[id] {
-					j.cancel()
-				}
-			}
-			for k, w := range p.traffic {
-				if now.Sub(w.last) > 10*time.Minute {
-					delete(p.traffic, k)
-				}
-			}
+			p.jobs[id] = j
 			p.mu.Unlock()
-			for _, id := range ids {
-				if s.ctx.Err() != nil {
-					return
-				}
-				j, err := s.nextProbe(id, now)
-				if err != nil {
-					if err != sql.ErrNoRows {
-						slog.Warn("egress.schedule_failed", "station", id)
+			workers.Go(func() {
+				defer j.cancel()
+				result := p.measure(j)
+				if j.ctx.Err() == nil {
+					if err := s.finishProbe(j, result, time.Now()); err != nil {
+						slog.Warn("egress.publish_failed", "station", id)
+						_ = s.markProbeStatus(j, "failed", "保存探测结果失败")
 					}
-					continue
-				}
-				if j == nil {
-					continue
+				} else {
+					reason := "探测任务被取消"
+					if s.ctx.Err() != nil {
+						reason = "服务重启导致任务中断"
+					}
+					_ = s.markProbeStatus(j, "cancelled", reason)
 				}
 				p.mu.Lock()
-				p.jobs[id] = j
+				delete(p.jobs, id)
 				p.mu.Unlock()
-				workers.Go(func() {
-					defer j.cancel()
-					result := p.measure(j)
-					if j.ctx.Err() == nil {
-						if err := s.finishProbe(j, result, time.Now()); err != nil {
-							slog.Warn("egress.publish_failed", "station", id)
-							_ = s.markProbeStatus(j, "failed", "保存探测结果失败")
-						}
-					} else {
-						reason := "探测任务被取消"
-						if s.ctx.Err() != nil {
-							reason = "服务重启导致任务中断"
-						}
-						_ = s.markProbeStatus(j, "cancelled", reason)
-					}
-					p.mu.Lock()
-					delete(p.jobs, id)
-					p.mu.Unlock()
-					p.wakeUp()
-				})
-			}
+				p.invalidate(false)
+				signalBackground(s.autoWake)
+			})
 		}
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-p.wake:
-		case <-tick.C:
+		if err != nil {
+			p.mu.Lock()
+			p.dirty = true
+			p.poolChanged = p.poolChanged || pool
+			p.mu.Unlock()
 		}
-	}
+		return next, err
+	})
 }
-func (s *store) nextProbe(id int64, now time.Time) (*probeJob, error) {
+func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error) {
 	p := &s.probes
 	p.mu.Lock()
 	active := p.jobs[id]
 	p.mu.Unlock()
 	var job *probeJob
+	var deadline time.Time
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		e, err := s.readEgress(ctx, tx, id, true)
 		if err != nil {
@@ -324,7 +311,8 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, error) {
 		}
 		n := len(e.History)
 		e.Prune(now)
-		dirty := len(e.History) != n
+		dirty := len(e.History) != n || e.inputsChanged
+		e.inputsChanged = false
 		if e.Mode != "auto" {
 			if active != nil {
 				active.cancel()
@@ -365,6 +353,9 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, error) {
 		for key, r := range e.Routes {
 			if r.Until != 0 {
 				paused[key] = true
+				if r.Until > now.UnixMilli() {
+					deadline = earlier(deadline, time.UnixMilli(r.Until))
+				}
 				if r.Until <= now.UnixMilli() {
 					recovery = append(recovery, key)
 				}
@@ -408,18 +399,21 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, error) {
 				job.current = ""
 			}
 		}
+		if e.Next > now.UnixMilli() {
+			deadline = earlier(deadline, time.UnixMilli(e.Next))
+		}
 		if dirty {
 			return s.writeEgress(ctx, tx, e)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if job != nil {
 		job.ctx, job.cancel = context.WithCancel(s.ctx)
 	}
-	return job, nil
+	return job, deadline, nil
 }
 func (s *store) finishProbe(j *probeJob, result probeResult, now time.Time) error {
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {

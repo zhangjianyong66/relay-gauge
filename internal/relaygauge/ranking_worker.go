@@ -15,34 +15,91 @@ const rankingBatchSize = 500
 
 func (s *store) scheduleRanking() {
 	defer s.group.Done()
-	delay := time.Duration(0)
-	for {
+	s.runRanking(30 * time.Second)
+}
+
+func (s *store) runRanking(interval time.Duration) {
+	// Anchor peer discovery independently of local activity. Leave room for
+	// the coalescing delay without moving the next scan on every wake.
+	const merge = 100 * time.Millisecond
+	var scanAt time.Time
+	runBackground(s.ctx, s.rankingWake, func() (time.Time, error) {
 		select {
 		case <-s.ctx.Done():
-			return
-		case <-time.After(delay):
+			return time.Time{}, s.ctx.Err()
+		case <-time.After(merge):
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, storeTimeout)
-		more, err := advanceRanking(ctx, s.rankingDB)
-		cancel()
-		delay = 30 * time.Second
-		if err != nil {
-			if s.ctx.Err() != nil {
-				return
+		defer cancel()
+		var scanErr error
+		if now := time.Now(); !now.Before(scanAt) {
+			var full bool
+			_, full, scanErr = discoverRankingMarkers(ctx, s.rankingDB)
+			if scanErr == nil && !full {
+				scanAt = now.Add(interval - merge)
 			}
-			slog.Warn("ranking.batch_failed", "event", "ranking.batch_failed", "error_type", fmt.Sprintf("%T", err))
-			delay = 30 * time.Second
-		} else if more {
-			// Leave room for foreground requests between batches while still
-			// draining a backlog at a steady pace.
-			delay = 100 * time.Millisecond
 		}
+		more, err := consumeRankingBatch(ctx, s.rankingDB)
+		err = errors.Join(scanErr, err)
+		if err != nil {
+			if s.ctx.Err() == nil {
+				slog.Warn("ranking.batch_failed", "event", "ranking.batch_failed", "error_type", fmt.Sprintf("%T", err))
+			}
+			return time.Time{}, err
+		}
+		if more || scanAt.IsZero() {
+			return time.Now(), nil
+		}
+		return scanAt, nil
+	})
+}
+
+func advanceRanking(ctx context.Context, db *sql.DB) (bool, error) {
+	if moved, _, err := discoverRankingMarkers(ctx, db); moved || err != nil {
+		return moved, err
 	}
+	return consumeRankingBatch(ctx, db)
+}
+
+// The indexed queue is committed atomically with the source snapshot. A
+// crash before the in-memory wake cannot strand a committed change.
+func (s *store) queueRanking(ctx context.Context, tx *sql.Tx, ids ...any) error {
+	if !s.rankingSummary || len(ids) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "INSERT INTO group_ranking_dirty(request_id) VALUES "+strings.TrimSuffix(strings.Repeat("(?),", len(ids)), ","), ids...)
+	return err
 }
 
 // The meta row serializes workers. Delete only the exact events visible in our
 // snapshot. AUTO_INCREMENT order is not commit order, even for the same request.
-func advanceRanking(ctx context.Context, db *sql.DB) (bool, error) {
+func consumeRankingBatch(ctx context.Context, db *sql.DB) (bool, error) {
+	// Read candidate sequence numbers without taking a gap lock against
+	// incoming inserts. The worker rechecks these exact rows under the meta lock.
+	var events []any
+	rows, err := db.QueryContext(ctx, `SELECT seq FROM group_ranking_dirty ORDER BY seq LIMIT ?`, rankingBatchSize)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			return false, err
+		}
+		events = append(events, seq)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(events) == 0 {
+		var rebuild bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM group_ranking_meta WHERE id=1 AND enabled AND version=2 AND (NOT ready OR price_epoch<>built_epoch))`).Scan(&rebuild)
+		if err != nil || !rebuild {
+			return false, err
+		}
+	}
+
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return false, err
@@ -69,7 +126,6 @@ func advanceRanking(ctx context.Context, db *sql.DB) (bool, error) {
 	}
 	var ids string
 	var args []any
-	var events []any
 	if !ready {
 		ids = "SELECT id AS request_id FROM codex_relay_requests"
 		if last.Valid {
@@ -79,45 +135,14 @@ func advanceRanking(ctx context.Context, db *sql.DB) (bool, error) {
 		ids += " ORDER BY id LIMIT ?"
 		args = append(args, rankingBatchSize)
 	} else {
-		rows, err := tx.QueryContext(ctx, "SELECT seq FROM group_ranking_dirty ORDER BY seq LIMIT ?", rankingBatchSize)
-		if err != nil {
-			return false, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var seq int64
-			if err := rows.Scan(&seq); err != nil {
-				return false, err
-			}
-			events = append(events, seq)
-		}
-		if err := rows.Err(); err != nil {
-			return false, err
-		}
 		if len(events) == 0 {
-			markers, err := tx.QueryContext(ctx, "SELECT src,request_id FROM ("+rankingMarkerSQL+") markers LIMIT 500")
-			if err != nil {
-				return false, err
-			}
-			defer markers.Close()
-			batches := make([][]any, len(rankingSources))
-			pending := false
-			for markers.Next() {
-				var src int
-				var id string
-				if err := markers.Scan(&src, &id); err != nil {
-					return false, err
-				}
-				batches[src] = append(batches[src], id)
-				pending = true
-			}
-			if err := markers.Err(); err != nil {
-				return false, err
-			}
-			if err := tx.Commit(); err != nil {
-				return false, err
-			}
-			return pending, enqueueRankingMarkers(ctx, db, batches)
+			return false, nil
+		}
+		// Clear only markers covered by still-pending events, before opening
+		// the consistent snapshot. A concurrent writer either precedes this
+		// update or sets a fresh marker after commit.
+		if _, err := tx.ExecContext(ctx, clearRankingMarkersSQL+rankingPlaceholders(len(events)), events...); err != nil {
+			return false, err
 		}
 		ids = "SELECT DISTINCT request_id FROM group_ranking_dirty WHERE seq IN " + rankingPlaceholders(len(events))
 		args = events

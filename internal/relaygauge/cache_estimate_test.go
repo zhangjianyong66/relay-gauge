@@ -89,7 +89,7 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 	}
 	for _, want := range []int{1, 0} {
 		if err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			n, err := backfillCacheEstimates(ctx, tx)
+			n, err := s.backfillCacheEstimates(ctx, tx)
 			if n != want {
 				t.Errorf("filled %d want %d", n, want)
 			}

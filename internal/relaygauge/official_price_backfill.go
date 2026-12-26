@@ -35,7 +35,7 @@ const missingOfficialPriceSQL = `(fees.request_id IS NULL OR (
  fees.price_version IS NULL AND fees.input_price_per_million IS NULL AND fees.output_price_per_million IS NULL
  AND fees.standard_amount IS NULL AND fees.estimate_amount IS NULL))`
 
-func backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
+func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT r.id, p.model, p.data, d.input_tokens, d.output_tokens, fees.group_multiplier,d.cached_tokens,COALESCE(u.cached_status,'')
  FROM codex_relay_requests r
  JOIN codex_relay_request_details d ON d.request_id = r.id
@@ -124,5 +124,5 @@ func backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return len(candidates), batch.save(ctx, tx)
+	return len(candidates), s.saveRankingBackfill(ctx, tx, batch)
 }

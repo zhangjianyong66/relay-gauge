@@ -136,7 +136,7 @@ func (s *store) observeTrip(key trafficKey, snap egressSnapshot, t *routeTrip, s
 		slog.Warn("egress.observe_failed", "station", key.station)
 	}
 	if early || fault {
-		s.probes.wakeUp()
+		s.probes.invalidate(false)
 	}
 }
 

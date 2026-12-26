@@ -18,13 +18,48 @@ var rankingSources = []struct{ table, key string }{
 	{"codex_cache_estimates", "request_id"},
 }
 
-var rankingMarkerSQL = func() string {
+var rankingMarkerSQL = rankingMarkers(false)
+var rankingTerminalMarkers = rankingMarkers(true)
+
+func rankingMarkers(terminalOnly bool) string {
 	var parts []string
 	for i, source := range rankingSources {
-		parts = append(parts, "(SELECT "+strconv.Itoa(i)+" AS src,"+source.key+" AS request_id FROM "+source.table+" WHERE ranking_changed IS NOT NULL LIMIT 501)")
+		filter := ""
+		if terminalOnly {
+			// Keep running snapshots visible to the read overlay without
+			// queueing them at admission, routing or remote discovery.
+			filter = " AND NOT EXISTS (SELECT 1 FROM codex_relay_requests r WHERE r.id=s." + source.key + " AND r.status='running')"
+		}
+		parts = append(parts, "(SELECT "+strconv.Itoa(i)+" AS src,"+source.key+" AS request_id FROM "+source.table+" s WHERE ranking_changed IS NOT NULL"+filter+" LIMIT 501)")
 	}
 	return strings.Join(parts, " UNION ALL ")
-}()
+}
+
+// Older peers only set source markers. Neither their clocks nor insertion
+// order are commit watermarks. Check even when the indexed queue stays busy.
+func discoverRankingMarkers(ctx context.Context, db *sql.DB) (moved, full bool, err error) {
+	rows, err := db.QueryContext(ctx, `SELECT src,request_id FROM (`+rankingTerminalMarkers+`) markers
+		WHERE EXISTS(SELECT 1 FROM group_ranking_meta WHERE id=1 AND version=2 AND enabled AND ready) LIMIT ?`, rankingBatchSize)
+	if err != nil {
+		return false, false, err
+	}
+	defer rows.Close()
+	batches := make([][]any, len(rankingSources))
+	n := 0
+	for rows.Next() {
+		var src int
+		var id string
+		if err := rows.Scan(&src, &id); err != nil {
+			return false, false, err
+		}
+		batches[src] = append(batches[src], id)
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return false, false, err
+	}
+	return n > 0, n == rankingBatchSize, enqueueRankingMarkers(ctx, db, batches)
+}
 
 const rankingEventSQL = "SELECT request_id FROM group_ranking_dirty"
 
@@ -57,3 +92,13 @@ func enqueueRankingMarkers(ctx context.Context, db *sql.DB, batches [][]any) err
 	}
 	return nil
 }
+
+var clearRankingMarkersSQL = func() string {
+	var joins, sets []string
+	for i, src := range rankingSources {
+		alias := "s" + strconv.Itoa(i)
+		joins = append(joins, " LEFT JOIN "+src.table+" "+alias+" ON "+alias+"."+src.key+"=q.request_id")
+		sets = append(sets, alias+".ranking_changed=NULL")
+	}
+	return "UPDATE group_ranking_dirty q" + strings.Join(joins, "") + " SET " + strings.Join(sets, ",") + " WHERE q.seq IN "
+}()

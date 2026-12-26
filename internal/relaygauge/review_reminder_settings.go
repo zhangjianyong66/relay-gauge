@@ -48,5 +48,8 @@ func (h *benchmarkHandler) reviewReminderSettings(w http.ResponseWriter, data ma
 		}
 		return err
 	})
+	if data != nil && err == nil {
+		signalBackground(h.workspace.reminderWake)
+	}
 	writeStoreResult(w, http.StatusOK, settings, err)
 }

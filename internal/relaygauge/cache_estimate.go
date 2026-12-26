@@ -53,6 +53,17 @@ func (batch estimateBatch) save(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
+func (s *store) saveRankingBackfill(ctx context.Context, tx *sql.Tx, batch estimateBatch) error {
+	if err := batch.save(ctx, tx); err != nil || !s.rankingSummary {
+		return err
+	}
+	ids := make([]any, 0, len(batch)/2)
+	for i := 0; i < len(batch); i += 2 {
+		ids = append(ids, batch[i])
+	}
+	return s.queueRanking(ctx, tx, ids...)
+}
+
 // Only activated versions can supply historical cache prices. The current
 // version may also carry metadata added to a seed after initial installation.
 func estimatePrices(ctx context.Context, tx *sql.Tx) (map[[2]string]priceRate, error) {
@@ -92,7 +103,7 @@ func estimatePrices(ctx context.Context, tx *sql.Tx) (map[[2]string]priceRate, e
 }
 
 // Caller holds the shared price scheduler lock. Keep legacy estimates intact.
-func backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
+func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.model,COALESCE(f.price_version,''),f.group_multiplier,f.estimate_amount,
  d.input_tokens,d.output_tokens,d.cached_tokens,COALESCE(u.cached_status,''),COALESCE(u.input_status,''),
  f.standard_amount,f.currency,f.input_price_per_million,f.output_price_per_million
@@ -147,7 +158,7 @@ func backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
 			return 0, err
 		}
 	}
-	return len(items), batch.save(ctx, tx)
+	return len(items), s.saveRankingBackfill(ctx, tx, batch)
 }
 func samePrice(raw *string, value string) bool {
 	if raw == nil {

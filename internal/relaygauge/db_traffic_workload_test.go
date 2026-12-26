@@ -162,7 +162,6 @@ func newTrafficWorkload(t *testing.T, meters [2]*dbtraffic.Meter) *trafficWorklo
 	work.seed(db)
 	for _, handler := range work.nodes {
 		storage := handler.workspace
-		storage.priceWake = make(chan struct{}, 1)
 		storage.group.Add(2)
 		go storage.schedulePrices()
 		go storage.recoverCodexRequests()

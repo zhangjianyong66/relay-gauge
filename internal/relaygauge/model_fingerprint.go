@@ -403,11 +403,11 @@ func (s *store) cancelFingerprintRun(workID, runID int64) error {
 	return nil
 }
 
-func (s *store) dispatchNextFingerprint() {
+func (s *store) dispatchNextFingerprint() error {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return
+	if s.closed || s.ctx.Err() != nil || len(s.fingerprintPending)+len(s.fingerprintCancels) == 0 {
+		return nil
 	}
 	var expired []int64
 	var cancelling []int64
@@ -418,28 +418,23 @@ func (s *store) dispatchNextFingerprint() {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT r.id FROM model_fingerprint_runs r
-			JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
-			WHERE r.accepted_instance=? AND r.status='running'`, s.instanceID)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
+		if len(s.fingerprintCancels) > 0 {
+			// The running fingerprint slot is globally unique. Only its owner
+			// can cancel the local context; do not scan the queue to do so.
 			var id int64
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
+			err := tx.QueryRowContext(ctx, `SELECT r.id FROM model_fingerprint_runs r
+    JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
+    WHERE r.accepted_instance=? AND r.status='running'`, s.instanceID).Scan(&id)
+			if err == nil {
+				cancelling = append(cancelling, id)
+			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			cancelling = append(cancelling, id)
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
+		if len(s.fingerprintPending) == 0 {
+			return nil
 		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		rows, err = tx.QueryContext(ctx, `SELECT id FROM model_fingerprint_runs WHERE accepted_instance=? AND status='queued'`, s.instanceID)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM model_fingerprint_runs WHERE accepted_instance=? AND status='queued'`, s.instanceID)
 		if err != nil {
 			return err
 		}
@@ -514,7 +509,7 @@ func (s *store) dispatchNextFingerprint() {
 		return err
 	})
 	if err != nil {
-		return
+		return err
 	}
 	queued := make(map[int64]bool, len(queuedOwned))
 	for _, id := range queuedOwned {
@@ -534,12 +529,13 @@ func (s *store) dispatchNextFingerprint() {
 		delete(s.fingerprintPending, id)
 	}
 	if task.ID == 0 {
-		return
+		return nil
 	}
 	delete(s.fingerprintPending, task.ID)
 	task.ctx, task.cancel = context.WithDeadline(s.ctx, deadline)
 	s.fingerprintCancels[task.ID] = task.cancel
 	s.group.Go(func() { s.executeFingerprint(task) })
+	return nil
 }
 
 func (s *store) authorizeFingerprintSend(runContext context.Context, task fingerprintTask, number int) error {

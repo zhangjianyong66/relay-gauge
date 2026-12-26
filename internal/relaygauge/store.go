@@ -164,6 +164,11 @@ type store struct {
 
 	queueMu                  sync.Mutex
 	schedulerWake            chan struct{}
+	autoWake                 chan struct{}
+	reminderWake             chan struct{}
+	feishuWake               chan struct{}
+	rankingWake              chan struct{}
+	proxyWake                chan struct{}
 	pendingTasks             map[int64]runTask
 	fingerprintPackage       fingerprintPackage
 	fingerprintPackages      map[string]fingerprintPackage
@@ -262,7 +267,13 @@ func (s *store) start(ctx context.Context, database string) error {
 		return err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.proxyWake = make(chan struct{}, 1)
+	s.priceWake = make(chan struct{}, 1)
+	s.rankingWake = make(chan struct{}, 1)
 	s.schedulerWake = make(chan struct{}, 1)
+	s.autoWake = make(chan struct{}, 1)
+	s.reminderWake = make(chan struct{}, 1)
+	s.feishuWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
 	s.fingerprintPackages = make(map[string]fingerprintPackage)
@@ -274,6 +285,9 @@ func (s *store) start(ctx context.Context, database string) error {
 	s.group.Add(4)
 	go s.scheduleProbes()
 	go s.scheduleGenerations()
+	s.group.Go(func() { runBackground(s.ctx, s.autoWake, s.autoPelicanTick) })
+	s.group.Go(func() { runBackground(s.ctx, s.reminderWake, s.reminderTick) })
+	s.group.Go(func() { runBackground(s.ctx, nil, s.instanceTick) })
 	go s.scheduleProxySubscriptions()
 	go s.watchLease()
 	return nil
@@ -1276,6 +1290,8 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 	})
 	if err == nil {
 		s.wakeScheduler()
+		signalBackground(s.reminderWake)
+		signalBackground(s.feishuWake)
 	}
 	return err
 }

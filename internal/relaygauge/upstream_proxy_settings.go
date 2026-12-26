@@ -147,6 +147,10 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 	if err != nil {
 		return workspaceSettings{}, err
 	}
+	if auto != nil {
+		s.wakeScheduler()
+		signalBackground(s.feishuWake)
+	}
 	stationProxyTransports.retireExcept(proxyURL)
 	return s.workspaceSettings()
 }

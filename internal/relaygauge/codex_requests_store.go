@@ -108,6 +108,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 		var acquired bool
 		err := requestSnapshotTransaction(ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
 			inserted, err := s.writeCodexRequest(ctx, tx, record)
+			if err == nil && record.Status != "running" {
+				err = s.queueRanking(ctx, tx, record.ID)
+			}
 			if err == nil && record.CodexCLI && record.Status == "success" && !record.FinishedAt.IsZero() {
 				result, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_cli_requests (request_id)
 					VALUES (?) ON DUPLICATE KEY UPDATE request_id = request_id`, record.ID)
@@ -130,6 +133,9 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 			acquired = err == nil
 			return err
 		})
+		if err == nil && record.Status != "running" && s.rankingSummary {
+			signalBackground(s.rankingWake)
+		}
 		if err != nil && record.Status != "running" {
 			err = fmt.Errorf("phase=write_terminal_snapshot: %w", err)
 		}

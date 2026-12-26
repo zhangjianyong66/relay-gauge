@@ -202,7 +202,6 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	store.priceWake = make(chan struct{}, 1)
 	store.group.Add(1)
 	go store.schedulePrices()
 	handler := newHandler(store, secure)

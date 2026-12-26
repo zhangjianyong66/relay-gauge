@@ -79,6 +79,8 @@ func robotWork(t *testing.T, entry *store, group int, trigger, outcome string) i
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The fixture bypasses writeRun. Publish its post-commit event too.
+	signalBackground(entry.feishuWake)
 	return runID
 }
 
@@ -123,6 +125,11 @@ func TestFeishuStalePageMySQL(t *testing.T) {
 	robotWork(t, second, 2, "manual", "success")
 	handler := benchmarkHandler{workspace: first, feishu: newFeishuClient()}
 	handler.dispatchFeishuPage(t.Context(), page, 0, 1)
+	// A second worker may have consumed the only wake for the tail of
+	// the feed but still be holding the previous cursor.
+	if _, err := handler.dispatchFeishuPage(t.Context(), page, 0, 1); err == nil {
+		t.Fatal("losing the cursor race must schedule a retry, not idle discovery")
+	}
 	if len(messages) != 1 || !strings.Contains(messages[0], "分组3") {
 		t.Fatal("expected only the still-pending work from the stale page")
 	}
@@ -152,6 +159,7 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		signalBackground(node.feishuWake)
 	}
 	if nextRobotText(t, received) != expected+"4" {
 		t.Fatal("expected one second round linked to the reminder")
@@ -165,6 +173,7 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		signalBackground(node.feishuWake)
 	}
 	if !strings.Contains(nextRobotText(t, received), "质量暂停") {
 		t.Fatal("missing merged pause")
@@ -174,6 +183,7 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	signalBackground(first.feishuWake)
 	last := nextRobotText(t, received)
 	if !strings.Contains(last, "恢复额度耗尽") || !strings.Contains(last, "不过关") || !strings.Contains(last, "处理：https://workspace.example.test/#notification=") {
 		t.Fatal("exhaustion must include final result and action link")
@@ -240,6 +250,7 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	signalBackground(entry.feishuWake)
 	if err := entry.saveDetectionJudgment(work, "pass"); err != nil {
 		t.Fatal(err)
 	}

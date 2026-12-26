@@ -76,7 +76,7 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 	if !validJudgment(judgment) {
 		return validationError("请选择过关或不过关。")
 	}
-	return s.workbenchWrite(context.Background(), reviewsChanged, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), reviewsChanged, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
@@ -94,6 +94,11 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 		}
 		return reviewPelicanRecovery(ctx, tx, target, runID, judgment)
 	})
+	if err == nil {
+		signalBackground(s.autoWake)
+		signalBackground(s.feishuWake)
+	}
+	return err
 }
 
 func parsePassedOnly(value string) (bool, error) {
