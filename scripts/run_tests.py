@@ -28,7 +28,8 @@ import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
-                           PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, go_packages, verify_python_suites)
+                           PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_WINDOW,
+                           classify_go_path, go_packages, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -689,6 +690,23 @@ def run_go(args, env, selection, report):
     execute_go(command, args, env, selection, report)
 
 
+def go_events(proc, sampling):
+    while True:
+        try:
+            line = next(proc.stdout, None)
+        except KeyboardInterrupt as error:
+            if sampling and proc.poll() is None:
+                raise db_traffic.SamplingInterrupted from error
+            raise
+        if line is None:
+            return
+        event = json.loads(line)
+        if sampling and (event['Action'] in ('pass', 'skip', 'fail', 'build-fail')
+                         or 'DB_TRAFFIC ' in event.get('Output', '')):
+            sampling = False
+        yield event
+
+
 def execute_go(command, args, env, selection, report, *, compiled_test=None):
     tests, phases, logs = {}, Counter(), defaultdict(list)
     diagnostic = args.mode == "mysql-repeat"
@@ -705,8 +723,7 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None):
                             stderr=subprocess.DEVNULL if diagnostic else None,
                             cwd=TRAFFIC_PACKAGE if compiled_test else None)
     try:
-        for line in proc.stdout:
-            event = json.loads(line)
+        for event in go_events(proc, compiled_test == TRAFFIC_WINDOW):
             if diagnostic:
                 mysql_repeat.observe(report, event)
             package = event.get("Package", "")
@@ -836,6 +853,10 @@ def parse_args(argv=None):
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
+    parser.add_argument("--mixed-only", action="store_true", help="仅执行同构建的四个混合短窗，用于本机诊断")
+    checkpoint = parser.add_mutually_exclusive_group()
+    checkpoint.add_argument("--checkpoint", type=Path, help="逐窗写入新的流量断点目录")
+    checkpoint.add_argument("--resume", type=Path, help="从已有流量断点目录继续同一排程")
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
@@ -853,14 +874,24 @@ def parse_args(argv=None):
         parser.error("并行验证需要 --report，不能用于正式验收、预检或预览")
     if args.mode == "db-traffic" and args.shuffle:
         parser.error("db-traffic 使用固定配对顺序，不支持 --shuffle")
-    if args.mode != "db-traffic" and (args.baseline is not None or args.smoke):
-        parser.error("--baseline 和 --smoke 只适用于 db-traffic")
-    if args.formal and (not args.report or args.preflight or args.dry_run or args.smoke or args.mode == "serve"):
-        parser.error("正式验收要求 --report 新文件，不能仅预检、预览、冒烟或手动调试")
+    if args.mixed_only and (args.mode != 'db-traffic' or not args.smoke or args.baseline is not None
+                            or args.checkpoint or args.resume):
+        parser.error("--mixed-only 仅用于 db-traffic --smoke，不能指定基线或断点")
+    if args.mode != "db-traffic" and (args.baseline is not None or args.smoke or args.checkpoint or args.resume):
+        parser.error("--baseline、--smoke、--checkpoint 和 --resume 只适用于 db-traffic")
+    if args.checkpoint and (args.checkpoint.exists() or args.checkpoint.is_symlink() or not args.checkpoint.parent.is_dir()):
+        parser.error("断点目录必须是已有目录下的新目录")
+    if args.resume and not (args.resume / 'manifest.json').is_file():
+        parser.error("未找到流量断点清单")
+    if args.formal and (not args.report or args.preflight or args.dry_run or args.smoke or args.resume or args.mode == "serve"):
+        parser.error("正式验收要求 --report 新文件，不能仅预检、预览、冒烟、续跑或手动调试")
     if args.formal and args.mode == "affected" and not args.base:
         parser.error("正式 affected 必须提供 --base")
     if args.report and (os.path.lexists(args.report) or not args.report.parent.is_dir()):
         parser.error("报告路径应为已有目录下的新文件")
+    root = args.resume or args.checkpoint
+    if root and args.report and args.report.resolve().is_relative_to(root.resolve()):
+        parser.error("报告必须写在流量断点目录之外")
     if args.mode != "affected" and (args.base or args.dry_run):
         parser.error("--base 和 --dry-run 只适用于 affected 模式")
     return args
@@ -1035,23 +1066,27 @@ def execute(args, selection, env, report):
         if args.mode == "delivery":
             return
     if args.mode == "db-traffic":
-        if args.baseline is not None:
-            args.baseline = report["preflight"]["baseline"]["commit"]
+        report['orchestrator_count'] = len(report['orchestrator_passed'])
+        frozen = db_traffic.freeze(report['baseline'], args.smoke)
 
         def invoke(binary, environment, test):
             evidence.checkpoint(report, "traffic_run")
             entry = dict(build=binary.name, test=test)
             report.setdefault('go_runs', []).append(entry)
-            command = ['go', 'tool', 'test2json', '-t', '-p', 'relaygauge/' + TRAFFIC_PACKAGE.removeprefix('./'),
+            command = ['go', 'tool', 'test2json', '-t', '-p', TRAFFIC_GO_PACKAGE,
                        binary, '-test.v=test2json', '-test.run', f'^{test}$', '-test.timeout=12m',
                        f'-test.parallel={args.parallel}']
             with measured_stage(entry, 'go_tests'):
                 return execute_go(command, args, dict(environment, RELAYGAUGE_TEST_TIMINGS='1'), None, entry,
                                   compiled_test=test)
 
-        with database(args.mode, env, report):
-            with measured_stage(report, 'db_traffic'), child_scope(report):
-                db_traffic.run(args, env, report, invoke)
+        @contextmanager
+        def traffic_database():
+            with database(args.mode, env, report):
+                with measured_stage(report, 'db_traffic'), child_scope(report):
+                    yield
+
+        db_traffic.run(args, env, report, invoke, frozen, traffic_database())
         return
     plan = runner_preflight.scope(args.mode, selection)
     if plan["node"]:

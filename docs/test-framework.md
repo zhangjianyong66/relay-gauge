@@ -163,8 +163,8 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 
 `affected`（含预览）和 `delivery` 在选测前独立枚举 `scripts/` 下的 `test_*.py`，排除明确归类的编排器自测、清单、生命周期脚本和非交付辅助模块。将其余文件与 [`scripts/test_manifest.py`](../scripts/test_manifest.py) 的 `PYTHON_SUITES` 双向核对；未登记、删除或改名后登记失效都会列出文件并阻塞。新增专项要登记测试路径、源文件、共享夹具和间接依赖；需要 Gitleaks 的专项写入 `GITLEAKS_SUITES`，由总清单统一收录。
 
-- 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如诊断测试提供的夹具也供修复测试使用。
-- 工单检查和共享 `gh` 夹具影响工单与联合交付；扫描器、公共规则、例外清单和双钩子影响扫描、诊断与修复。无法归类的 `scripts/` 或 `.githooks/` 文件和 CI 工作流改动回退到全部专项。明确无关的辅助脚本保留语法检查及既有浏览器选测，不触发交付专项。
+- 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如钩子诊断测试提供的夹具也供修复测试和[开工预检](agents/issue-tracker.md#代理开工与交付预检)测试使用。
+- 工单检查和共享 `gh` 夹具影响工单、联合交付和开工预检；扫描器、公共规则、例外清单和双钩子影响扫描、诊断、修复和开工预检。无法归类的 `scripts/` 或 `.githooks/` 文件和 CI 工作流改动回退到全部专项。明确无关的辅助脚本保留语法检查及既有浏览器选测，不触发交付专项。
 
 Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../scripts/test_manifest.py)。浏览器选测由 [`affected_selection`](../scripts/run_tests.py) 单独判断，覆盖页面、扩展、工作台公共入口、验收脚本、首页夹具、模拟上游和线路探测等改动。`affected` 扩大到全仓范围时也追加整套 `accept`，直接运行 `full` 则不追加。路径与用例改名时同步核对两处规则和编排器回归。
 
@@ -184,6 +184,10 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
 
 `full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
+
+`Security checks` 调用 `python3 -I scripts/test_manifest.py --traffic-scope`，从 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`full` job 另跑[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
+
+`--baseline HEAD` 分别从同一提交的归档和检出目录构建，覆盖双构建路径。`check_db_traffic.py --smoke` 要求从头完成 10 个有效窗口，缺少执行、计量、业务或清理证据即失败。仅将核验通过的 Markdown 摘要写入任务汇总，不跑正式长窗或本机混合专项，不按降幅设门槛。
 
 [批量交付](issue-check.md#批量交付)与只读联合检查同属 `scripts/test_delivery_check.py` 专项，模拟回写、异常中止和续跑，不向真实工单写入。
 

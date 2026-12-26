@@ -16,7 +16,7 @@
 | 查看选测范围 | `./scripts/test.sh affected --dry-run` | 只看选择结果和原因，不启动服务或浏览器 |
 | 仅检查本轮依赖 | `./scripts/test.sh affected --preflight` | 命中浏览器时启动 Chromium 空白页后关闭；不运行测试或启动数据库 |
 | 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
-| [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic` | 双节点、模拟上游、独占测试库；默认同版交替配对，`--smoke` 只检查流程 |
+| [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic --smoke` | 工作区短窗只检查流程；另见[失败诊断与低资源复现](db-traffic.md#失败诊断与低资源复现)。去掉 `--smoke` 从冻结提交回放，支持[断点恢复与报告核验](db-traffic.md#中断恢复与核验)；正式验收须加 `--formal` 并从头执行 |
 | [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断) | `./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 5` | 单包精确名称，默认首次失败即停，`--statistics` 仅在普通失败且隔离完好时继续；不接受 `--formal` |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
@@ -71,7 +71,7 @@
 
 ## Python 交付保障专项
 
-`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、工单与联合交付专项不需要 Gitleaks。选中安全专项时，自动和独立预检都要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
+`affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、单独运行工单或联合交付专项不需要 Gitleaks。改动工单读取逻辑或共享 `gh` 夹具时还会选中开工预检，它使用临时仓库验证钩子，属于安全专项。选中安全专项时，自动和独立预检都要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
 
 给 `affected` 或 `delivery` 加 `--report <新 JSON 文件>`，从 `selection.python_tests` 查看计划，从 `stages` 按测试文件名查看 `status` 和 `duration_seconds`。专项加载时提前退出（即使退出码为 0）、无用例或有跳过也算失败。首个失败使入口非零退出；计划中没有对应阶段的专项尚未执行。
 

@@ -411,15 +411,10 @@ type codexRequestListResult struct {
 	PageSize int                     `json:"page_size"`
 }
 
-func (s *store) listCodexRequestsPage(page, pageSize, offset int, failuresOnly bool) (codexRequestListResult, error) {
+func (s *store) listCodexRequestsPage(parent context.Context, page, pageSize, offset int, failuresOnly bool) (codexRequestListResult, error) {
+	parent = dbtraffic.History.Context(parent)
 	result := codexRequestListResult{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
-	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		ctx = dbtraffic.History.Context(ctx)
-		tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
+	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
 		where := ""
 		if failuresOnly {
 			where = " WHERE r.status = 'error'"
@@ -430,10 +425,7 @@ func (s *store) listCodexRequestsPage(page, pageSize, offset int, failuresOnly b
 		query := where + codexRequestOrder + " LIMIT ? OFFSET ?"
 		items, err := queryCodexRequests(ctx, tx, query, pageSize, offset)
 		result.Requests = items
-		if err != nil {
-			return err
-		}
-		return tx.Commit()
+		return err
 	})
 	return result, err
 }

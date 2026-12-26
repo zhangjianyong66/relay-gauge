@@ -11,11 +11,11 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-import db_traffic
+import check_db_traffic
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
 from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
-                           TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW, go_packages, heavy_run)
+                           TRAFFIC_WINDOW, go_packages, heavy_run)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -361,7 +361,7 @@ def verify_mysql(report):
         verify_database_phases(report, report["mode"] == "disk")
 
 
-def verify_window(window, discarded):
+def verify_window(window):
     counters = {"SQL", "Failed", "Affected", "BatchRows", "Connect", "Prepare", "Close", "Quit", "Ping", "Turns",
                 "Sent", "Received"}
     server = {"Questions", "Received", "Sent", "Connections", "Flush", "Uptime"}
@@ -380,11 +380,6 @@ def verify_window(window, discarded):
         for row in node["Rows"] or []:
             check({key: row[key] for key in counters}, counters)
             require(all(isinstance(row[key], str) for key in ("Pool", "Business", "Kind")), "流量贡献维度无效")
-    total, missing = db_traffic.reconcile(window, False)
-    require(total == window["total"] and missing == window["gaps"] and bool(missing) == discarded,
-            "流量原始计数与窗口结论不符")
-    if discarded:
-        require(not db_traffic.validate_work(window, False), "业务失败不得丢弃重采")
 
 
 def verify_traffic(report):
@@ -394,31 +389,20 @@ def verify_traffic(report):
         require(resolve(baseline) == baseline == report["preflight"]["baseline"]["commit"], "流量基线不符")
     require(traffic["smoke"] is False and not report["shuffle"] and traffic["paired_versions"] is bool(baseline)
             and traffic["errors"] == [] and traffic["windows"], "流量计划不完整")
-    builds = traffic["builds"]
-    require(set(builds) == {"A", "B"} and all(re.fullmatch("[a-f0-9]{64}", digest) for digest in builds.values())
-            and (baseline or builds["A"] == builds["B"]), "流量构建凭证异常")
+    require(traffic["commits"] == {"A": baseline or report["commit"], "B": report["commit"]}
+            and len(traffic["batches"]) == 1, "正式回放需要当前版本的一次完整执行")
     for field in ("windows", "discarded"):
         for window in traffic[field]:
-            verify_window(window, field == "discarded")
-    actual = dict(traffic, errors=[])
-    verdict = db_traffic.evaluate(actual)
-    require(traffic["verdict"] == verdict and verdict in ("同版基线", "整体及空闲流量达标"), "流量未达标或不可判定")
-    require(all(actual[key] == traffic[key] for key in ("comparisons", "write_p95_ms")), "贡献表或配对耗时与原始窗口不符")
-    plan = [(arm, test) for arm in ("AB" if baseline else "B") for test in TRAFFIC_CALIBRATIONS]
-    discarded = list(traffic["discarded"])
-    for scenario, pair, arm in db_traffic.schedule(False):
-        for attempt in range(3):
-            plan.append((arm if baseline else "B", TRAFFIC_WINDOW))
-            if not discarded or [discarded[0][key] for key in ("scenario", "pair", "arm")] != [scenario, pair, arm]:
-                break
-            require(attempt < 2 and discarded.pop(0)["gaps"], "流量丢弃窗口异常")
-    require(not discarded and len(plan) == len(report["go_runs"]), "流量执行次数不符")
-    for entry, (arm, test) in zip(report["go_runs"], plan):
+            verify_window(window)
+    try:
+        check_db_traffic.verify_report(report)
+    except ValueError as error:
+        raise Rejected(str(error)) from None
+    require(traffic["verdict"] in ("同版基线", "整体及空闲流量达标"), "流量未达标或不可判定")
+    for entry in report["go_runs"]:
         stage, = entry["stages"]
         span(stage, "duration_seconds")
-        require(stage["name"] == "go_tests" and stage["status"] == "pass" and entry["build"] == arm
-                and entry["test"] == test, "流量实际执行不符")
-        verify_go(entry, {GO_PREFIX + test}, report)
+        verify_go(entry, {GO_PREFIX + entry["test"]}, report)
         verify_database_phases(entry)
 
 

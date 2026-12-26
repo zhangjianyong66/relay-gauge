@@ -15,6 +15,8 @@ concurrency:
 jobs:
   security:
     name: Security checks
+    outputs:
+      traffic: ${{ steps.scope.outputs.traffic }}
     if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -24,6 +26,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Select database traffic smoke coverage
+        id: scope
+        run: python3 -I scripts/test_manifest.py --traffic-scope >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Gitleaks CLI
         run: |
@@ -99,6 +105,13 @@ jobs:
 
       - name: Require real MySQL fault coverage
         run: python3 -I scripts/check_mysql_faults.py "$RUNNER_TEMP/relaygauge-full.json"
+
+      - name: Check paired database traffic smoke report
+        if: needs.security.outputs.traffic == 'true'
+        run: |
+          ./scripts/test.sh db-traffic --smoke --baseline HEAD --report "$RUNNER_TEMP/traffic.json"
+          python3 -I scripts/check_db_traffic.py --smoke "$RUNNER_TEMP/traffic.json" --markdown "$RUNNER_TEMP/traffic.md"
+          cat "$RUNNER_TEMP/traffic.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test report
         if: always()

@@ -2,6 +2,12 @@
 
 核对官方 Sub2API `v0.2.29`，提交 `b0d97176144fddc6e860a011bb43e10397650165`。此处结论限定于该版本源码。Neko 当前部署版本、用户会话权限、明细保留期和跨域站点行为尚未实际验证。
 
+## 推理响应能否校验分组倍率
+
+2026-12-25 另核对官方源码 `7c874ac`，未调用实际站点。OpenAI Responses 常规 [SSE](https://github.com/Wei-Shaw/sub2api/blob/7c874acaf2f58dda0652ede6d23d3a707f2a5554/backend/internal/service/openai_gateway_response_handling.go#L738-L813)、[JSON](https://github.com/Wei-Shaw/sub2api/blob/7c874acaf2f58dda0652ede6d23d3a707f2a5554/backend/internal/service/openai_gateway_response_handling.go#L1915-L1966) 和[默认响应头](https://github.com/Wei-Shaw/sub2api/blob/7c874acaf2f58dda0652ede6d23d3a707f2a5554/backend/internal/util/responseheaders/responseheaders.go#L16-L37)未见主动附加本站分组 ID 和倍率。[用量记录](https://github.com/Wei-Shaw/sub2api/blob/7c874acaf2f58dda0652ede6d23d3a707f2a5554/backend/internal/service/openai_gateway_usage.go#L563-L610)和推理响应是不同的数据来源。
+
+独立的 [`GET /v1/sub2api/billing`](https://github.com/Wei-Shaw/sub2api/blob/7c874acaf2f58dda0652ede6d23d3a707f2a5554/backend/internal/handler/gateway_key_billing.go#L108-L135) 返回查询时的报价，不是请求时快照。`resolved_rate_multiplier` 考虑用户专属倍率，`effective_rate_multiplier` 还乘以当时的高峰因子。[RelayGauge 分组同步](../../internal/relayprotocol/sub2api.go#L189)使用分组默认值和账号覆盖值，不能根据高峰时段有效倍率不同就认定分组基础报价已变更。
+
 ## 请求编号与逐笔记录
 
 - Gateway 中间件生成 `X-Client-Request-ID`，编号放入请求上下文并通过响应头返回。[`client_request_id.go`](https://github.com/Wei-Shaw/sub2api/blob/b0d97176144fddc6e860a011bb43e10397650165/backend/internal/server/middleware/client_request_id.go)

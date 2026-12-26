@@ -112,6 +112,13 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 			t.Fatalf("GET %s = %d %s", path, res.Code, res.Body.String())
 		}
 	}
+	for page, wantID := range map[string]string{"1": "unmatched", "2": "error"} {
+		var failures codexRequestListResult
+		get("/api/codex/requests?status=error&page_size=1&page="+page, &failures)
+		if failures.Total != 2 || len(failures.Requests) != 1 || failures.Requests[0].ID != wantID {
+			t.Fatalf("failed requests page %s = %+v", page, failures)
+		}
+	}
 	filters := url.Values{
 		"node": {"current"}, "model": {"main"}, "protocol": {"responses"},
 		"from": {start.Format(time.RFC3339)}, "to": {start.Add(10 * time.Second).Format(time.RFC3339)},
@@ -254,14 +261,14 @@ func TestCodexChannelRequestsPaginationMySQL(t *testing.T) {
 	}
 }
 
-func TestCodexChannelAPIsUseIndependentConnectionMySQL(t *testing.T) {
+func TestCodexChannelAndRequestAPIsUseIndependentConnectionMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
 	s, _ := openRelayTestStore(t)
 	h := newHandler(s, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	for _, path := range []string{"/api/codex/channel-stats", "/api/codex/channel-requests"} {
+	for _, path := range []string{"/api/codex/channel-stats", "/api/codex/channel-requests", "/api/codex/requests?page_size=10"} {
 		t.Run(path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
@@ -302,6 +309,14 @@ func TestCodexChannelReadDeadlinePreservesWorkLeaseMySQL(t *testing.T) {
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || readConnectionID == 0 || readConnectionID == workConnectionID {
 		t.Fatalf("work MySQL connection %d, read connection %d, read error %v", workConnectionID, readConnectionID, err)
+	}
+	handler := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	canceled, cancelRequest := context.WithCancel(t.Context())
+	cancelRequest()
+	request := httptest.NewRequestWithContext(canceled, http.MethodGet, "/api/codex/requests", nil)
+	if code := callWeb(handler, request, cookie).Code; code != http.StatusServiceUnavailable {
+		t.Fatalf("canceled request list read = %d", code)
 	}
 	if err := s.recordCodexRequest(responses.RequestRecord{
 		ID: "after-read-timeout", Protocol: "responses", Model: "fixture", StartedAt: time.Now().UTC(), Status: "running",

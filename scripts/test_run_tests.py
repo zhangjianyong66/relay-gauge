@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Regression tests for the test runner's affected-file and safety decisions."""
 
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from copy import deepcopy
 import errno
 import json
 import os
@@ -18,6 +19,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from check_mysql_faults import REQUIRED_SELF_TESTS
+import check_db_traffic
 from test_runner_coordination import CoordinationTests
 import run_tests
 import test_manifest
@@ -27,29 +29,493 @@ from test_mysql_repeat import RepeatScenarios, synthetic_storage
 
 
 class TrafficTests(unittest.TestCase):
-    def test_paired_verdict_rejects_incomplete_measurement_and_lost_work(self):
-        def phase(scenario, seconds, history):
-            relay, reads, subscriptions, due, watch = db_traffic.expected(scenario, seconds)
-            work = dict(History=history, Terminal=relay, TerminalErrors=0, Queued=relay, Matched=relay,
-                        Due=due, Generated=due, GenerationErrors=0, WatchMS=watch, Drained=True,
-                        BacklogBefore=0, BacklogAfter=0)
-            for name in db_traffic.OPERATIONS:
-                count = {'Workspace': reads, 'Subscriptions': subscriptions}.get(name, relay)
-                work[name] = dict(Started=count, Completed=count, Errors=0, P95MS=1 if count else 0)
-            return work
+    def test_formal_freeze_rejects_dirty_inputs_but_smoke_marks_them(self):
+        with patch('subprocess.check_output', side_effect=['1' * 40, ' M internal/example.go']):
+            with self.assertRaisesRegex(RuntimeError, '未提交'):
+                db_traffic.freeze(None, False)
+        with patch('subprocess.check_output', side_effect=['1' * 40, '?? scripts/example.py']):
+            frozen = db_traffic.freeze(None, True)
+        self.assertTrue(frozen['dirty'])
+        self.assertEqual(frozen['commits'], dict(A='1' * 40, B='1' * 40))
 
-        windows = []
-        for scenario, pair, arm in db_traffic.schedule(False):
-            warmup = phase(scenario, 120, 16000)
-            count = 100 if arm == 'A' else 5
-            lease = dict(Pool='main', Business='lease', Kind='read', SQL=1, Sent=1, Received=1)
-            node = dict(Total=dict(SQL=1, Sent=1, Received=1), Rows=[lease])
-            windows.append(dict(scenario=scenario, pair=pair, arm=arm, Seconds=300, gaps=[], Nodes=[node, node],
-                                total=dict(SQL=count, Sent=count, Received=count), Warmup=warmup,
-                                Work=phase(scenario, 300, 16000 + warmup['Terminal'])))
+    def test_checkpoint_rejects_mixed_versions_and_broken_sequences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'traffic'
+            manifest = dict(builds={'A': 'original'})
+            checkpoint = db_traffic.Checkpoint(root, manifest, False)
+            checkpoint.save(dict(window=1))
+            checkpoint.save(dict(window=2))
+            saved = db_traffic.Checkpoint(root, manifest, True)
+            self.assertEqual(list(saved.records()), [dict(window=1), dict(window=2)])
+            with self.assertRaisesRegex(RuntimeError, '不匹配'):
+                db_traffic.Checkpoint(root, dict(builds={'A': 'changed'}), True)
+            other = db_traffic.Checkpoint(Path(directory) / 'other', dict(builds={'A': 'changed'}), False)
+            other.save(dict(window=1))
+            (root / '001.json').write_bytes((other.root / '001.json').read_bytes())
+            with self.assertRaisesRegex(RuntimeError, '损坏'):
+                list(db_traffic.Checkpoint(root, manifest, True).records())
+            (root / '001.json').unlink()
+            with self.assertRaisesRegex(RuntimeError, '不连续'):
+                list(db_traffic.Checkpoint(root, manifest, True).records())
+
+    def test_checkpoint_options_are_exclusive(self):
+        for args in [['full', '--resume', 'old'], ['db-traffic', '--resume', 'old', '--checkpoint', 'new']]:
+            with self.assertRaises(SystemExit):
+                run_tests.parse_args(args)
+
+    def test_report_must_stay_outside_checkpoint_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'traffic'
+            root.mkdir()
+            (root / 'manifest.json').write_text('{}')
+            nested = root / 'nested'
+            nested.mkdir()
+            alias = Path(directory) / 'alias'
+            alias.symlink_to(root, target_is_directory=True)
+            fresh = Path(directory) / 'fresh'
+            for option, checkpoint, report in [('--checkpoint', fresh, fresh),
+                                               ('--resume', root, root / 'resume.json'),
+                                               ('--resume', root, alias / 'nested' / 'report.json'),
+                                               ('--resume', alias, nested / '..' / 'report.json')]:
+                with self.subTest(option=option, report=report):
+                    with self.assertRaises(SystemExit) as failure:
+                        run_tests.parse_args(['db-traffic', option, str(checkpoint), '--report', str(report)])
+                    self.assertEqual(failure.exception.code, 2)
+            sibling = root.with_suffix('.json')
+            args = run_tests.parse_args(['db-traffic', '--resume', str(alias), '--report', str(sibling)])
+            self.assertEqual(args.report, sibling)
+            with self.assertRaises(SystemExit):
+                run_tests.parse_args(['db-traffic', '--formal', '--resume', str(root), '--report', str(sibling)])
+
+    @staticmethod
+    def phase(scenario, seconds, history):
+        relay, reads, subscriptions, due, watch = db_traffic.expected(scenario, seconds)
+        work = dict(History=history, Terminal=relay, TerminalErrors=0, Queued=relay, Matched=relay,
+                    Due=due, Generated=due, GenerationErrors=0, WatchMS=watch, Drained=True,
+                    BacklogBefore=0, BacklogAtStop=0, BacklogAfter=0, DrainMS=0)
+        for name in db_traffic.OPERATIONS:
+            count = {'Workspace': reads, 'Subscriptions': subscriptions}.get(name, relay)
+            work[name] = dict(Started=count, Completed=count, Errors=0, P95MS=1 if count else 0)
+        return work
+
+    def sample_report(self, smoke=True):
+        stages = [dict(name=name, status='pass') for name in ('orchestrator', 'orchestrator_tests', 'db_traffic',
+                                                              'mysql_lifecycle', 'mysql_startup', 'mysql_cleanup')]
+        traffic = dict(smoke=smoke, dirty=False, paired_versions=not smoke, parameters=db_traffic.parameters(smoke, 8),
+                       batches=[dict(status='pass', attempts=10 if smoke else 50, cleanup='pass')],
+                       storage='tmpfs', interpolate=False, restored_attempts=0, errors=[], discarded=[], windows=[],
+                       runner='a' * 64, builds=dict.fromkeys('AB', 'c' * 64), fixtures=dict.fromkeys('AB', 'd' * 64),
+                       commits=dict.fromkeys('AB', 'b' * 40))
+        before = dict(Questions=0, Sent=0, Received=0, Connections=0, Flush=0, Uptime=0)
+        counts = dict(SQL=1, Sent=1, Received=1, Connect=1, Quit=0, Failed=0, Affected=0, BatchRows=0,
+                      Prepare=0, Close=0, Ping=0, Turns=1)
+        if not smoke:
+            traffic['commits']['A'] = '1' * 40
+            traffic['builds']['A'] = '2' * 64
+        warmup_seconds, duration = db_traffic.durations(smoke)
+        for scenario, pair, arm in db_traffic.schedule(smoke):
+            warmup = self.phase(scenario, warmup_seconds, 16000)
+            factor = 100 if not smoke and arm == 'A' else 1
+            counts.update(SQL=factor, Received=factor, Sent=factor, Connect=factor)
+            nodes = [dict(Total=counts.copy(), Rows=[dict(counts, Pool='main', Business='lease', Kind='read')])
+                     for index in range(2)]
+            if scenario in ('workspace', 'mixed'):
+                for node in nodes[:1] if smoke else nodes:
+                    node['Rows'].append(dict(counts, Pool='ranking', Business='ranking', Kind='read'))
+                    node['Total'] = {key: value * 2 for key, value in counts.items()}
+            size = sum(len(node['Rows']) for node in nodes) * factor
+            raw = dict(Seconds=duration, Before=before.copy(), After=dict(before, Questions=size, Sent=size,
+                       Received=size, Connections=size), Nodes=nodes, Checks=dict.fromkeys(counts, 0),
+                       Warmup=warmup, Work=self.phase(scenario, duration, 16000 + warmup['Terminal']))
+            traffic['windows'].append(db_traffic.measure(raw, scenario, pair, arm, smoke))
+        traffic['verdict'] = db_traffic.evaluate(traffic)
+        tests = [(arm, name) for arm in ('B' if smoke else 'AB') for name in test_manifest.TRAFFIC_CALIBRATIONS]
+        tests.extend(('B' if smoke else window['arm'], test_manifest.TRAFFIC_WINDOW) for window in traffic['windows'])
+        runs = [dict(build=arm, test=name, phases=dict(create_database=1, drop_database=1, drop_user=1),
+                     stages=[dict(name='go_tests', status='pass')],
+                     tests={test_manifest.TRAFFIC_GO_PACKAGE + '/' + name: dict(status='pass')}) for arm, name in tests]
+        for run, window in zip(runs[-len(traffic['windows']):], traffic['windows']):
+            run['window'] = db_traffic.evidence(window, 1)
+        passed = sorted(REQUIRED_SELF_TESTS) + unittest.TestLoader().getTestCaseNames(TrafficTests)
+        return dict(mode='db-traffic', status='pass', cleanup='pass', mysql_storage='tmpfs', parallel=8,
+                    orchestrator_passed=passed, orchestrator_count=len(passed),
+                    stages=stages, traffic=traffic, go_runs=runs)
+
+    def test_report_requires_consistent_stages_and_self_tests(self):
+        report = self.sample_report()
+        passed = report['orchestrator_passed']
+        stages = report['stages']
+        for changes in [dict(orchestrator_passed=[], orchestrator_count=0), dict(orchestrator_count=1),
+                        dict(orchestrator_passed=passed[:-1] + [passed[0]]),
+                        dict(orchestrator_passed=sorted(REQUIRED_SELF_TESTS), orchestrator_count=len(REQUIRED_SELF_TESTS)),
+                        dict(stages=stages + [dict(name='other', status='fail')]), dict(stages=stages + stages[:1]),
+                        dict(stages=stages[1:])]:
+            with self.subTest(keys=list(changes)), patch.dict(report, changes), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+
+    def test_smoke_evidence_requires_actual_runs_cleanup_and_recomputed_totals(self):
+        report = self.sample_report()
+        traffic = report['traffic']
+        check_db_traffic.verify_report(report, True)
+        self.assertIn('短窗诊断：不可判定', '\n'.join(check_db_traffic.markdown(traffic)))
+        for target, changes in [(report, dict(cleanup='fail')), (report, dict(go_runs=report['go_runs'][1:])),
+                                (report['go_runs'][0], dict(stages=[])), (traffic, dict(discarded=[None])),
+                                (report['go_runs'][0], dict(phases=dict(create_database=1, drop_database=None))),
+                                (traffic, dict(restored_attempts=1)), (traffic, dict(verdict='达标')),
+                                (traffic, dict(windows=traffic['windows'][:-1])),
+                                (traffic['windows'][0]['After'], dict(Sent=10)),
+                                (traffic['comparisons']['overall']['B'], dict(bytes=0))]:
+            with self.subTest(keys=list(changes)), patch.dict(target, changes), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report, True)
+
+    def replay(self, directory, samples, resume=False, cleanup_error=False, smoke=True, interrupted_exit=None,
+               mixed_only=False):
+        source = self.sample_report(smoke)
+        mode = ['--smoke'] if smoke else ['--baseline', 'HEAD']
+        options = ['--mixed-only'] if mixed_only else ['--resume' if resume else '--checkpoint',
+                                                       str(Path(directory) / 'traffic')]
+        args = run_tests.parse_args(['db-traffic', *mode, *options])
+        report = dict(mode=args.mode, parallel=args.parallel, status='pass', baseline=args.baseline)
+        samples = iter(samples)
+
+        @contextmanager
+        def mysql(env, disk):
+            env['RELAYGAUGE_TEST_MYSQL_STORAGE'] = 'tmpfs'
+            yield None, None
+            if cleanup_error:
+                raise RuntimeError('清理失败')
+
+        def events(test, process):
+            def event(action, output=''):
+                return json.dumps(dict(Package=test_manifest.TRAFFIC_GO_PACKAGE, Test=test, Action=action, Output=output))
+
+            yield event('output', 'test_phase create_database 1000\n')
+            if test == test_manifest.TRAFFIC_WINDOW:
+                window = next(samples)
+                if isinstance(window, KeyboardInterrupt):
+                    process.poll = lambda: interrupted_exit
+                if isinstance(window, BaseException):
+                    raise window
+                yield event('output', 'DB_TRAFFIC ' + json.dumps(window) + '\n')
+            yield event('output', 'test_phase drop_database 1000\n')
+            yield event('output', 'test_phase drop_user 1000\n')
+            yield event('pass')
+
+        def launch(command, **options):
+            test = command[command.index('-test.run') + 1].strip('^$')
+            process = SimpleNamespace(pid=12345, returncode=0, wait=lambda: 0, poll=lambda: 0,
+                                      communicate=lambda timeout: ('', None))
+            process.stdout = events(test, process)
+            return process
+
+        frozen = {key: source['traffic'][key] for key in ('dirty', 'commits', 'runner', 'builds', 'fixtures')}
+        binaries = {'A': Path('B' if smoke else 'A'), 'B': Path('B')}
+        with (redirect_stdout(None), patch.object(run_tests, 'temporary_mysql', mysql),
+              patch.object(run_tests, 'snapshot', return_value=()), patch.object(run_tests, 'create_table_seconds', return_value=0),
+              patch.object(subprocess, 'Popen', launch), patch.object(os, 'killpg'),
+              patch.object(run_tests.evidence, 'checkpoint'),
+              patch.object(run_tests, 'run_framework_tests', return_value=source['orchestrator_passed']),
+              patch.object(db_traffic, 'freeze', return_value=frozen),
+              patch.object(db_traffic, 'build', return_value=binaries)):
+            with run_tests.measured_stage(report, 'orchestrator'):
+                run_tests.execute(args, None, {}, report)
+        return report
+
+    def test_mixed_only_uses_original_windows_without_certifying_a_smoke_run(self):
+        windows = self.sample_report()['traffic']['windows'][-4:]
+        retry = dict(windows[0], After=dict(windows[0]['After'], Sent=122))
+        with tempfile.TemporaryDirectory() as directory, patch.object(os, 'sched_getaffinity', return_value={1}, create=True):
+            report = self.replay(directory, [retry, *windows], mixed_only=True)
+            traffic = report['traffic']
+            self.assertIs(traffic['mixed_only'], True)
+            self.assertEqual(traffic['available_cpus'], 1)
+            self.assertEqual(traffic['parameters']['plan'], [['mixed', 1, 'A'], ['mixed', 1, 'B'],
+                                                            ['mixed', 2, 'B'], ['mixed', 2, 'A']])
+            self.assertEqual(traffic['windows'], windows)
+            self.assertEqual(len(traffic['discarded']), 1)
+            self.assertEqual(traffic['verdict'], '不可判定')
+            self.assertNotIn('comparisons', traffic)
+            self.assertEqual([run['test'] for run in report['go_runs']],
+                             [*test_manifest.TRAFFIC_CALIBRATIONS, *[test_manifest.TRAFFIC_WINDOW] * 5])
+            for smoke in (False, True):
+                with self.assertRaises(ValueError):
+                    check_db_traffic.verify_report(report, smoke)
+            with self.assertRaisesRegex(RuntimeError, '业务失败'):
+                self.replay(directory, [dict(retry, Seconds=6.000001)], mixed_only=True)
+            with self.assertRaisesRegex(RuntimeError, '计量缺口'):
+                self.replay(directory, [retry] * 3, mixed_only=True)
+
+    def test_mixed_only_requires_standalone_smoke(self):
+        for options in (['full'], ['db-traffic'], ['db-traffic', '--smoke', '--baseline', 'HEAD'],
+                        ['db-traffic', '--smoke', '--checkpoint', 'new'], ['db-traffic', '--smoke', '--resume', 'old']):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                run_tests.parse_args([*options, '--mixed-only'])
+
+    def test_resume_cannot_replace_interrupted_business_result(self):
+        windows = self.sample_report(False)['traffic']['windows']
+        failed = dict(windows[30], Work=dict(windows[30]['Work'], Drained=False))
+        decode = json.loads
+
+        def interrupt_result(payload, *args, **kwargs):
+            result = decode(payload, *args, **kwargs)
+            if result == failed:
+                raise KeyboardInterrupt
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(json, 'loads', interrupt_result), self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [*windows[:30], failed], smoke=False)
+            with self.assertRaisesRegex(RuntimeError, '批次'):
+                self.replay(directory, windows[30:], resume=True, smoke=False)
+
+    def test_resume_cannot_erase_failed_go_window(self):
+        windows = self.sample_report()['traffic']['windows']
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, 'Go'):
+                self.replay(directory, [*windows[:7], RuntimeError('Go 失败')])
+            with self.assertRaisesRegex(RuntimeError, '批次'):
+                self.replay(directory, windows[7:], resume=True)
+
+    def test_resume_rejects_interruption_after_go_exit(self):
+        windows = self.sample_report()['traffic']['windows']
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [KeyboardInterrupt()], interrupted_exit=1)
+            with self.assertRaisesRegex(RuntimeError, '批次'):
+                self.replay(directory, windows, resume=True)
+
+    def test_failed_work_stops_even_when_measurement_is_incomplete(self):
+        window = self.sample_report()['traffic']['windows'][0]
+        window['Work']['Drained'] = False
+        for gap in (False, True):
+            if gap:
+                window['After']['Sent'] += 1
+            with self.subTest(gap=gap), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(RuntimeError, '业务失败'):
+                    self.replay(directory, [window])
+                with self.assertRaisesRegex(RuntimeError, '批次'):
+                    self.replay(directory, [], resume=True)
+
+    def test_incomplete_metering_requires_new_sample(self):
+        windows = self.sample_report()['traffic']['windows']
+        for field in ('Total', 'Rows', 'Checks', 'Before', 'After'):
+            for value in (None, -1, False):
+                invalid = deepcopy(windows[0])
+                node = invalid['Nodes'][0]
+                counter = {'Total': node['Total'], 'Rows': node['Rows'][0]}.get(field, invalid.get(field))
+                key = 'Flush' if field in ('Before', 'After') else 'Failed'
+                if value is None:
+                    del counter[key]
+                else:
+                    counter[key] = value
+                with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as directory:
+                    report = self.replay(directory, [invalid, *windows])
+                    self.assertEqual(len(report['traffic']['discarded']), 1)
+                    check_db_traffic.verify_report(report)
+        invalid = deepcopy(windows[0])
+        del invalid['Nodes'][0]['Total']['SQL']
+        invalid['After']['Questions'] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.replay(directory, [invalid, *windows])
+            self.assertEqual(report['traffic']['discarded'][0]['total']['SQL'], 2)
+            check_db_traffic.verify_report(report)
+
+    def test_batch_counts_require_integers_in_checkpoints_and_reports(self):
+        report = self.sample_report()
+        traffic = report['traffic']
+        traffic['restored_attempts'] = 1
+        for count in (True, 1.0):
+            batch = dict(status='interrupted', attempts=count, cleanup='pass')
+            with self.subTest(source='report', count=count), patch.dict(traffic, batches=[batch, *traffic['batches']]):
+                with self.assertRaises(ValueError):
+                    check_db_traffic.verify_report(report)
+            with self.subTest(source='checkpoint', count=count), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / 'traffic'
+                checkpoint = db_traffic.Checkpoint(root, {}, False)
+                checkpoint.begin([])
+                checkpoint.save(dict(window=traffic['windows'][0], run=report['go_runs'][-10]))
+                checkpoint.save(dict(end=batch))
+                with self.assertRaisesRegex(RuntimeError, '批次'):
+                    db_traffic.Checkpoint(root, {}, True).begin([])
+
+    def test_resume_requires_confirmed_cleanup_for_every_batch(self):
+        windows = self.sample_report()['traffic']['windows']
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, '清理失败'):
+                self.replay(directory, [*windows[:2], KeyboardInterrupt()], cleanup_error=True)
+            original = list(Path(directory, 'traffic').iterdir())
+            with self.assertRaisesRegex(RuntimeError, '清理'):
+                self.replay(directory, windows[2:], resume=True)
+            self.assertCountEqual(original, Path(directory, 'traffic').iterdir())
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [*windows[:2], KeyboardInterrupt()])
+            report = self.replay(directory, windows[2:], resume=True)
+            batches = report['traffic']['batches']
+            for changes in [dict(cleanup='unverified'), dict(cleanup='fail'), dict(status='fail'), dict(attempts=1)]:
+                with patch.dict(batches[0], changes), self.assertRaises(ValueError):
+                    check_db_traffic.verify_report(report)
+            batches.pop(0)
+            with self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+
+    def test_resume_replays_saved_attempts_and_only_collects_missing_windows(self):
+        windows = self.sample_report()['traffic']['windows']
+        retry = db_traffic.measure(dict(windows[0], After=dict(windows[0]['After'], Sent=3)), 'idle', 1, 'A', True)
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(None):
+            with self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [retry, *windows[:2], KeyboardInterrupt()])
+            report = self.replay(directory, windows[2:], resume=True)
+            check_db_traffic.verify_report(report)
+            self.assertEqual(report['traffic']['restored_attempts'], 3)
+            self.assertEqual(report['traffic']['discarded'], [retry])
+
+    def test_resumed_summary_counts_attempts_not_just_valid_windows(self):
+        windows = self.sample_report()['traffic']['windows']
+        retry = dict(windows[3], After=dict(windows[3]['After'], Sent=122))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [*windows[:3], retry, *windows[3:5], KeyboardInterrupt()])
+            report = self.replay(directory, windows[5:], resume=True)
+            path = Path(directory) / 'report.json'
+            path.write_text(json.dumps(report))
+            summary = path.with_suffix('.md')
+            output = subprocess.check_output([sys.executable, '-I', check_db_traffic.__file__, path,
+                                              '--markdown', summary], text=True)
+            for text in (output, summary.read_text()):
+                self.assertIn('有效窗 10，废弃尝试 1，累计尝试 11，恢复尝试 6，本批新增 5', text)
+
+    def test_diagnosis_explains_failed_attempt_without_certifying_it(self):
+        report = self.sample_report()
+        traffic = report['traffic']
+        failed = traffic['windows'][-1]
+        retry = deepcopy(failed)
+        retry['Checks']['Received'] = 4
+        retry['After']['Sent'] += 123
+        retry['gaps'] = ['Sent']
+        failed['Seconds'] = 7.985128
+        failed['Work'].update(DrainMS=6950, BacklogAtStop=3)
+        failed['Work']['RouteWrite']['P95MS'] = 24.5
+        traffic.update(discarded=[retry], errors=['private-detail'], verdict='private-verdict')
+        report['status'] = 'fail'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'failed.json'
+            path.write_text(json.dumps(report))
+            command = [sys.executable, '-I', check_db_traffic.__file__, path]
+            result = subprocess.run([*command, '--diagnose'], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            for value in ('仅诊断', '废弃 mixed.2.A #1', 'Sent=+119', '记录 mixed.2.A #2', 'duration',
+                          '7.985128s', '排空 6950ms', '积压 3→0', '中转/终态/入队/匹配 2/2/2/2',
+                          '写入P95(ms) 1/24.5/1'):
+                self.assertIn(value, result.stdout)
+            self.assertNotIn('private-', result.stdout + result.stderr)
+            self.assertNotIn('回放证据完整', result.stdout)
+            summary = path.with_suffix('.md')
+            for options in (['--markdown', summary], ['--diagnose', '--markdown', summary], ['--diagnose', '--smoke']):
+                rejected = subprocess.run([*command, *options], capture_output=True)
+                self.assertEqual(rejected.returncode, 2 if '--diagnose' in options else 1)
+                self.assertFalse(summary.exists())
+
+    def test_diagnosis_keeps_calibration_failure_distinct_from_sampling(self):
+        report = self.sample_report()
+        report.update(status='fail', go_runs=report['go_runs'][:1])
+        report['traffic'].update(windows=[], errors=['private-detail'])
+        del report['traffic']['restored_attempts']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'failed.json'
+            path.write_text(json.dumps(report))
+            result = subprocess.run([sys.executable, '-I', check_db_traffic.__file__, path, '--diagnose'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('最后执行：校准', result.stdout)
+            self.assertIn('无窗口记录', result.stdout)
+            self.assertNotIn('排空', result.stdout)
+            self.assertNotIn('private-', result.stdout + result.stderr)
+
+    def test_business_failure_cannot_be_discarded_as_gap(self):
+        report = self.sample_report()
+        traffic = report['traffic']
+        first = traffic['windows'][0]
+        retry = db_traffic.measure(dict(first, After=dict(first['After'], Sent=3)), 'idle', 1, 'A', True)
+        traffic['discarded'].append(retry)
+        traffic['batches'][0]['attempts'] += 1
+        runs = report['go_runs']
+        runs[-10]['window'] = db_traffic.evidence(first, 2)
+        runs.insert(-10, dict(runs[-10], window=db_traffic.evidence(retry, 1)))
+        check_db_traffic.verify_report(report, True)
+        retry['Work'] = dict(retry['Work'], Drained=False)
+        with self.assertRaisesRegex(ValueError, '补采'):
+            check_db_traffic.verify_report(report, True)
+
+    def test_invalid_work_types_rejected_even_in_discarded_attempts(self):
+        windows = self.sample_report()['traffic']['windows']
+        retry = dict(windows[0], After=dict(windows[0]['After'], Sent=3))
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.replay(directory, [retry, *windows])
+        for window, run in [(report['traffic']['discarded'][0], report['go_runs'][-11]),
+                            (report['traffic']['windows'][-1], report['go_runs'][-1])]:
+            for key, value in [('Drained', 'false'), ('TerminalErrors', False), ('GenerationErrors', 0.0),
+                               ('Due', bool(window['Work']['Due'])), ('DrainMS', -1), ('Errors', None), ('P95MS', True)]:
+                work = window['Work']
+                target = work['Relay'] if key in work['Relay'] else work
+                with self.subTest(key=key), patch.dict(target, {key: value}):
+                    with patch.dict(run, window=db_traffic.evidence(window, 1)), self.assertRaises(ValueError):
+                        check_db_traffic.verify_report(report)
+
+    def test_same_commit_or_build_is_only_a_baseline(self):
+        report = self.sample_report(False)
+        traffic = report['traffic']
+        check_db_traffic.verify_report(report)
+        for key in ('commits', 'builds'):
+            with patch.dict(traffic[key], A=traffic[key]['B']):
+                with self.assertRaises(ValueError):
+                    check_db_traffic.verify_report(report)
+                self.assertEqual(db_traffic.evaluate(traffic), '同版基线')
+                with patch.dict(traffic, verdict='同版基线'):
+                    check_db_traffic.verify_report(report)
+
+    def test_go_evidence_belongs_to_the_exact_attempt(self):
+        windows = self.sample_report()['traffic']['windows']
+        retry = dict(windows[0], After=dict(windows[0]['After'], Sent=3))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(KeyboardInterrupt):
+                self.replay(directory, [retry, windows[0], KeyboardInterrupt()])
+            report = self.replay(directory, windows[1:], resume=True)
+        check_db_traffic.verify_report(report)
+        runs = report['go_runs']
+        for destination, source in [(-4, -10), (-11, -10), (-10, -11), (-2, -3)]:
+            with self.subTest(slot=destination), patch.dict(runs[destination], runs[source]), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+        for changes in [dict(pair=True), dict(attempt=True)]:
+            with patch.dict(runs[-11]['window'], changes), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+        with patch.dict(report['traffic']['windows'][0]['Work'], DrainMS=5), self.assertRaises(ValueError):
+            check_db_traffic.verify_report(report)
+
+    def test_pool_coverage_matches_work_assigned_to_each_node(self):
+        for smoke, scenario, index, pool in [(True, 'idle', 1, 'main'), (True, 'workspace', 0, 'ranking'),
+                                            (False, 'mixed', 1, 'ranking'), (False, 'relay', 0, 'main')]:
+            report = self.sample_report(smoke)
+            traffic = report['traffic']
+            check_db_traffic.verify_report(report)
+            windows = traffic['windows']
+            position = next(offset for offset, item in enumerate(windows) if item['scenario'] == scenario)
+            window = windows[position]
+            rows = window['Nodes'][index]['Rows']
+            row = next(item for item in rows if item['Pool'] == pool)
+            row['Pool'] = 'ranking' if pool == 'main' else 'main'
+            report['go_runs'][position - len(windows)]['window'] = db_traffic.evidence(window, 1)
+            traffic['verdict'] = db_traffic.evaluate(traffic)
+            with self.subTest(scenario=scenario), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+
+    def test_paired_verdict_rejects_incomplete_measurement_and_lost_work(self):
+        traffic = self.sample_report(False)['traffic']
+        windows = traffic['windows']
 
         def verdict():
-            return db_traffic.evaluate(dict(windows=windows, smoke=False, paired_versions=True, errors=[]))
+            return db_traffic.evaluate(dict(traffic, errors=[]))
 
         self.assertEqual(verdict(), '整体及空闲流量达标')
         candidate = next(window for window in windows if window['arm'] == 'B' and window['scenario'] == 'mixed')
@@ -80,7 +546,7 @@ class TrafficTests(unittest.TestCase):
         operations = dict(Started=1, Completed=1, Errors=0, P95MS=1)
         work = {key: operations for key in db_traffic.OPERATIONS}
         work.update(Terminal=1, TerminalErrors=0, GenerationErrors=0, Generated=1, Due=1,
-                    Drained=True, BacklogBefore=0, BacklogAfter=0)
+                    Drained=True, BacklogBefore=0, BacklogAfter=0, BacklogAtStop=0, DrainMS=0)
         self.assertFalse(db_traffic.failures(work))
         for key, value in [('Terminal', 0), ('BacklogAfter', 1), ('Drained', False), ('Generated', 0),
                            ('Workspace', dict(operations, Errors=1))]:
@@ -636,9 +1102,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py"}
+    preflight = "scripts/test_preflight_check.py"
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", preflight}
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
-                "scripts/test_security_hooks_repair.py"}
+                "scripts/test_security_hooks_repair.py", preflight}
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -656,7 +1123,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         scripts = self.repo / "scripts"
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
-                     "db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
+                     "db_traffic.py", "check_db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
                      "runner_preflight.py", "runner_evidence.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
@@ -698,6 +1165,7 @@ class Example(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_formal_requires_explicit_clean_revision_and_new_report(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         (self.repo / "scripts/issue_check.py").write_text("pass\n")
         commit = self.commit()
@@ -724,6 +1192,7 @@ class Example(unittest.TestCase):
             self.assertNotEqual(self.command("affected", "--formal", *flags, "--report", target).returncode, 0)
 
     def test_git_checks_stop_formal_execution_between_suites(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         suite = self.repo / "scripts/test_delivery_check.py"
         with suite.open("a") as stream:
@@ -759,6 +1228,7 @@ class Example(unittest.TestCase):
         return result.stdout
 
     def test_verification_binds_original_commit_base_and_conditions(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         (self.repo / "scripts/issue_check.py").write_text("pass\n")
         commit = self.commit()
@@ -776,6 +1246,7 @@ class Example(unittest.TestCase):
         self.verify(dict(report, formal=False), commit, code=1)
 
     def test_formal_replays_selection_and_requires_completed_stages(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         (self.repo / "README.md").touch()
         self.commit()
@@ -1069,9 +1540,13 @@ printf'''))
     def test_traffic_rebuilds_raw_windows_and_contributions(self):
         report = self.mysql_report()
         del report["preflight"]["node"]
-        traffic = dict(smoke=False, windows=[], errors=[], discarded=[], paired_versions=False,
-                       builds=dict(A="a" * 64, B="a" * 64), verdict="同版基线")
-        report.update(mode="db-traffic", go_runs=[], traffic=traffic)
+        sample = TrafficTests().sample_report(False)
+        traffic = sample["traffic"]
+        traffic.update(paired_versions=False, builds=dict.fromkeys("AB", "a" * 64),
+                       commits=dict.fromkeys("AB", report["commit"]), parameters=db_traffic.parameters(False, report["parallel"]),
+                       storage=report["mysql_storage"])
+        report.update(mode="db-traffic", go_runs=[], traffic=traffic, orchestrator_passed=sample["orchestrator_passed"],
+                      orchestrator_count=sample["orchestrator_count"])
         self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "db_traffic", "mysql_cleanup"])
 
         def run(name):
@@ -1084,32 +1559,22 @@ printf'''))
 
         for name in test_manifest.TRAFFIC_CALIBRATIONS:
             run(name)
-        for scenario, pair, arm in db_traffic.schedule(False):
+        for window in traffic["windows"]:
             run(test_manifest.TRAFFIC_WINDOW)
-            counts = dict(SQL=2, Quit=1, Connect=1, Sent=10, Received=20, Failed=0, Affected=0,
-                          BatchRows=0, Prepare=0, Close=0, Ping=0, Turns=0)
-            node = dict(Total=counts, Rows=[dict(counts, Pool="main", Business="lease", Kind="read")])
-            window = dict(scenario=scenario, pair=pair, arm=arm, Start="2026-01-01T00:00:00Z", Seconds=300,
-                          Before=dict(Questions=1, Received=2, Sent=3, Connections=1, Flush=0, Uptime=10),
-                          After=dict(Questions=10, Received=32, Sent=63, Connections=4, Flush=0, Uptime=310),
-                          Nodes=[node, node], Checks=counts, gaps=[], total={key: value * 2 for key, value in counts.items()})
-            history = 16000
-            for phase, seconds in (("Warmup", 120), ("Work", 300)):
-                relay, reads, subscriptions, due, watch = db_traffic.expected(scenario, seconds)
-                work = dict(History=history, Terminal=relay, TerminalErrors=0, Queued=relay, Matched=relay,
-                            Due=due, Generated=due, GenerationErrors=0, WatchMS=watch, Drained=True,
-                            BacklogBefore=0, BacklogAfter=0)
-                for operation in db_traffic.OPERATIONS:
-                    count = {"Workspace": reads, "Subscriptions": subscriptions}.get(operation, relay)
-                    work[operation] = dict(Started=count, Completed=count, Errors=0, P95MS=1 if count else 0)
-                window[phase] = work
-                history += relay
-            traffic["windows"].append(window)
-        self.assertEqual(db_traffic.evaluate(traffic), "同版基线")
+            window["Start"] = "2026-01-01T00:00:00Z"
+            report["go_runs"][-1]["window"] = db_traffic.evidence(window, 1)
+        traffic["verdict"] = db_traffic.evaluate(traffic)
+        self.assertEqual(traffic["verdict"], "同版基线")
         self.verify(report, "HEAD")
+        with patch.dict(traffic, commits=dict.fromkeys("AB", "0" * 40)):
+            self.verify(report, "HEAD", code=1)
+        with patch.dict(traffic, batches=[dict(attempts=0, cleanup="pass", status="interrupted"), *traffic["batches"]]):
+            self.verify(report, "HEAD", code=1)
+        with patch.dict(report["go_runs"][-1]["window"], attempt=2):
+            self.verify(report, "HEAD", code=1)
         window = traffic["windows"][0]
         for key, value in (("Seconds", 1), ("Nodes", []), ("After", dict(window["After"], Questions=11)),
-                           ("Checks", dict(counts, SQL=1)), ("total", dict(window["total"], Sent=30))):
+                           ("Checks", dict(window["Checks"], SQL=1)), ("total", dict(window["total"], Sent=30))):
             with self.subTest(key=key), patch.dict(window, {key: value}):
                 self.verify(report, "HEAD", code=1)
         with patch.dict(window["Nodes"][0]["Rows"][0], Received=2):
@@ -1121,9 +1586,16 @@ printf'''))
                 del window[key]
                 self.verify(report, "HEAD", code=2)
         run(test_manifest.TRAFFIC_WINDOW)
+        runs = report["go_runs"]
+        index = len(test_manifest.TRAFFIC_CALIBRATIONS)
+        runs.insert(index, runs.pop())
+        runs[index + 1]["window"] = db_traffic.evidence(window, 2)
+        traffic["batches"][0]["attempts"] += 1
         traffic["discarded"] = [dict(window, gaps=["Questions"])]
+        runs[index]["window"] = db_traffic.evidence(traffic["discarded"][0], 1)
         self.verify(report, "HEAD", code=1)
         traffic["discarded"][0]["After"] = dict(window["After"], Questions=11)
+        runs[index]["window"] = db_traffic.evidence(traffic["discarded"][0], 1)
         self.verify(report, "HEAD")
 
     def test_formal_git_states_and_development_warning(self):
@@ -1180,7 +1652,24 @@ printf'''))
         sample = self.github | self.security
         self.assertCountEqual([suite for suite in plan["python_tests"] if suite in sample], expected)
 
-    def test_shared_github_changes_explain_both_suites_once(self):
+    def test_preflight_requires_its_own_source_and_hook_fixture(self):
+        for source in ("scripts/preflight_check.py", self.preflight, "scripts/test_security_hooks.py",
+                       "scripts/commit_preflight.py", "scripts/security_hooks.py"):
+            with self.subTest(source=source):
+                path = self.repo / source
+                original = path.read_bytes() if path.exists() else None
+                path.write_text("pass\n")
+                expected = {self.preflight} if source in (self.preflight, "scripts/preflight_check.py") else (
+                    self.security - {"scripts/test_check_sensitive.py"})
+                plan = self.preview()
+                self.assert_sample_selection(plan, expected)
+                self.assertTrue(any(source in reason and self.preflight in reason for reason in plan["reasons"]))
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+
+    def test_shared_github_changes_explain_all_suites_once(self):
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
@@ -1289,7 +1778,7 @@ class Extra(unittest.TestCase):
             self.assertEqual(result.stdout.splitlines().count(f"executed {extra}"), 1)
         shutil.copy2("scripts/test_run_tests.py", self.repo / "scripts/test_run_tests.py")
         check = subprocess.run([sys.executable, "scripts/test_run_tests.py",
-                                "DeliverySelectionTests.test_shared_github_changes_explain_both_suites_once"],
+                                "DeliverySelectionTests.test_shared_github_changes_explain_all_suites_once"],
                                cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=20)
         self.assertEqual(check.returncode, 0, check.stderr)
 
@@ -1652,7 +2141,7 @@ class sync_playwright:
         self.assertEqual(self.preview()["python_tests"], [])
         result = self.command("affected", "--base", self.base)
         self.assertEqual(result.returncode, 0, result.stdout)
-        for name, full in (("release_guard.sh", False), ("test_manifest.py", True),
+        for name, full in (("release_guard.sh", False), ("test_manifest.py", True), ("check_db_traffic.py", True),
                            ("run_tests.py", True), ("test_mysql_lifecycle.py", True)):
             path = self.repo / "scripts" / name
             with self.subTest(name=name):
@@ -1748,6 +2237,53 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(self.select('scripts/db_traffic.py')['full'])
         self.assertEqual(test_manifest.OPTIONAL_TESTS[test_manifest.TRAFFIC_WINDOW], 'benchmark')
         self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))
+
+    def test_traffic_scope_covers_cumulative_changes_and_comparison_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(PATH=os.environ['PATH'], HOME=directory, GIT_CONFIG_NOSYSTEM='1')
+
+            def command(*args):
+                return subprocess.check_output(args, cwd=root, env=env, text=True, stderr=subprocess.PIPE).strip()
+
+            def git(*args):
+                return command('git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', *args)
+
+            def scope(expected):
+                result = command(sys.executable, '-I', test_manifest.__file__, '--traffic-scope')
+                self.assertEqual(result, 'traffic=' + expected)
+
+            git('init', '-q')
+            git('commit', '-qm', 'base', '--allow-empty')
+            scope('true')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            (root / 'README.md').touch()
+            git('add', '.')
+            git('commit', '-qm', 'docs')
+            scope('false')
+            (root / 'scripts').mkdir()
+            (root / 'scripts/check_db_traffic.py').touch()
+            git('add', '.')
+            git('commit', '-qm', 'checker')
+            scope('true')
+            (root / 'README.md').write_text('docs')
+            git('commit', '-qam', 'later docs')
+            scope('true')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            (root / 'internal/dbtraffic').mkdir(parents=True)
+            (root / 'internal/dbtraffic/meter.go').touch()
+            git('add', '.')
+            git('commit', '-qm', 'meter')
+            scope('true')
+            package = root / 'internal/relaygauge'
+            package.mkdir()
+            for name in ('store.go', 'http.go', 'codex_billing.go'):
+                with self.subTest(path=name):
+                    git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+                    (package / name).touch()
+                    git('add', '.')
+                    git('commit', '-qm', name)
+                    scope('true')
 
     def test_runner_change_runs_full_suite(self):
         selected = self.select("scripts/run_tests.py")
