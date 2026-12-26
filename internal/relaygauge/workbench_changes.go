@@ -192,7 +192,7 @@ type workbenchFlight struct {
 }
 
 // Both a borrowed connection and its read-only transaction can run the
-// identity check and the single statement used by summary.
+// identity check and the single statement used by summary or filter.
 type workbenchReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -204,12 +204,19 @@ type workbenchSettings struct {
 }
 
 func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, revision uint64, read workbenchQuery) (any, error) {
-	var summary *workbenchSettings
-	if u.Path == "/api/workbench/summary" {
-		summary = &workbenchSettings{}
+	var single func(workbenchReader) (any, error)
+	switch u.Path {
+	case "/api/workbench/summary":
+		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
+	case "/api/workbench/filter":
+		single = func(db workbenchReader) (any, error) { return workFilter(ctx, db) }
 	}
-	err := s.checkWorkbenchSession(ctx, conn, summary)
-	if summary != nil && !summary.autocommit {
+	var settings *workbenchSettings
+	if single != nil {
+		settings = &workbenchSettings{}
+	}
+	err := s.checkWorkbenchSession(ctx, conn, settings)
+	if settings != nil && !settings.autocommit {
 		// Never return an implicit transaction to the pool, even on rejection.
 		defer discardConnection(conn)
 	}
@@ -219,12 +226,12 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 	if u.Path == "/api/workbench/changes" {
 		return workChanges(ctx, conn, revision)
 	}
-	if summary != nil {
+	if settings != nil {
 		// The single non-locking SELECT sees one committed statement snapshot.
-		if summary.autocommit && (summary.isolation == "READ-COMMITTED" || summary.isolation == "REPEATABLE-READ") {
-			return workSummary(ctx, conn, u.Query())
+		if settings.autocommit && (settings.isolation == "READ-COMMITTED" || settings.isolation == "REPEATABLE-READ") {
+			return single(conn)
 		}
-		if !summary.autocommit {
+		if !settings.autocommit {
 			// End the identity read before BeginTx sets the next isolation level.
 			if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
 				return nil, err
@@ -236,12 +243,12 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 		return nil, err
 	}
 	defer tx.Rollback()
-	if summary != nil {
+	if settings != nil {
 		// The initial identity read may have used a stale or dirty snapshot.
 		if err := s.checkWorkbenchSession(ctx, tx, nil); err != nil {
 			return nil, err
 		}
-		return workSummary(ctx, tx, u.Query())
+		return single(tx)
 	}
 	return read(ctx, tx)
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,15 @@ func TestWorkbenchMySQL(t *testing.T) {
 		if _, err := db.Exec(query, args...); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var filter struct {
+		Failed   []int64
+		Models   []string
+		Archived []groupRanking
+	}
+	get("/api/workbench/filter", 200, &filter)
+	if filter.Failed == nil || filter.Models == nil || filter.Archived == nil || len(filter.Failed)+len(filter.Models)+len(filter.Archived) != 0 {
+		t.Fatal("empty catalog must return three empty arrays")
 	}
 	for id := 1; id <= 10; id++ {
 		gid := group
@@ -97,9 +107,6 @@ func TestWorkbenchMySQL(t *testing.T) {
 		t.Fatal("group must retain latest manual result across models and offsets")
 	}
 	get("/api/workbench/summary?groups=0", 400, nil)
-	var filter struct {
-		Failed []int64 `json:"failed"`
-	}
 	get("/api/workbench/filter", 200, &filter)
 	if len(filter.Failed) != 1 || filter.Failed[0] != group {
 		t.Fatal("exclude only the group with latest failure")
@@ -322,8 +329,29 @@ func TestWorkbenchMySQL(t *testing.T) {
 	db.SetMaxOpenConns(maxOpen)
 	get(path, 200, &first)
 
+	// Only an archived group with both a binding and history belongs to the
+	// directory. Keep case and accent variants distinct despite the default collation.
+	empty, hidden := station.Groups[2].ID, station.Groups[3].ID
+	exec(`UPDATE station_groups SET active=0 WHERE id IN (?,?,?)`, other, empty, hidden)
+	exec(`INSERT INTO relay_group_bindings(group_id,connection_id,remote_id,remote_key_id,stable_id) VALUES (?,1,'a','a',1),(?,1,'b','b',1)`, other, empty)
+	exec(`UPDATE run_groups SET group_id=? WHERE run_id=1`, hidden)
+	exec(`UPDATE runs SET model='hidden' WHERE id=1`)
+	exec(`UPDATE runs SET model='GPT-5.0' WHERE id=10`)
+	exec(`UPDATE runs SET model='gṕt-5.0' WHERE id=2`)
+	exec(`UPDATE run_detection SET judgment='fail' WHERE run_id=7`)
+	exec(`INSERT INTO run_detection(run_id,judgment) VALUES (10,'fail')`)
+	get("/api/workbench/filter", 200, &filter)
+	slices.Sort(filter.Models)
+	if !slices.Equal(filter.Failed, []int64{group, other}) || !slices.Equal(filter.Models, []string{"GPT-5.0", "gpt-5.0", "gpt-5.1", "gṕt-5.0"}) || len(filter.Archived) != 1 {
+		t.Fatal("wrong failure order, visible models or archived groups")
+	}
+	if a := filter.Archived[0]; a.StationID != station.ID || a.GroupID != other || a.StationName != station.Name || a.GroupName != station.Groups[1].Name {
+		t.Fatal("archive must use current station and group names")
+	}
+	measure("warm filter", 5000, "/api/workbench/filter")
+
 	// A failed bulk connection must not let a stale main-pool snapshot
-	// authorize a summary after the database identity changed.
+	// authorize either single-statement read after the database identity changed.
 	settings.Socket = t.TempDir() + "/missing"
 	offline, err := settings.openPool(true, true)
 	if err != nil {
@@ -331,26 +359,33 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	defer offline.Close()
 	reader.rankingDB, reader.selectiveReads, reader.allowPoolFallback = offline, true, true
-	if _, err := pool.Exec("SET autocommit=0"); err != nil {
-		t.Fatal(err)
+	for _, endpoint := range []string{summaryPath, "/api/workbench/filter"} {
+		reader.fallbackUntil.Store(0)
+		if _, err := pool.Exec("SET autocommit=0"); err != nil {
+			t.Fatal(err)
+		}
+		var original []byte
+		if err := pool.QueryRow("SELECT key_check FROM relaygauge_database_identity").Scan(&original); err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE relaygauge_database_identity SET key_check='invalid'`)
+		resp := callWeb(measured, httptest.NewRequest(http.MethodGet, endpoint, nil), session)
+		if resp.Code != 503 || reader.fallbackUntil.Load() == 0 {
+			t.Fatalf("%s: expected identity rejection on pool fallback, HTTP %d", endpoint, resp.Code)
+		}
+		if pool.Stats().OpenConnections != 0 {
+			t.Fatalf("%s: retained the session with autocommit disabled", endpoint)
+		}
+		get(endpoint, 503, nil)
+		get(path, 503, nil)
+		exec(`UPDATE relaygauge_database_identity SET key_check=?`, original)
 	}
-	var original []byte
-	if err := pool.QueryRow("SELECT key_check FROM relaygauge_database_identity").Scan(&original); err != nil {
-		t.Fatal(err)
-	}
-	exec(`UPDATE relaygauge_database_identity SET key_check='invalid'`)
-	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, summaryPath, nil), session)
-	if resp.Code != 503 || reader.fallbackUntil.Load() == 0 {
-		t.Fatalf("expected identity rejection on pool fallback, HTTP %d", resp.Code)
-	}
-	get(summaryPath, 503, nil)
-	get(path, 503, nil)
-	exec(`UPDATE relaygauge_database_identity SET key_check=?`, original)
 	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		return releaseLock(ctx, conn, instanceLockPrefix+s.instanceID)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	get("/api/workbench/filter", 503, nil)
 	get(summaryPath, 503, nil)
 	get("/api/workbench/changes", 503, nil)
 	select {
@@ -381,8 +416,9 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 			t.Fatalf("%s: expected committed data, HTTP %d", scene, resp.Code)
 		}
 		sample := b.config.meter.Drain()
+		t.Logf("%s: SQL=%d sent=%d received=%d", scene, sample.Total.SQL, sample.Total.Sent, sample.Total.Received)
 		if !transaction && sample.Total.SQL != 2 {
-			t.Errorf("%s: expected only session check and summary, got %d statements", scene, sample.Total.SQL)
+			t.Errorf("%s: expected only session check and one snapshot query, got %d statements", scene, sample.Total.SQL)
 		}
 		var controls int64
 		for _, row := range sample.Rows {
@@ -398,12 +434,11 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 	if err := b.main.PingContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	committed := read("summary", false)
+	committed := map[string][]byte{"summary": read("summary", false), "filter": read("filter", false)}
 	if _, err := writer.Exec(`UPDATE run_detection d JOIN run_groups g ON g.run_id=d.run_id SET d.judgment='fail',g.multiplier=9 WHERE d.run_id=?`, b.works); err != nil {
 		t.Fatal(err)
 	}
 	read("config", true)
-	read("filter", true)
 	read("works", true)
 	for _, tc := range []struct {
 		setting     string
@@ -415,11 +450,13 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		{"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", false},
 		{"SET autocommit=0", true},
 	} {
-		if _, err := b.main.Exec(tc.setting); err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(read("summary", tc.transaction), committed) {
-			t.Fatalf("%s changed the summary", tc.setting)
+		for _, scene := range []string{"summary", "filter"} {
+			if _, err := b.main.Exec(tc.setting); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(read(scene, tc.transaction), committed[scene]) {
+				t.Fatalf("%s changed the %s", tc.setting, scene)
+			}
 		}
 	}
 }

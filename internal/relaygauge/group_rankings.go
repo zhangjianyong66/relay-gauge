@@ -307,13 +307,15 @@ func (g groupRanking) sortRate() float64 {
 	return math.Inf(1)
 }
 
-// loadLatestFailedGroupJudgments applies the group filter to the newest manually
+// latestFailedGroupSQL applies the group filter to the newest manually
 // judged successful work across all models. Newer unjudged work does not replace
 // the latest judgment.
+const latestFailedGroupSQL = ` FROM (
+  SELECT r.station_id,rg.group_id,d.judgment,ROW_NUMBER() OVER (PARTITION BY g.id ORDER BY ` + workTimeSQL + ` DESC,r.id DESC) AS position_in_group
+  ` + workScopeSQL + `WHERE r.status='success' AND d.judgment IS NOT NULL) verdict WHERE position_in_group=1 AND judgment='fail'`
+
 func loadLatestFailedGroupJudgments(ctx context.Context, tx *sql.Tx) (map[detectionTarget]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT station_id,group_id FROM (
-  SELECT r.station_id,rg.group_id,d.judgment,ROW_NUMBER() OVER (PARTITION BY g.id ORDER BY `+workTimeSQL+` DESC,r.id DESC) AS position_in_group
-  `+workScopeSQL+`WHERE r.status='success' AND d.judgment IS NOT NULL) verdict WHERE position_in_group=1 AND judgment='fail'`)
+	rows, err := tx.QueryContext(ctx, `SELECT station_id,group_id`+latestFailedGroupSQL)
 	if err != nil {
 		return nil, err
 	}

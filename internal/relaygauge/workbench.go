@@ -28,19 +28,6 @@ func (h *benchmarkHandler) getWorkbench(w http.ResponseWriter, r *http.Request) 
 			return workHistory(ctx, tx, u.Query())
 		case "/api/workbench/review":
 			return workReview(ctx, tx, u.Query().Get("id"))
-		case "/api/workbench/filter":
-			failed, err := loadLatestFailedGroupJudgments(ctx, tx)
-			if err != nil {
-				return nil, err
-			}
-			ids := []int64{}
-			for target, hide := range failed {
-				if hide {
-					ids = append(ids, target.GroupID)
-				}
-			}
-			slices.Sort(ids)
-			return workFilter(ctx, tx, ids)
 		case "/api/workbench/config":
 			var version int64
 			if err := tx.QueryRowContext(ctx, "SELECT config FROM workbench_versions WHERE id=1").Scan(&version); err != nil {
@@ -69,8 +56,9 @@ func (h *benchmarkHandler) getWorkbench(w http.ResponseWriter, r *http.Request) 
 // and ID, including legacy records with a different offset or precision.
 const workTimeSQL = `CONCAT(COALESCE(DATE_FORMAT(CONVERT_TZ(LEFT(r.created_at,19),RIGHT(REPLACE(r.created_at,'Z','+00:00'),6),'+00:00'),'%Y-%m-%d %H:%i:%s'),'0000-00-00 00:00:00'),'.',
  RPAD(IF(SUBSTRING(r.created_at,20,1)='.',SUBSTRING(r.created_at,21,CHAR_LENGTH(REPLACE(r.created_at,'Z','+00:00'))-26),''),9,'0'))`
-const workScopeSQL = ` FROM runs r JOIN run_groups rg ON rg.run_id=r.id
- JOIN station_groups g ON g.id=rg.group_id AND g.station_id=r.station_id
+const workGroupSQL = ` FROM runs r JOIN run_groups rg ON rg.run_id=r.id
+ JOIN station_groups g ON g.id=rg.group_id AND g.station_id=r.station_id`
+const workScopeSQL = workGroupSQL + `
  LEFT JOIN run_detection d ON d.run_id=r.id `
 const visibleWorkSQL = `(g.active=1 OR EXISTS(SELECT 1 FROM relay_group_bindings b WHERE b.group_id=g.id))`
 
@@ -282,37 +270,35 @@ func workReview(ctx context.Context, tx *sql.Tx, raw string) (any, error) {
 }
 
 // Membership and selector options must not depend on thumbnails from another page.
-func workFilter(ctx context.Context, tx *sql.Tx, failed []int64) (any, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT r.model COLLATE utf8mb4_bin `+workScopeSQL+`WHERE `+visibleWorkSQL)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	models := []string{}
-	for rows.Next() {
-		var model string
-		if err := rows.Scan(&model); err != nil {
-			return nil, err
-		}
-		models = append(models, model)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := tx.QueryContext(ctx, `SELECT g.station_id,g.id,s.name,g.name FROM station_groups g JOIN stations s ON s.id=g.station_id
+func workFilter(ctx context.Context, db workbenchReader) (any, error) {
+	// The IDs distinguish the three result sets: no ID for models, group
+	// alone for failures, both group and station for archived entries.
+	rows, err := db.QueryContext(ctx, `SELECT group_id,NULL,'',''`+latestFailedGroupSQL+`
+ UNION ALL SELECT DISTINCT NULL,NULL,r.model COLLATE utf8mb4_bin,''`+workGroupSQL+` WHERE `+visibleWorkSQL+`
+ UNION ALL SELECT g.id,g.station_id,s.name,g.name FROM station_groups g JOIN stations s ON s.id=g.station_id
  JOIN relay_group_bindings b ON b.group_id=g.id WHERE g.active=0 AND EXISTS(SELECT 1 FROM run_groups rg WHERE rg.group_id=g.id)`)
 	if err != nil {
 		return nil, err
 	}
-	defer archived.Close()
+	defer rows.Close()
+	failed := []int64{}
+	models := []string{}
 	groups := []map[string]any{}
-	for archived.Next() {
-		var station, group int64
+	for rows.Next() {
+		var group, station sql.NullInt64
 		var name, label string
-		if err := archived.Scan(&station, &group, &name, &label); err != nil {
+		if err := rows.Scan(&group, &station, &name, &label); err != nil {
 			return nil, err
 		}
-		groups = append(groups, map[string]any{"station_id": station, "group_id": group, "station_name": name, "group_name": label})
+		switch {
+		case !group.Valid:
+			models = append(models, name)
+		case !station.Valid:
+			failed = append(failed, group.Int64)
+		default:
+			groups = append(groups, map[string]any{"station_id": station.Int64, "group_id": group.Int64, "station_name": name, "group_name": label})
+		}
 	}
-	return map[string]any{"failed": failed, "models": models, "archived": groups}, archived.Err()
+	slices.Sort(failed)
+	return map[string]any{"failed": failed, "models": models, "archived": groups}, rows.Err()
 }
