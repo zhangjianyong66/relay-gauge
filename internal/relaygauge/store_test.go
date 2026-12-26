@@ -220,6 +220,11 @@ func measureTestPhase(t *testing.T, phase string) func() {
 
 func newTestDatabase(t *testing.T) *sql.DB {
 	t.Helper()
+	return newTestDatabaseInZone(t, "")
+}
+
+func newTestDatabaseInZone(t *testing.T, zone string) *sql.DB {
+	t.Helper()
 	socket := os.Getenv("PELICAN_TEST_MYSQL_SOCKET")
 	if socket == "" {
 		t.Skip("run ./scripts/test.sh full for a disposable MySQL instance")
@@ -261,6 +266,9 @@ func newTestDatabase(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	config.InterpolateParams = os.Getenv("RELAYGAUGE_TEST_INTERPOLATE") == "1"
+	if zone != "" {
+		config.Params = map[string]string{"time_zone": "'" + zone + "'"}
+	}
 	db, err := sql.Open("mysql", config.FormatDSN())
 	if err != nil {
 		t.Fatal(err)

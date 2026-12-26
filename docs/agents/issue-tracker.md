@@ -12,4 +12,6 @@
 
 核对[父子工单清单](../issue-check.md)、[关单前后联合检查](../issue-check.md#prci-与交付联合检查)或[独立验收合并后 CI](../issue-check.md#独立验收合并后-ci)，见交付检查说明。
 
+同仓库父子工单组可按[批量交付](../issue-check.md#批量交付)生成私有计划并预览。逐项核实、确认回写授权后才执行；中断后先核对远端。
+
 PRs as a request surface: no.

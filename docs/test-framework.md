@@ -106,6 +106,8 @@
 - 新增 `.github/workflows/ci.yml`，在 GitHub Actions 中并行运行快速检查和隔离 MySQL 全量回归，并上传 JSON 测试报告。
 - JSON 报告通过 `skip_category` 区分条件跳过原因。`status` 表示整轮结果，`cleanup` 记录临时数据库清理情况；已运行的浏览器验收单列 `accept`。例如手动中断 `serve` 可同时得到 `status: interrupted` 和 `cleanup: pass`，不算验收通过。
 
+数据库报告还记录[环境一致性](mysql-test-environment.md#环境一致性)字段 `mysql_environment`；真实故障注入子进程异常退出时，按[故障阶段和错误码](mysql-test-environment.md#真实实例故障回归)核对 `mysql_fault_failure`，不把重跑成功当作原轮次通过。
+
 ## 验证基线
 
 ### 2026-12-24 阶段耗时基线
@@ -182,6 +184,8 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
 
 `full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
+
+[批量交付](issue-check.md#批量交付)与只读联合检查同属 `scripts/test_delivery_check.py` 专项，模拟回写、异常中止和续跑，不向真实工单写入。
 
 编排器自测不允许跳过。各入口和 CI 都核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
 

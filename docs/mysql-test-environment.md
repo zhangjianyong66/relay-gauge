@@ -24,6 +24,10 @@
 
 除 `quick` 外，Go 回归使用 `-count=1`。选中数据库回归时，必须确认建库用例实际执行。非预期跳过、无测试、用例失败或清理异常均应返回非零。单独运行 `go test ./...` 成功不代表数据库用例已运行。历史版本、性能基准、真实 CLI 等条件跳过须单列，不能计入通过。在线价格只按[独立授权流程](test-environment.md#外部访问边界)执行。
 
+### 环境一致性
+
+`scripts/test.sh` 将测试子进程的 `TZ` 固定为 `UTC`，包括隔离 MySQL、Go 和 Node。数据库报告的 `mysql_environment` 记录 `timezone` 和测试夹具的 `default_binding`（默认 `prepared`，`RELAYGAUGE_TEST_INTERPOLATE=1` 为 `interpolated`），程序版本见 `preflight.mysqld.version` 与 `preflight.mysql.version`。正式核验会对照有效选项检查默认模式。子用例可显式覆盖默认值：`TestPelicanUpgradeHistoryOnlyMySQL` 在独立库连接上交叉验证 `+00:00`、`+08:00` 两种会话时区和两种绑定方式，不重复整套回归。
+
 ### 单用例隔离诊断
 
 在仓库根目录运行。`OUT` 指向仓库外已有的私有目录，报告必须是新文件。默认只运行一次；`--preflight` 只检查依赖，不编译、不查测试名是否存在，也不启动实例。
@@ -32,7 +36,10 @@
 ./scripts/test.sh mysql-repeat TestDBTrafficMySQL
 ./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 100 --report "$OUT/traffic-100.json"
 ./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 10 --statistics --timeout 300 --batch-timeout 3600 --report "$OUT/samples.json"
+./scripts/test.sh mysql-repeat TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL --count 12 --statistics --report "$OUT/lease.json"
 ```
+
+排查间歇失败时保留首轮报告，在改动版本和未修改基线上用相同条件各生成独立诊断报告。工单分别记录首败断言、版本、执行数、失败数与清理结果；单测未复现时保留原并发入口的证据，不能把后续成功当作首轮通过。
 
 - 只接受单个精确测试名，不接受包路径、正则、子用例、额外 Go 参数、工作台、真实 CLI、外部服务、历史程序和基准。使用本地 Go 依赖编译一次，再通过测试二进制列名确认唯一匹配。不参与重型任务互斥，不接受 `--formal`。
 - `--count` 为 1–1000。`--timeout` 单轮默认 300 秒，上限 3600；`--batch-timeout` 整批默认 3600 秒，上限 21600，均为正整数。批时限从预检后开始，含编译和启动；到期停止，不为赶时限省略回收。中断退出 130。未确认停机时按下文人工复核，不操作其他实例。
@@ -67,6 +74,8 @@
 - 错误日志走标准错误管道，看护进程在内存中仅保留末尾 2,000 字节，失败时只提取 MySQL 错误码，不转发原文，不创建持续增长的 `mysqld.log`。删除仍被进程持有的日志不会释放其占用，所以日志保护不依赖目录清理成功。
 
 ### 真实实例故障回归
+
+失败先看 `mysql_fault_failure` 的 `phase`、`code`、`elapsed_ms` 及顶层 `mysql_storage`。`IDENTITY_UNVERIFIED`、`INITIALIZE_NOT_REACHED`、`PROCESS_EXITED_EARLY`、`STOP_TIMEOUT`、`RECOVERY_TIMEOUT` 分别区分身份、初始化、提前退出、暂停和回收问题。未分类异常只显示 `UNEXPECTED`，不输出异常原文、配置或路径。错误码不替代成功凭证，不自动重试。
 
 `full`、`disk` 和升级为全仓回归的 `affected` 在 Go 测试前自动运行 `scripts/test_mysql_lifecycle.py`。每个场景另建一个私有实例，介质必须与主实例一致，空间不足不能静默换盘。初始化场景要求真实初始化命令已写入数据；运行场景先核对身份和 `@@log_error=stderr`。三项都要用 pidfd 暂停实例并在 `/proc` 观察到停止态，避免自然退出被误判为回收。前两项强杀编排器，第三项强杀看护并核验 pidfd 回收结果。每次都检查真实 PID 消失，并复查并行主实例身份、库和账号清单。
 

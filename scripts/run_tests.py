@@ -25,7 +25,7 @@ import mysql_repeat
 import runner_coordination
 import runner_evidence as evidence
 import runner_preflight
-from check_mysql_faults import verify_receipt, verify_self_tests
+from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_PACKAGE, classify_go_path, go_packages, verify_python_suites)
@@ -558,7 +558,14 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
                         report["mysql_fault_evidence"] = []
                         for phase in ("initialize", "running", "guard"):
                             report["mysql_fault_cleanup"] = "unverified"
-                            receipt = run_mysql_fault(phase, report["mysql_storage"])
+                            started = time.monotonic()
+                            try:
+                                receipt = run_mysql_fault(phase, report["mysql_storage"])
+                            except subprocess.CalledProcessError as error:
+                                code = FaultCode.from_exit(error.returncode)
+                                report['mysql_fault_failure'] = dict(
+                                    phase=phase, code=code.name, elapsed_ms=round((time.monotonic() - started) * 1000))
+                                raise
                             report["mysql_fault_cleanup"] = "pass"
                             if snapshot(env, data, pid) != before:
                                 raise RuntimeError("故障注入影响了并行实例")
@@ -603,6 +610,7 @@ def test_environment(source, mode):
     env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "RELAYGAUGE_")))
            and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "pythonoptimize")}
     env["GOFLAGS"] = ""
+    env["TZ"] = "UTC"
     return env
 
 
@@ -917,6 +925,8 @@ def main():
         if args.mode == 'mysql-repeat':
             env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
         report.update(optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env))
+        if plan['needs_mysql']:
+            report['mysql_environment'] = evidence.mysql_environment(env)
         selected = plan['accept']
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
         report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight)
