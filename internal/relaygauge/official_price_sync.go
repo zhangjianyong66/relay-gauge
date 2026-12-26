@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"log/slog"
 	"time"
+
+	"relaygauge/internal/logging"
 )
 
 func nextPriceCheck(now time.Time, failures int) time.Time {
@@ -29,7 +31,8 @@ func (s *store) schedulePrices() {
 	runBackground(s.ctx, s.priceWake, func() (time.Time, error) {
 		next, err := s.priceTick()
 		if err != nil && s.ctx.Err() == nil {
-			slog.Error("official_price.task_failed", "error", err)
+			// A duplicate-key message can contain the request ID.
+			slog.Error("official_price.task_failed", logging.ErrorMetadata(err)...)
 		}
 		return next, err
 	})

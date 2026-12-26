@@ -110,6 +110,13 @@ func enqueueRankingMarkers(ctx context.Context, db *sql.DB, batches [][]any) err
 	return nil
 }
 
+// Even FORCE INDEX on seq IN (...) can scan and lock unrelated uncommitted
+// inserts. Drive both writes from the batch, probing the queue by primary key.
+const rankingBatchEvents = `JSON_TABLE(?, '$[*]' COLUMNS(seq BIGINT PATH '$')) batch
+ STRAIGHT_JOIN group_ranking_dirty q ON q.seq=batch.seq`
+
+// Preserve the request-first source order as well as the event order. Do
+// not let hash joins or batched key access reorder the locking probes.
 var clearRankingMarkersSQL = func() string {
 	var joins, sets []string
 	for i, src := range rankingSources {
@@ -117,5 +124,5 @@ var clearRankingMarkersSQL = func() string {
 		joins = append(joins, " LEFT JOIN "+src.table+" "+alias+" ON "+alias+"."+src.key+"=q.request_id")
 		sets = append(sets, alias+".ranking_changed=NULL")
 	}
-	return "UPDATE group_ranking_dirty q" + strings.Join(joins, "") + " SET " + strings.Join(sets, ",") + " WHERE q.seq IN "
+	return "UPDATE /*+ JOIN_FIXED_ORDER() NO_BNL() NO_BKA() */ " + rankingBatchEvents + strings.Join(joins, "") + " SET " + strings.Join(sets, ",")
 }()

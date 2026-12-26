@@ -1,11 +1,16 @@
 package relaygauge
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
@@ -427,4 +432,280 @@ func TestGroupRankingsMarkerIndexPreflightMySQL(t *testing.T) {
 	exec("ALTER TABLE codex_cache_estimates DROP PRIMARY KEY, ADD PRIMARY KEY(request_id)")
 	exec("DROP TRIGGER ranking_codex_cache_estimates_delete")
 	reject("missing delete trigger", "install")
+}
+
+func rankingBackfillFixture(t *testing.T, count int) (*store, *sql.DB) {
+	t.Helper()
+	s, db := openRelayTestStore(t)
+	group := rankingWriteTarget(t, s, db).GroupID
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,finished_at,status)
+ WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<?)
+ SELECT CONCAT('fill-',i),'gpt-write-fill',?,'fixture',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),'success' FROM n`, count, group); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO codex_relay_request_details(request_id,protocol,node,input_tokens,output_tokens,cached_tokens)
+ SELECT id,'responses','fixture',100000,10000,50000 FROM codex_relay_requests`,
+		`INSERT INTO codex_relay_request_costs(request_id,group_multiplier) SELECT id,1 FROM codex_relay_requests`,
+		`UPDATE official_price_sync_runs SET fill=1 WHERE id=1`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rankingMigration(t, db, "install")
+	drainRanking(t, db)
+	s.rankingDB, s.rankingSummary = db, true
+	return s, db
+}
+
+func TestGroupRankingsConcurrentBackfillMySQL(t *testing.T) {
+	s, db := rankingBackfillFixture(t, 33)
+	// Only one request needs a price. Its uncommitted event gets the lowest
+	// sequence number, but must not block publication of the other 32.
+	if _, err := db.Exec(`UPDATE codex_relay_request_costs SET standard_amount='1.2' WHERE request_id<>'fill-1'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if n, err := s.backfillPrices(t.Context(), tx); err != nil || n != 1 {
+		t.Fatalf("backfilled=%d: %v", n, err)
+	}
+	if _, err := db.Exec(`INSERT INTO group_ranking_dirty(request_id)
+ WITH RECURSIVE n AS (SELECT 2 i UNION ALL SELECT i+1 FROM n WHERE i<33)
+ SELECT CONCAT('fill-',i) FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if more, err := consumeRankingBatch(ctx, db); err != nil || !more {
+		t.Fatalf("independent batch: more=%t err=%v", more, err)
+	}
+	// Hold a read snapshot across an epoch reset and the late commit. The
+	// rebuild must neither wait for nor consume the uncommitted backfill.
+	reader, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	before, err := readRankingTx(t.Context(), reader, time.Time{}, "", false, true, true)
+	if err != nil || len(before.Groups) != 1 || before.Groups[0].EstimatedCount != 0 {
+		t.Fatalf("expected the unpriced snapshot: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO official_model_price_history(model,data) VALUES ('legacy','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"reset", "rebuild"} {
+		if more, err := consumeRankingBatch(ctx, db); err != nil || !more {
+			t.Fatalf("%s during backfill: more=%t err=%v", phase, more, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := readRankingTx(t.Context(), reader, time.Time{}, "", false, true, true)
+	if err != nil || !sameRankings(before, after) {
+		t.Fatalf("reader changed across rebuild: %v", err)
+	}
+	if err := reader.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// A failure at the final DELETE must roll back both source marker clears
+	// and the derived facts. New readers still overlay the late event once.
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec(`CREATE TRIGGER reject_consume BEFORE DELETE ON group_ranking_dirty
+	 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = consumeRankingBatch(t.Context(), db)
+	requireRankingMySQLError(t, err, 1644)
+	if _, err := admin.Exec(`DROP TRIGGER reject_consume`); err != nil {
+		t.Fatal(err)
+	}
+	var pending bool
+	if err := db.QueryRow(`SELECT (SELECT GROUP_CONCAT(request_id) FROM group_ranking_dirty)='fill-1'
+	 AND f.ranking_changed IS NOT NULL AND e.ranking_changed IS NOT NULL
+	 FROM codex_relay_request_costs f JOIN codex_cache_estimates e USING(request_id) WHERE request_id='fill-1'`).Scan(&pending); err != nil || !pending {
+		t.Fatalf("lost late backfill event or markers: %v", err)
+	}
+	current, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, false)
+	if err != nil || len(current.Groups) != 1 || current.Groups[0].EstimatedCount != 1 {
+		t.Fatalf("expected exactly one new priced sample: %v", err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	drainRanking(t, db)
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGroupRankingsBackfillLockOrderMySQL(t *testing.T) {
+	s, db := rankingBackfillFixture(t, 201)
+	// Reverse the price batch's request order and include a deleted request
+	// whose missing cache row must not block inserts for other requests.
+	if _, err := db.Exec(`INSERT INTO group_ranking_dirty(request_id) VALUES ('fill-2'),('fill-1'),('deleted')`); err != nil {
+		t.Fatal(err)
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	var writers sync.WaitGroup
+	defer writers.Wait() // Roll back the blocker first on test failure.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE codex_relay_request_costs SET standard_amount='77' WHERE request_id='fill-1'`); err != nil {
+		t.Fatal(err)
+	}
+	writers.Go(func() {
+		if ran, err := s.runPriceBatch(false, true); err != nil || !ran {
+			t.Errorf("first price batch ran=%t: %v", ran, err)
+		}
+	})
+	waitRankingBlocked(t, admin, "codex_relay_request_costs")
+	ctx := t.Context()
+	writers.Go(func() {
+		if more, err := consumeRankingBatch(ctx, db); err != nil || !more {
+			t.Errorf("ranking batch more=%t: %v", more, err)
+		}
+	})
+	waitRankingBlocked(t, admin, "codex_relay_requests")
+	// Publish another event for the very same request after selection.
+	late, err := tx.Exec(`INSERT INTO group_ranking_dirty(request_id) VALUES ('fill-1')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, err := late.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	writers.Wait()
+	if t.Failed() {
+		return
+	}
+	var pending bool
+	if err := db.QueryRow(`SELECT fill AND EXISTS(SELECT 1 FROM group_ranking_dirty WHERE seq=?)
+	 AND (SELECT COUNT(*) FROM official_price_backfills)=199 FROM official_price_sync_runs WHERE id=1`, seq).Scan(&pending); err != nil || !pending {
+		t.Fatalf("lost late same-request event or stopped at a changed candidate: %v", err)
+	}
+	// A concurrent price made the first candidate ineligible. The remaining
+	// page still has work, and that price must not be overwritten.
+	if ran, err := s.runPriceBatch(false, true); err != nil || !ran {
+		t.Fatalf("second price batch ran=%t: %v", ran, err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_request_costs
+ WHERE standard_amount=IF(request_id='fill-1','77','1.2')`).Scan(&n); err != nil || n != 201 {
+		t.Fatalf("correct prices=%d want 201: %v", n, err)
+	}
+	drainRanking(t, db)
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Synchronize real transactions, without sleeping to guess their order.
+func waitRankingBlocked(t *testing.T, admin *sql.DB, table string) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		var blocked bool
+		if err := admin.QueryRow(`SELECT EXISTS(SELECT 1 FROM performance_schema.data_lock_waits w
+ JOIN performance_schema.data_locks l ON w.requesting_engine_lock_id=l.engine_lock_id
+ WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=?)`, table).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			return
+		}
+	}
+	t.Fatalf("expected concurrent writer waiting on %s", table)
+}
+
+func TestGroupRankingsBackfillLateCostMySQL(t *testing.T) {
+	s, db := rankingBackfillFixture(t, 2)
+	if _, err := db.Exec(`DELETE FROM codex_relay_request_costs WHERE request_id='fill-1'`); err != nil {
+		t.Fatal(err)
+	}
+	drainRanking(t, db)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	// Hold the second cost until the first, missing one has been read. RC
+	// allows the same transaction to insert the first cost before committing.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writers sync.WaitGroup
+	defer writers.Wait()
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE codex_relay_request_costs SET group_multiplier=2 WHERE request_id='fill-2'`); err != nil {
+		t.Fatal(err)
+	}
+	var batchErr error
+	writers.Go(func() { _, batchErr = s.runPriceBatch(false, true) })
+	waitRankingBlocked(t, admin, "codex_relay_request_costs")
+	if _, err := tx.Exec(`INSERT INTO codex_relay_request_costs(request_id,standard_amount) VALUES ('fill-1','0')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	writers.Wait()
+	var intact bool
+	if err := db.QueryRow(`SELECT standard_amount='0' AND price_version IS NULL AND ranking_changed IS NOT NULL
+	 FROM codex_relay_request_costs WHERE request_id='fill-1'`).Scan(&intact); err != nil || !intact {
+		t.Fatalf("lost concurrent zero price or marker: %v", err)
+	}
+	requireRankingMySQLError(t, batchErr, 1062)
+	checkRollback := func() {
+		t.Helper()
+		if err := db.QueryRow(`SELECT fill AND NOT EXISTS(SELECT 1 FROM official_price_backfills)
+		 AND NOT EXISTS(SELECT 1 FROM codex_cache_estimates) AND NOT EXISTS(SELECT 1 FROM group_ranking_dirty)
+		 AND (SELECT standard_amount IS NULL AND ranking_changed IS NOT NULL FROM codex_relay_request_costs WHERE request_id='fill-2')
+		 FROM official_price_sync_runs WHERE id=1`).Scan(&intact); err != nil || !intact {
+			t.Fatalf("price batch did not roll back: %v", err)
+		}
+	}
+	checkRollback()
+	// Fail the final enqueue, after all price and cache writes have succeeded.
+	if _, err := admin.Exec(`CREATE TRIGGER reject_enqueue BEFORE INSERT ON group_ranking_dirty
+	 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.runPriceBatch(false, true)
+	requireRankingMySQLError(t, err, 1644)
+	checkRollback()
+	if _, err := admin.Exec(`DROP TRIGGER reject_enqueue`); err != nil {
+		t.Fatal(err)
+	}
+	if ran, err := s.runPriceBatch(false, true); err != nil || !ran {
+		t.Fatalf("retry ran=%t: %v", ran, err)
+	}
+	if err := db.QueryRow(`SELECT NOT fill AND (SELECT GROUP_CONCAT(request_id) FROM official_price_backfills)='fill-2'
+	 AND (SELECT standard_amount='0' FROM codex_relay_request_costs WHERE request_id='fill-1')
+	 FROM official_price_sync_runs WHERE id=1`).Scan(&intact); err != nil || !intact {
+		t.Fatalf("retry failed to preserve late zero price: %v", err)
+	}
+	drainRanking(t, db)
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireRankingMySQLError(t *testing.T, err error, code uint16) {
+	t.Helper()
+	var server *mysql.MySQLError
+	if !errors.As(err, &server) || server.Number != code {
+		t.Fatalf("expected MySQL error %d, got %v", code, err)
+	}
 }
