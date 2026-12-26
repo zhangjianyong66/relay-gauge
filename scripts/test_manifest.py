@@ -65,7 +65,9 @@ TEST_DOMAINS = (
 TRAFFIC_PACKAGE = "./internal/relaygauge"
 TRAFFIC_GO_PACKAGE = "relaygauge/" + TRAFFIC_PACKAGE.removeprefix("./")
 TRAFFIC_CALIBRATIONS = ("TestDBTrafficMySQL", "TestDBTrafficLogMySQL", "TestDBTrafficRankingFallbackMySQL")
+TRAFFIC_VIEWS = "TestDBTrafficViewsMySQL"
 TRAFFIC_WINDOW = "TestDBTrafficWindowMySQL"
+TRAFFIC_READS = "TestDBTrafficReadsMySQL"
 
 
 def go_packages(mode, selection):
@@ -84,6 +86,7 @@ DATABASE_TESTS_WITHOUT_SUFFIX = frozenset({
 
 OPTIONAL_TESTS = {
     TRAFFIC_WINDOW: "benchmark",
+    TRAFFIC_READS: "benchmark",
     "TestGroupRankingsWriteGateMySQL": "benchmark",
     "TestGroupRankingsScaleMySQL": "benchmark",
     "TestGroupRankingsIncrementalMySQL": "benchmark",
@@ -111,7 +114,9 @@ FULL_RUNNER_PATHS = frozenset({
     "scripts/runner_evidence.py",
     "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
-    "scripts/db_traffic.py", "scripts/check_db_traffic.py",
+    "testdata/db_traffic_views_test.go",
+    "scripts/db_traffic.py", "scripts/check_db_traffic.py", "scripts/test_db_traffic_views.py",
+    "scripts/db_traffic_reads.py", "scripts/test_db_traffic_reads.py",
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",
     "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py", "scripts/check_mysql_faults.py",
 })

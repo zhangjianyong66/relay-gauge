@@ -15,7 +15,7 @@ import check_db_traffic
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
 from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
-                           TRAFFIC_WINDOW, go_packages, heavy_run)
+                           TRAFFIC_READS, TRAFFIC_WINDOW, go_packages, heavy_run)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -259,9 +259,12 @@ def expected_go(mode, selection, source):
     names = set()
     for line in definitions.splitlines():
         file, declaration = line.split("\0", 1)
-        directory = str(Path(file.split(":", 1)[1]).parent)
+        directory = Path(file.split(":", 1)[1]).parent
+        # go test ./... skips testdata, including the --views overlay source.
+        if "testdata" in directory.parts:
+            continue
         test = declaration[5:].split("(", 1)[0]
-        if test == "TestMain" or ("./..." not in packages and "./" + directory not in packages):
+        if test == "TestMain" or ("./..." not in packages and "./" + str(directory) not in packages):
             continue
         if not patterns or re.search(patterns[0], test):
             names.add(f"relaygauge/{directory}/{test}")
@@ -284,7 +287,7 @@ def expected_skip(name, mode, inputs):
                   "TestNewAPIChannelRetirementUpgradeAndRollbackMySQL": "PELICAN_TEST_WORKBENCH_PRE_RETIREMENT",
                   "TestGroupRankingsScaleMySQL": "RELAYGAUGE_RANKING_ROWS",
                   "TestGroupRankingsWriteGateMySQL": "RELAYGAUGE_RANKING_WRITES"}
-    if test == TRAFFIC_WINDOW:
+    if test in (TRAFFIC_WINDOW, TRAFFIC_READS):
         enabled = mode == "db-traffic"
     elif test == "TestGroupRankingsIncrementalMySQL":
         enabled = mode != "quick"
@@ -384,6 +387,8 @@ def verify_window(window):
 
 def verify_traffic(report):
     traffic = report["traffic"]
+    parameters = traffic.get("parameters")
+    require(isinstance(parameters, dict) and parameters.get("protocol") in (2, 3), "正式验收只接受加权回放")
     baseline = report["baseline"]
     if baseline is not None:
         require(resolve(baseline) == baseline == report["preflight"]["baseline"]["commit"], "流量基线不符")

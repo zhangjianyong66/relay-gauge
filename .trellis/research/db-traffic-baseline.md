@@ -53,7 +53,7 @@
 
 ## 工作台读路径专项验收
 
-2026-12-25 [确定工作台读路径的分页、缓存与一致性策略](https://github.com/zhangjianyong66/relay-gauge/issues/312#issuecomment-8056632361)确认以下初始目标。分组、作品、首页与历史页已改用按需读取、快照分页或精确聚合，以下预算仍待实测。读取与回退规则见[工作台读路径](../spec/guides/relay-workspace.md#工作台读路径)。
+2026-12-25 [确定工作台读路径的分页、缓存与一致性策略](https://github.com/zhangjianyong66/relay-gauge/issues/312#issuecomment-8056632361)确认以下初始目标。分组、作品、首页与历史页已改用按需读取、快照分页或精确聚合。已提供[页面配对回放](../../docs/db-traffic.md#页面专项)和[单次读取矩阵](../../docs/db-traffic-reads.md)，各项预算和降幅仍待实测。读取与回退规则见[工作台读路径](../spec/guides/relay-workspace.md#工作台读路径)。
 
 **单次读取。** 正常规模下一次完整业务读取合计所有相关数据库连接的收发字节，不按单条 SQL 或浏览器 HTTP 响应大小计算。自定义超长范围、200 条大分页和特殊大字段单列，不截断数据换取达标。
 

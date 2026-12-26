@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -45,6 +46,8 @@ type trafficWorkload struct {
 	nodes        [2]*benchmarkHandler
 	cookies      [2]*http.Cookie
 	clientKey    string
+	trafficGroup int64
+	seedTime     time.Time
 	generation   detectionTarget
 	upstream     *httptest.Server
 	closeOnce    sync.Once
@@ -198,6 +201,7 @@ func (work *trafficWorkload) seed(db *sql.DB) {
 	storage := work.nodes[0].workspace
 	models := []string{trafficModel, trafficSlow}
 	groupID := saveCodexFixtureGroup(t, storage, "traffic", models...)
+	work.trafficGroup = groupID
 	connections, err := storage.listRelayConnections()
 	if err != nil || len(connections) != 1 {
 		t.Fatal("expected one fixture connection")
@@ -228,6 +232,7 @@ func (work *trafficWorkload) seed(db *sql.DB) {
 	}
 	const size = 15999
 	now := time.Now().UTC().Truncate(time.Second)
+	work.seedTime = now
 	for first := 0; first < size; first += 1000 {
 		exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,finished_at,status)
  WITH RECURSIVE nums AS (SELECT ? AS n UNION ALL SELECT n+1 FROM nums WHERE n<?)
@@ -316,7 +321,7 @@ func (work *trafficWorkload) read(ctx context.Context, index int, path string) b
 	if strings.HasPrefix(path, "/api/codex/active-requests/events") {
 		return ctx.Err() == context.DeadlineExceeded && response.Flushed && validTrafficStream(response.Body.Bytes(), node)
 	}
-	return validTrafficRead(request.URL.Path, response.Body.Bytes(), node)
+	return work.validRead(request.URL.Path, response.Body.Bytes(), index)
 }
 
 func validTrafficStream(data []byte, node string) bool {
@@ -372,41 +377,108 @@ func validTrafficStream(data []byte, node string) bool {
 	return snapshot
 }
 
-func validTrafficRead(path string, data []byte, node string) bool {
-	switch path {
-	case "/api/codex/overview":
-		var overview codexOverview
-		// 8,000 even history IDs plus generation-source on A, 7,999 odd on B.
-		initial := int64(7999)
-		if node == "node-a" {
-			initial = 8001
+// The first forty minutes predate both warmup and measurement. In that
+// interval the seed has exactly one success every 37 seconds, alternating
+// owners. Verify the precise per-node buckets rather than just a nonempty chart.
+func (work *trafficWorkload) validTrend(data []byte, index int) bool {
+	var result codexOverview
+	if json.Unmarshal(data, &result) != nil || result.AsOf.IsZero() || len(result.Trend) != 60 {
+		return false
+	}
+	first := result.AsOf.Truncate(time.Minute).Add(-59 * time.Minute)
+	var expected [40]int64
+	for i := index; ; i += 2 {
+		at := work.seedTime.Add(-time.Duration(1+37*i) * time.Second)
+		if at.Before(first) {
+			break
 		}
-		return json.Unmarshal(data, &overview) == nil && overview.Total >= initial && overview.Total < 16000 &&
-			len(overview.Requests) == 10 && len(overview.Trend) == 60 && !slices.ContainsFunc(overview.Requests, func(request codexRelayRequestView) bool { return request.Node == nil || *request.Node != node })
+		if bucket := int(at.Sub(first) / time.Minute); bucket < len(expected) {
+			expected[bucket]++
+		}
+	}
+	for i, rpm := range expected {
+		minute := result.Trend[i]
+		if !minute.Minute.Equal(first.Add(time.Duration(i)*time.Minute)) || minute.RPM != rpm {
+			return false
+		}
+	}
+	return true
+}
+
+func (work *trafficWorkload) validRead(path string, data []byte, index int) bool {
+	switch path {
+	case "/api/codex/overview/live":
+		var live codexLiveSummary
+		return json.Unmarshal(data, &live) == nil && !live.AsOf.IsZero() && live.RPM >= 0 && live.TPM != "" &&
+			(live.Duration.Samples == 0) == (live.Duration.Average == nil) && (live.Output.Samples == 0) == (live.Output.Average == nil)
+	case "/api/codex/overview/trend":
+		return work.validTrend(data, index)
+	case "/api/codex/overview/period":
+		var period codexPeriodResult
+		return json.Unmarshal(data, &period) == nil && period.Period == "today" && period.From != nil && period.To != nil &&
+			period.From.Before(*period.To) && len(period.Trend) > 0 && period.Estimated+period.Unestimated == period.Requests.Total
 	case "/api/codex/requests":
-		var page codexRequestListResult
-		return json.Unmarshal(data, &page) == nil && page.Total >= 16000 && len(page.Requests) == 10
-	case "/api/state":
+		var page struct {
+			Total    int
+			Snapshot string
+			Requests []struct{ ID, Status string }
+		}
+		return json.Unmarshal(data, &page) == nil && page.Total >= 16000 && page.Snapshot != "" && len(page.Requests) == 10 &&
+			!slices.ContainsFunc(page.Requests, func(row struct{ ID, Status string }) bool { return row.ID == "" || row.Status != "success" })
+	case "/api/workbench/changes":
+		var state struct {
+			Config, Works, Reviews, Revision *uint64
+			Runs                             []runView
+		}
+		return json.Unmarshal(data, &state) == nil && state.Config != nil && state.Works != nil && state.Reviews != nil && state.Revision != nil && state.Runs != nil
+	case "/api/workbench/config":
 		var state benchmarkState
-		return json.Unmarshal(data, &state) == nil && len(state.Stations) >= 2
+		return json.Unmarshal(data, &state) == nil && len(state.Stations) == 2 && state.Prompt != ""
+	case "/api/workbench/filter":
+		var filter struct {
+			Models           []string
+			Failed, Archived []json.RawMessage
+		}
+		return json.Unmarshal(data, &filter) == nil && slices.Contains(filter.Models, trafficModel) && slices.Contains(filter.Models, trafficSlow) && filter.Failed != nil && filter.Archived != nil
+	case "/api/workbench/summary":
+		var summary struct {
+			Runs   []runView
+			Groups []detectionConclusion
+		}
+		return json.Unmarshal(data, &summary) == nil && len(summary.Groups) > 0 && slices.ContainsFunc(summary.Runs, func(run runView) bool { return run.GroupID != nil && *run.GroupID == work.trafficGroup })
 	case "/api/codex/channel-stats":
 		var stats codexChannelStatsResult
-		return json.Unmarshal(data, &stats) == nil && slices.ContainsFunc(stats.Channels, func(channel codexChannelView) bool {
-			return channel.Requests > 0 && channel.Success > 0
-		})
+		return json.Unmarshal(data, &stats) == nil && slices.ContainsFunc(stats.Channels, func(channel codexChannelView) bool { return channel.Requests > 0 && channel.Success > 0 })
 	case "/api/group-rankings":
 		var ranking groupRankings
-		return json.Unmarshal(data, &ranking) == nil && slices.ContainsFunc(ranking.Groups, func(group groupRanking) bool {
-			return group.Total >= 15999
-		})
+		return json.Unmarshal(data, &ranking) == nil && slices.ContainsFunc(ranking.Groups, func(group groupRanking) bool { return group.GroupID == work.trafficGroup && group.Total >= 15999 })
 	}
 	return false
 }
 
+func (work *trafficWorkload) visits(tick int) [][]string {
+	// The home viewer keeps the trend open. Every fifth second users open
+	// the groups, history and channel pages, alternating service nodes.
+	pages := [][]string{
+		{"/api/group-rankings?period=7d&page=1&page_size=10", "/api/workbench/changes", "/api/workbench/config", "/api/workbench/filter",
+			fmt.Sprintf("/api/workbench/summary?groups=%d,%d", work.trafficGroup, work.generation.GroupID)},
+		{"/api/codex/requests?summary=1&page=1&page_size=10"},
+		{"/api/codex/channel-stats?minutes=30&page=1&page_size=10"},
+	}
+	if tick%15 == 0 {
+		pages = append(pages, []string{"/api/codex/overview/live?scope=current&minutes=5", "/api/codex/overview/trend?scope=current", "/api/codex/overview/period?scope=all&period=today&granularity=auto"})
+	}
+	return pages
+}
+
 func TestTrafficReadRejectsEmptyData(t *testing.T) {
-	for _, path := range []string{"/api/codex/overview", "/api/codex/requests", "/api/state", "/api/codex/channel-stats", "/api/group-rankings"} {
-		if validTrafficRead(path, []byte(`{}`), "node-a") {
-			t.Fatalf("empty data accepted: %s", path)
+	var work trafficWorkload
+	for _, paths := range work.visits(0) {
+		for _, path := range paths {
+			name, _, _ := strings.Cut(path, "?")
+			if work.validRead(name, []byte(`{}`), 0) {
+				t.Fatalf("empty data accepted: %s", name)
+			}
 		}
 	}
 }
@@ -421,17 +493,15 @@ func (work *trafficWorkload) watch(start, end time.Time, reads, subscriptions *t
 			subscriptions.record(began, work.read(ctx, index, "/api/codex/active-requests/events?scope=current"))
 		})
 	}
-	for tick := 0; time.Duration(tick)*time.Second < end.Sub(start); tick++ {
+	for tick := 0; time.Duration(tick)*time.Second < end.Sub(start); tick += 5 {
 		time.Sleep(time.Until(start.Add(time.Duration(tick) * time.Second)))
-		paths := []string{"/api/codex/overview?scope=current"}
-		if tick%5 == 0 {
-			paths = append(paths, "/api/state", "/api/codex/requests?page_size=10", "/api/codex/channel-stats", "/api/group-rankings?period=7d")
-		}
-		for index, path := range paths {
-			viewers.Go(func() {
-				began := reads.begin()
-				reads.record(began, work.read(work.t.Context(), (index+tick)%2, path))
-			})
+		for index, paths := range work.visits(tick) {
+			for _, path := range paths {
+				viewers.Go(func() {
+					began := reads.begin()
+					reads.record(began, work.read(work.t.Context(), (index+tick)%2, path))
+				})
+			}
 		}
 	}
 	viewers.Wait()
@@ -462,7 +532,7 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 	if before.queued != 0 {
 		work.t.Fatal("unexpected billing jobs before traffic phase")
 	}
-	result := trafficWork{Contract: "current", History: before.terminal, BacklogBefore: work.backlog()}
+	result := trafficWork{Contract: "workbench", History: before.terminal, BacklogBefore: work.backlog()}
 	if scenario == "mixed" {
 		if _, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1 WHERE id=1`); err != nil {
 			work.t.Fatal(err)

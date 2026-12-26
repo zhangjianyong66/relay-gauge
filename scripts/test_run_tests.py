@@ -21,6 +21,8 @@ from types import SimpleNamespace
 from check_mysql_faults import REQUIRED_SELF_TESTS
 import check_db_traffic
 from test_runner_coordination import CoordinationTests
+from test_db_traffic_views import TrafficViewTests
+from test_db_traffic_reads import ReadTrafficTests
 import run_tests
 import test_manifest
 import db_traffic
@@ -223,11 +225,13 @@ class TrafficTests(unittest.TestCase):
                 check_db_traffic.verify_report(report, True)
 
     def replay(self, directory, samples, resume=False, cleanup_error=False, smoke=True, interrupted_exit=None,
-               mixed_only=False, no_billing=''):
-        source = self.sample_report(smoke, no_billing=no_billing)
+               mixed_only=False, no_billing='', views=False):
+        source = TrafficViewTests().report(smoke) if views else self.sample_report(smoke, no_billing=no_billing)
         mode = ['--smoke'] if smoke else ['--baseline', 'HEAD']
         options = ['--mixed-only'] if mixed_only else ['--resume' if resume else '--checkpoint',
                                                        str(Path(directory) / 'traffic')]
+        if views:
+            options.append('--views')
         args = run_tests.parse_args(['db-traffic', *mode, *options])
         report = dict(mode=args.mode, parallel=args.parallel, status='pass', baseline=args.baseline)
         samples = iter(samples)
@@ -244,7 +248,7 @@ class TrafficTests(unittest.TestCase):
                 return json.dumps(dict(Package=test_manifest.TRAFFIC_GO_PACKAGE, Test=test, Action=action, Output=output))
 
             yield event('output', 'test_phase create_database 1000\n')
-            if test == test_manifest.TRAFFIC_WINDOW:
+            if test == (test_manifest.TRAFFIC_VIEWS if views else test_manifest.TRAFFIC_WINDOW):
                 window = next(samples)
                 if isinstance(window, KeyboardInterrupt):
                     process.poll = lambda: interrupted_exit
@@ -263,6 +267,8 @@ class TrafficTests(unittest.TestCase):
             return process
 
         frozen = {key: source['traffic'][key] for key in ('dirty', 'commits', 'runner', 'builds', 'fixtures')}
+        if views:
+            frozen.update({key: source['traffic'][key] for key in ('page_fixture', 'page_clients')})
         binaries = {'A': Path('B' if smoke else 'A'), 'B': Path('B')}
         with (redirect_stdout(None), patch.object(run_tests, 'temporary_mysql', mysql),
               patch.object(run_tests, 'snapshot', return_value=()), patch.object(run_tests, 'create_table_seconds', return_value=0),
@@ -597,6 +603,78 @@ class TrafficTests(unittest.TestCase):
                 check_db_traffic.verify_report(report)
         with patch.dict(report['traffic']['windows'][0]['Work'], DrainMS=5), self.assertRaises(ValueError):
             check_db_traffic.verify_report(report)
+
+    def test_views_overlay_is_not_an_ordinary_go_test_package(self):
+        files = ((db_traffic.VIEW_SOURCE, test_manifest.TRAFFIC_VIEWS),
+                 ('internal/relaygauge/db_traffic_reads_test.go', test_manifest.TRAFFIC_READS),
+                 ('internal/relaygauge/db_traffic_workload_test.go', test_manifest.TRAFFIC_WINDOW))
+        definitions = ''.join(f'HEAD:{path}\0func {name}(t *testing.T) {{}}\n' for path, name in files)
+        with patch.object(run_tests.evidence, 'git', return_value=definitions):
+            actual = run_tests.evidence.expected_go('full', None, SimpleNamespace(commit='HEAD'))
+        self.assertEqual(actual, {test_manifest.TRAFFIC_GO_PACKAGE + '/' + name for _, name in files[1:]})
+
+    def test_traffic_modes_are_exclusive_at_collection_and_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'views.json'
+            for args in (['--preflight'], ['--smoke', '--report', str(path)]):
+                with self.assertRaises(SystemExit):
+                    run_tests.parse_args(['db-traffic', '--views', '--reads', *args])
+            views = TrafficViewTests().report(True)
+            for protocol in (4, 'reads-2'):
+                with self.assertRaises(run_tests.evidence.Rejected):
+                    run_tests.evidence.verify_traffic(dict(baseline=None, traffic=dict(parameters=dict(protocol=protocol))))
+            path.write_text(json.dumps(views))
+            command = [sys.executable, '-I', '-B', check_db_traffic.__file__, '--smoke', str(path)]
+            for flags, code in [([], 1), (['--views'], 0), (['--reads'], 1), (['--views', '--reads'], 2)]:
+                result = subprocess.run([*command, *flags], capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
+    def test_weighted_report_binds_workbench_trajectory_only_to_new_fixture(self):
+        report = self.sample_report(False, no_billing='AB')
+        traffic = report['traffic']
+        traffic.update(fixtures={'A': db_traffic.P3_FIXTURE, 'B': 'b' * 64},
+                       contracts={'A': 'current', 'B': 'workbench'}, parameters=db_traffic.parameters(False, 8, workbench=True))
+        for window, run in zip(traffic['windows'], report['go_runs'][-50:]):
+            contract = traffic['contracts'][window['arm']]
+            for phase, count in [('Warmup', 192), ('Work', 480)]:
+                window[phase]['Contract'] = contract
+                if contract == 'workbench' and window['scenario'] in ('workspace', 'mixed'):
+                    window[phase]['Workspace'].update(Started=count, Completed=count)
+            run['window'] = db_traffic.evidence(window, 1)
+        check_db_traffic.verify_report(report)
+        self.assertIn('同一实时节点范围', db_traffic.contract_summary(traffic))
+        # 7d0ddc7 removed priceWake initialization without changing the reading schedule.
+        fixtures = {'A': '1694fe22acc9de3a6a910b1f668e885269c76d398d1da37b852cd542cecb4878',
+                    'B': '6a4f79e0bf007f327a27fa793586dad47b555ffadacae621bb881e8647e3fb25'}
+        with patch.dict(traffic, fixtures=fixtures):
+            check_db_traffic.verify_report(report)
+            with patch.dict(traffic['contracts'], A='workbench'), self.assertRaises(ValueError):
+                check_db_traffic.verify_report(report)
+        with patch.dict(traffic, parameters=db_traffic.parameters(False, 8)), self.assertRaises(ValueError):
+            check_db_traffic.verify_report(report)
+        with patch.dict(traffic, page_clients={}), self.assertRaises(ValueError):
+            check_db_traffic.verify_report(report)
+        with self.assertRaises(ValueError):
+            check_db_traffic.verify_report(report, views=True)
+
+    def test_workbench_trajectory_preserves_viewing_and_both_scope_guards(self):
+        report = self.sample_report(True, no_billing='AB')['traffic']
+        window = next(row for row in report['windows'] if row['scenario'] == 'mixed')
+        for phase in ('Warmup', 'Work'):
+            window[phase]['Contract'] = 'workbench'
+        self.assertIn('Work.workload', db_traffic.validate_work(window, True, 'workbench'))
+        for phase in ('Warmup', 'Work'):
+            window[phase]['Workspace'].update(Started=10, Completed=10)
+        self.assertEqual(db_traffic.validate_work(window, True, 'workbench'), [])
+        self.assertEqual(db_traffic.expected('mixed', 300, 'workbench'), (592, 480, 2, 1, 300000))
+        self.assertEqual(db_traffic.build_contracts({'A': db_traffic.P3_FIXTURE, 'B': 'b' * 64}),
+                         {'A': 'current', 'B': 'workbench'})
+        window['Nodes'][1]['Rows'][0]['Business'] = 'progress'
+        window['Work']['BillingCalls'] = 1
+        window['Warmup']['WatchMS'] -= 1
+        errors = db_traffic.validate_work(window, True, 'workbench')
+        self.assertEqual(set(errors), {'node.1.progress', 'Work.billing', 'Warmup.workload'})
 
     def test_current_scope_requires_no_progress_queries_and_proven_quiet_nodes(self):
         window = self.sample_report(True, no_billing='AB')['traffic']['windows'][0]
@@ -1249,7 +1327,9 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         scripts = self.repo / "scripts"
         scripts.mkdir()
         for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
-                     "db_traffic.py", "check_db_traffic.py", "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
+                     "db_traffic_reads.py", "test_db_traffic_reads.py",
+                     "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
+                     "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
                      "runner_preflight.py", "runner_evidence.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
@@ -2425,8 +2505,10 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(not selected['go_regex'] or any('DBTraffic' in regex for regex in selected['go_regex']))
 
     def test_traffic_runner_requires_full_suite_and_opt_in_windows(self):
-        self.assertTrue(self.select('scripts/db_traffic.py')['full'])
-        self.assertEqual(test_manifest.OPTIONAL_TESTS[test_manifest.TRAFFIC_WINDOW], 'benchmark')
+        for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', db_traffic.VIEW_SOURCE):
+            self.assertTrue(self.select(path)['full'])
+        for name in (test_manifest.TRAFFIC_WINDOW, test_manifest.TRAFFIC_READS):
+            self.assertEqual(test_manifest.OPTIONAL_TESTS[name], 'benchmark')
         self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))
 
     def test_traffic_scope_covers_cumulative_changes_and_comparison_errors(self):

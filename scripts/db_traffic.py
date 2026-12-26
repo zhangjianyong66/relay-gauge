@@ -5,16 +5,22 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 from typing import NamedTuple
 
-from test_manifest import FULL_RUNNER_PATHS, TRAFFIC_CALIBRATIONS, TRAFFIC_PACKAGE, TRAFFIC_WINDOW
+from test_manifest import FULL_RUNNER_PATHS, TRAFFIC_CALIBRATIONS, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW
 
 
+VIEW_SOURCE = 'testdata/db_traffic_views_test.go'
 SCENARIOS = ('idle', 'workspace', 'relay', 'mixed')
+VIEW_TARGETS = {'group-idle': [.80, .95], 'group-generating': [.50, .80], 'home': [.50, .70],
+                'view-mix': [.50, .70]}
+VIEW_LABELS = {'group-idle': '分组空闲', 'group-generating': '分组持续生成', 'home': '首页持续查看',
+               'view-mix': '工作台混合读取'}
 WRITES = ('StartWrite', 'RouteWrite', 'FinishWrite')
 OPERATIONS = ('Workspace', 'Subscriptions', 'Relay', *WRITES)
 COUNTS = ('SQL', 'Failed', 'Affected', 'BatchRows', 'Connect', 'Prepare', 'Close', 'Quit', 'Ping',
@@ -31,13 +37,21 @@ P0_FIXTURES = {
 
 
 P1_FIXTURE = '657e041c04e056a7ff28c0be4cd2f588ca433864aa1eb915b91ca9054f24c659'
+P3_FIXTURE = '2ac81f2f7e25ab6f6683ed3dfbb6aeb124db82a4ac3e2aa4f1d245fd19fc35b8'
+CURRENT_FIXTURES = {
+    P3_FIXTURE,
+    '1694fe22acc9de3a6a910b1f668e885269c76d398d1da37b852cd542cecb4878',  # 7d0ddc7
+}
+NODE_CONTRACTS = ('current', 'workbench')
 
 
 def build_contracts(fixtures):
     def identify(digest):
         if digest in P0_FIXTURES:
             return 'p0'
-        return 'no-billing' if digest == P1_FIXTURE else 'current'
+        if digest == P1_FIXTURE:
+            return 'no-billing'
+        return 'current' if digest in CURRENT_FIXTURES else 'workbench'
     return {arm: identify(digest) for arm, digest in fixtures.items()}
 
 
@@ -67,8 +81,8 @@ class Workload(NamedTuple):
     watch_ms: int
 
 
-def schedule(smoke):
-    for scenario in SCENARIOS:
+def schedule(smoke, *, views=False):
+    for scenario in (VIEW_TARGETS if views else SCENARIOS):
         count = (1 if smoke else 5) * (2 if scenario == 'mixed' else 1)
         for pair in range(1, count + 1):
             order = 'AB' if pair % 2 else 'BA'
@@ -143,14 +157,79 @@ def compile_test(path, env, source='.', *, flags=(), **options):
     subprocess.run(['go', 'test', *flags, '-c', '-o', path, TRAFFIC_PACKAGE], cwd=source, env=env, check=True, **options)
 
 
+def view_overlay(root, source, arm, frozen, contract):
+    # 只添加测试文件，不覆盖版本自带的校准、夹具或业务代码。
+    package = (source / TRAFFIC_PACKAGE).resolve()
+    browser = (source / 'web/app.js').read_text()
+    routes = (package / 'http.go').read_text()
+    if '/api/workbench/' in browser or '/api/workbench/' in routes:
+        if not all('/api/workbench/' + name in text for text in (browser, routes)
+                   for name in ('config', 'changes', 'filter', 'summary', 'events')) or '/api/state' in browser:
+            raise RuntimeError('分组页客户端和接口版本不一致')
+        client = 'workbench'
+    elif '/api/state' in browser and '/api/state' in routes:
+        client = 'state'
+    else:
+        raise RuntimeError('不能确认分组页读取契约')
+    overview = (source / 'web/relay-overview.js').read_text()
+    if (not all(path in text for text in (routes, overview)
+                for path in ('/api/codex/overview/period', '/api/codex/requests', '/api/codex/channel-stats'))
+            or not all('/api/group-rankings' in text for text in (browser, routes))):
+        raise RuntimeError('缺少页面读取接口')
+    live = [f'/api/codex/overview/{name}' in text for name in ('live', 'trend') for text in (overview, routes)]
+    legacy = '/api/codex/overview?' in overview and all(
+        '/api/codex/overview/' + name in text for name in ('cache', 'latency') for text in (overview, routes))
+    if any(live) != all(live) or legacy == all(live):
+        raise RuntimeError('首页客户端和接口版本不一致')
+    paged = ['summary: "1"' in overview, 'channelSnapshot' in overview, 'rankingSnapshot' in browser,
+             'query.Get("summary")' in routes, 'setHistoryPage' in (package / 'codex_channel_stats_http.go').read_text(),
+             'HistoryPage' in (package / 'group_rankings.go').read_text()]
+    if any(paged) != all(paged):
+        raise RuntimeError('请求、渠道、排名分页契约不完整')
+    profile = dict(Client=client, Overview='live' if all(live) else 'legacy', History='paged' if all(paged) else 'legacy')
+    frozen['page_clients'][arm] = profile
+    # 旧夹具没有管理端计数器；只为已声明相应契约的新版接入实测计数。
+    billing = ''
+    if contract != 'p0':
+        if f'Contract: "{contract}"' not in (package / 'db_traffic_workload_test.go').read_text():
+            raise RuntimeError('页面与原工作量契约不一致')
+        billing = f'result.Contract = "{contract}"; result.BillingCalls = work.billingCalls.Swap(0)'
+    adapter = root / f'client-{arm}.go'
+    adapter.write_text(f'''package relaygauge
+const pageClient = "{client}"
+const pageOverview = "{profile['Overview']}"
+const pageHistory = "{profile['History']}"
+const pageFixture = "{frozen['page_fixture']}"
+func finishPageBilling(work *trafficWorkload, result *trafficWork) {{ {billing} }}
+''')
+    overlay = root / f'views-{arm}.json'
+    files = {str(package / 'db_traffic_views_test.go'): str(root / 'views.go'),
+             str(package / 'db_traffic_client_test.go'): str(adapter)}
+    if any(Path(path).exists() for path in files):
+        raise RuntimeError('页面回放测试文件重名')
+    overlay.write_text(json.dumps({'Replace': files}))
+    return '-overlay=' + str(overlay)
+
+
 def build(root, env, args, frozen):
+    root = root.resolve()
     binaries, fixtures = {}, {}
-    for arm in ('AB' if args.baseline else 'B'):
-        source = (Path('.') if args.smoke and arm == 'B' else extract(root, frozen['commits'][arm], arm))
+    sources = {arm: Path('.') if args.smoke and arm == 'B' else extract(root, frozen['commits'][arm], arm)
+               for arm in ('AB' if args.baseline else 'B')}
+    if args.views:
+        shared = root / 'views.go'
+        shared.write_bytes((sources['B'] / VIEW_SOURCE).read_bytes())
+        frozen.update(page_fixture=digest_files([shared]), page_clients={})
+    for arm, source in sources.items():
         fixtures[arm] = digest_files(source / TRAFFIC_PACKAGE / name for name in
                                      ('db_traffic_test.go', 'db_traffic_workload_test.go'))
         binaries[arm] = root / arm
-        compile_test(binaries[arm], dict(env, GOWORK='off'), source, flags=('-trimpath', '-buildvcs=false'))
+        flags = ['-trimpath', '-buildvcs=false']
+        if args.views:
+            flags.append(view_overlay(root, source, arm, frozen, build_contracts(fixtures)[arm]))
+        compile_test(binaries[arm], dict(env, GOWORK='off'), source, flags=flags)
+    if args.views and not args.baseline:
+        frozen['page_clients']['A'] = frozen['page_clients']['B']
     if not args.baseline:
         binaries['A'], fixtures['A'] = binaries['B'], fixtures['B']
     frozen.update(fixtures=fixtures, runner=digest_files(sorted(FULL_RUNNER_PATHS)),
@@ -235,8 +314,9 @@ class Checkpoint:
 
 
 def capture(invoke, binary, env, scenario, pair, arm, smoke):
+    test = TRAFFIC_VIEWS if scenario in VIEW_TARGETS else TRAFFIC_WINDOW
     output = invoke(binary, dict(env, RELAYGAUGE_TEST_TRAFFIC=scenario,
-                                 RELAYGAUGE_TEST_TRAFFIC_SMOKE=str(int(smoke))), TRAFFIC_WINDOW)
+                                 RELAYGAUGE_TEST_TRAFFIC_SMOKE=str(int(smoke))), test)
     payload, = [line.split('DB_TRAFFIC ', 1)[1] for line in output.splitlines() if 'DB_TRAFFIC ' in line]
     return measure(json.loads(payload), scenario, pair, arm, smoke)
 
@@ -250,6 +330,8 @@ def measure(window, scenario, pair, arm, smoke):
         return {key: source[key] for key in COUNTS if nonnegative(source.get(key))}
 
     total = Counter(dict.fromkeys(COUNTS, 0))
+    if scenario in VIEW_TARGETS and not same_record(window.get('MainReady'), [True, True]):
+        missing.append('main-ready')
     if len(window['Nodes']) != 2:
         missing.append('nodes')
     for index, node in enumerate(window['Nodes']):
@@ -258,7 +340,7 @@ def measure(window, scenario, pair, arm, smoke):
         # independent proof that both main pools were metered before sampling.
         quiet = (smoke and scenario == 'idle' and not node['Rows'] and not any(node['Total'].values())
                  and same_record(window.get('MainReady'), [True, True])
-                 and all(window[phase].get('Contract') == 'current' for phase in ('Warmup', 'Work')))
+                 and all(window[phase].get('Contract') in NODE_CONTRACTS for phase in ('Warmup', 'Work')))
         required = set() if quiet else {'main'}
         if scenario in ('workspace', 'mixed') and (not smoke or index == 0):
             required.add('ranking')
@@ -269,6 +351,18 @@ def measure(window, scenario, pair, arm, smoke):
                 missing.append(f'node.{index}.pool')
             if values.get('SQL') and values.get('Sent') and values.get('Received'):
                 required.discard(row['Pool'])
+        if scenario in VIEW_TARGETS:
+            reads = set()
+            if scenario != 'home':
+                reads.add(('ranking', 'ranking'))
+            if scenario in ('home', 'view-mix'):
+                reads.add(('main', 'overview'))
+            if scenario == 'view-mix':
+                reads.update({('main', 'channels'), ('main', 'history')})
+            for row in node['Rows'] or []:
+                if row.get('Kind') == 'read' and all(row.get(key) for key in ('SQL', 'Sent', 'Received')):
+                    reads.discard((row['Pool'], row['Business']))
+            missing.extend(f'node.{index}.{business}' for _, business in sorted(reads))
         missing.extend(f'node.{index}.{pool}' for pool in sorted(required))
         if dict(subtotal) != counts(node['Total'], f'node.{index}.total'):
             missing.append(f'node.{index}.contributions')
@@ -331,25 +425,68 @@ def failures(work):
     return errors
 
 
-def expected(scenario, seconds):
+def expected(scenario, seconds, contract=None):
     relay = 2 * max(1, seconds - 4) if scenario in ('relay', 'mixed') else 0
     watch = scenario in ('workspace', 'mixed')
     requests = seconds + 4 * ((seconds + 4) // 5) if watch else 0
+    if watch and contract == 'workbench':
+        requests = 3 * ((seconds + 14) // 15) + 7 * ((seconds + 4) // 5)
     return Workload(relay, requests, 2 * int(watch), int(scenario == 'mixed'), seconds * 1000 if watch else 0)
 
 
-def validate_work(window, smoke, contract):
+def page_work(scenario, seconds, client):
+    home = scenario in ('home', 'view-mix')
+    generating = scenario == 'group-generating'
+    due = max(1, seconds // 10) if generating else 0
+    if generating:
+        rounds = 3 if seconds == 2 else (seconds + 1) // 2
+    else:
+        interval = 15 if home else 30 if client == 'workbench' else 5
+        rounds = max(1, seconds // interval)
+    streams = int(home) + int(scenario != 'home' and client == 'workbench')
+    return Workload(0, 2 * rounds, 2 * streams, due, seconds * 1000)
+
+
+def page_client(traffic, arm):
+    if traffic['parameters']['protocol'] == 4:
+        return dict(traffic['page_clients'][arm], Fixture=traffic['page_fixture'])
+
+
+def valid_page(work, expected, client, works, scenario):
+    page = work.get('Page')
+    if not isinstance(page, dict) or not nonnegative(page.get('MaxLagMS')) or page['MaxLagMS'] > 1000:
+        return False
+    mix = scenario == 'view-mix'
+    rounds = expected.reads
+    expected_page = dict(**client, Works=works, Calls=expected.due,
+                         Visible=2 * expected.due, Progress=2 * expected.due, MaxLagMS=page['MaxLagMS'],
+                         Home=rounds if scenario == 'home' or mix else 0, Groups=rounds if scenario != 'home' else 0,
+                         Lists=rounds if mix else 0, Channels=rounds if mix else 0,
+                         Rankings=rounds if mix else 2 * int(scenario != 'home'))
+    return (same_record(page, expected_page)
+            and expected.watch_ms <= work['WatchMS'] <= expected.watch_ms + 1000
+            and work['Workspace']['P95MS'] > 0 and not work['BacklogAtStop']
+            and (expected.watch_ms - 100 <= work['Subscriptions']['P95MS'] <= expected.watch_ms + 1000
+                 if expected.subscriptions else work['Subscriptions']['P95MS'] == 0))
+
+
+def validate_work(window, smoke, contract, client=None):
     errors = []
     warmup, duration = durations(smoke)
+    if (client is not None) != (window['scenario'] in VIEW_TARGETS):
+        return ['page']
+    if client is not None and window['Seconds'] < duration:
+        errors.append('duration')
     if window['Seconds'] > duration + 1:
         errors.append('duration')
     for index, node in enumerate(window['Nodes']):
-        if contract == 'current' and any(row['Business'] == 'progress' and row['SQL'] for row in node['Rows'] or []):
+        if contract in NODE_CONTRACTS and any(row['Business'] == 'progress' and row['SQL'] for row in node['Rows'] or []):
             errors.append(f'node.{index}.progress')
         if not smoke and not any(row['Business'] == 'lease' and row['Kind'] == 'read' and row['SQL']
                                  for row in node['Rows'] or []):
             errors.append(f'node.{index}.lease')
     history = 16000
+    works = 1002
     for phase, seconds in [('Warmup', warmup), ('Work', duration)]:
         work = window[phase]
         invalid = failures(work)
@@ -361,7 +498,17 @@ def validate_work(window, smoke, contract):
             continue
         actual = Workload(work['Relay']['Started'], work['Workspace']['Started'], work['Subscriptions']['Started'],
                           work['Due'], work['WatchMS'])
-        if actual != expected(window['scenario'], seconds) or work['History'] != history:
+        if client is not None:
+            target = page_work(window['scenario'], seconds, client['Client'])
+            if not valid_page(work, target, client, works, window['scenario']):
+                errors.append(f'{phase}.page')
+            works += target.due
+            actual = actual._replace(watch_ms=target.watch_ms)  # 实测观看时间已按范围核验
+        else:
+            target = expected(window['scenario'], seconds, contract)
+            if 'Page' in work:
+                errors.append(f'{phase}.page')
+        if actual != target or work['History'] != history:
             errors.append(f'{phase}.workload')
         if any(work[key]['Started'] != actual.relay for key in WRITES):
             errors.append(f'{phase}.writes')
@@ -369,7 +516,7 @@ def validate_work(window, smoke, contract):
             valid = ('Contract' not in work and 'BillingCalls' not in work
                      and work['Matched'] == work['Queued'] == actual.relay)
         else:
-            valid = (contract in ('no-billing', 'current') and work.get('Contract') == contract
+            valid = (contract in ('no-billing', *NODE_CONTRACTS) and work.get('Contract') == contract
                      and nonnegative(work.get('BillingCalls'))
                      and work['BillingCalls'] == work['Matched'] == work['Queued'] == 0)
         if not valid:
@@ -393,18 +540,22 @@ def paired_p95(windows):
 def evaluate(traffic):
     windows = traffic['windows']
     plan = [(window['scenario'], window['pair'], window['arm']) for window in windows]
-    if plan != list(schedule(traffic['smoke'])):
+    views = traffic.get('parameters', {}).get('protocol') == 4
+    if plan != list(schedule(traffic['smoke'], views=views)):
         return '不可判定'
     for window in windows:
         prefix = f"{window['scenario']}.{window['pair']}.{window['arm']}"
         contract = contract_for(traffic, window['arm'])
-        traffic['errors'].extend(f'{prefix}.{error}' for error in validate_work(window, traffic['smoke'], contract))
-    comparisons = {'overall': compare(windows)}
-    for scenario in SCENARIOS:
+        errors = validate_work(window, traffic['smoke'], contract, page_client(traffic, window['arm']))
+        traffic['errors'].extend(f'{prefix}.{error}' for error in errors)
+    comparisons = {} if views else {'overall': compare(windows)}
+    for scenario in (VIEW_TARGETS if views else SCENARIOS):
         group = [window for window in windows if window['scenario'] == scenario]
         comparisons[scenario] = compare(group)
     traffic['comparisons'] = comparisons
     traffic['write_p95_ms'] = paired_p95(windows)
+    if views:
+        return evaluate_pages(traffic)
     if traffic['errors']:
         return '业务失败'
     if any(window['gaps'] for window in windows) or traffic['smoke']:
@@ -423,6 +574,56 @@ def evaluate(traffic):
             if ratio < target:
                 return '未达标'
     return '整体及空闲流量达标'
+
+
+def evaluate_pages(traffic):
+    reason = None
+    if traffic['errors']:
+        reason = '业务失败'
+    elif traffic['smoke'] or any(window['gaps'] for window in traffic['windows']):
+        reason = '不可判定'
+    elif not traffic['paired_versions'] or any(traffic[key]['A'] == traffic[key]['B'] for key in ('commits', 'builds')):
+        reason = '同版基线'
+    outcomes = set()
+    for scenario, targets in VIEW_TARGETS.items():
+        comparison = traffic['comparisons'][scenario]
+        reductions = [comparison[key].get('reduction') for key in ('sql', 'bytes')]
+        outcome = '不可判定' if None in reductions else (
+            '达标' if all(value >= limit for value, limit in zip(reductions, targets)) else '未达标')
+        comparison['verdict'] = reason or outcome
+        outcomes.add(outcome)
+    return reason or ('不可判定' if '不可判定' in outcomes else '页面专项未达标' if '未达标' in outcomes else '页面专项达标')
+
+
+def largest_business(summary, key):
+    totals = Counter()
+    for row in summary['by_sql']:
+        if not re.fullmatch('[a-z_]+', row['business']):
+            raise ValueError('无效业务标签')
+        totals[row['business']] += row[key]
+    name, count = totals.most_common(1)[0]
+    return f'{name} {count / totals.total():.2%}'
+
+
+def page_lines(traffic):
+    yield f"共用页面夹具：`{traffic['page_fixture']}`；以下计数仅含采样阶段。"
+    for scenario, (sql, volume) in VIEW_TARGETS.items():
+        result = traffic['comparisons'][scenario]
+        yield (f"{VIEW_LABELS[scenario]}：SQL/s {describe(result['sql'])}（目标 ≥{sql:.0%}），"
+               f"双向字节{describe(result['bytes'])}（目标 ≥{volume:.0%}），{result['verdict']}。")
+        for arm in 'AB':
+            work = [w['Work'] for w in traffic['windows'] if w['scenario'] == scenario and w['arm'] == arm]
+            overview = sum(row['SQL'] for row in result[arm]['by_sql'] if row['business'] == 'overview')
+            profile = '/'.join(traffic['page_clients'][arm][key] for key in ('Client', 'Overview', 'History'))
+            counts = '/'.join(str(sum(w['Page'][key] for w in work))
+                              for key in ('Home', 'Groups', 'Rankings', 'Lists', 'Channels'))
+            yield (f"{arm}（{profile}）：观看 {sum(w['WatchMS'] for w in work)} ms，"
+                   f"订阅 {sum(w['Subscriptions']['Completed'] for w in work)}，"
+                   f"首页/分组/排名/请求/渠道 {counts}，生成 {sum(w['Generated'] for w in work)} 次，"
+                   f"两端展示 {sum(w['Page']['Visible'] for w in work)} 次，"
+                   f"轮次 P95 窗口最大值 {max(w['Workspace']['P95MS'] for w in work):.2f} ms，"
+                   f"概览 SQL {overview}（已计入），最大贡献 SQL：{largest_business(result[arm], 'SQL')}，"
+                   f"双向字节：{largest_business(result[arm], 'bytes')}。")
 
 
 def attempt_summary(traffic, *, verified):
@@ -445,10 +646,14 @@ def describe(delta):
 
 def contract_summary(traffic):
     a, b = (contract_for(traffic, arm) for arm in 'AB')
+    if traffic['parameters']['protocol'] == 4:
+        return f'查账与进度契约：A={a}，B={b}。页面工作量按各端客户端单独核验，不参与整体加权。'
     summary = f'工作量契约：A={a}，B={b}。'
     if a != b:
         overall = traffic['comparisons']['overall']
-        scope = '查账' if 'current' not in (a, b) else ('查账及实时节点' if 'p0' in (a, b) else '实时节点')
+        if a in NODE_CONTRACTS and b in NODE_CONTRACTS:
+            return summary + '同一实时节点范围，按版本核验工作台读取轨迹。'
+        scope = '查账' if not {a, b}.intersection(NODE_CONTRACTS) else ('查账及实时节点' if 'p0' in (a, b) else '实时节点')
         summary += (f"{scope}范围变化对照（非同范围调度收益）：SQL/s {describe(overall['sql'])}，"
                     f"双向字节{describe(overall['bytes'])}。")
     return summary
@@ -463,6 +668,11 @@ def print_comparisons(traffic):
             print(scenario, arm, f"SQL/s={summary['sql_per_second']:.3f}",
                   f"↑{counts['Sent']} ↓{counts['Received']} 合计={summary['bytes']}")
         print(scenario, 'SQL/s', describe(comparison['sql']), '双向字节', describe(comparison['bytes']))
+    if 'overall' not in traffic['comparisons']:
+        for line in page_lines(traffic):
+            print(line)
+        print('页面专项判定：', traffic['verdict'], '未覆盖：', '、'.join(traffic['untested']))
+        return
     for arm in 'AB':
         summary = traffic['comparisons']['overall'][arm]
         for key in ('by_sql', 'by_bytes'):
@@ -473,12 +683,19 @@ def print_comparisons(traffic):
     print('流量判定：', traffic['verdict'], '未覆盖：', '、'.join(traffic['untested']))
 
 
-def parameters(smoke, parallel, *, mixed_only=False, protocol=3):
+def parameters(smoke, parallel, *, mixed_only=False, protocol=3, views=False, workbench=False):
     warmup, duration = durations(smoke)
+    if views:
+        return dict(protocol=4, parallel=parallel, warmup=warmup, duration=duration, history=16000,
+                    scenarios={name: list(targets) for name, targets in VIEW_TARGETS.items()},
+                    plan=[list(slot) for slot in schedule(smoke, views=True)])
     scenarios = ('mixed',) if mixed_only else SCENARIOS
-    return dict(protocol=protocol, parallel=parallel, warmup=warmup, duration=duration, history=16000,
-                scenarios={name: expected(name, duration)._asdict() for name in scenarios},
-                plan=[list(slot) for slot in schedule(smoke) if slot[0] in scenarios])
+    result = dict(protocol=protocol, parallel=parallel, warmup=warmup, duration=duration, history=16000,
+                  scenarios={name: expected(name, duration)._asdict() for name in scenarios},
+                  plan=[list(slot) for slot in schedule(smoke) if slot[0] in scenarios])
+    if workbench:
+        result['workbench_scenarios'] = {name: expected(name, duration, 'workbench')._asdict() for name in scenarios}
+    return result
 
 
 def open_checkpoint(args, manifest):
@@ -503,7 +720,7 @@ def collect(args, env, report, invoke, binaries, checkpoint, saved):
             if record is not None:
                 window = measure(record['window'], scenario, pair, arm, args.smoke)
                 if (not same_record(window, record['window']) or record['run']['build'] != binaries[arm].name
-                        or record['run']['test'] != TRAFFIC_WINDOW
+                        or record['run']['test'] != (TRAFFIC_VIEWS if args.views else TRAFFIC_WINDOW)
                         or not same_record(record['run'].get('window'), evidence(window, attempt + 1))):
                     raise RuntimeError('断点窗口顺序或计量不匹配')
                 report['go_runs'].append(record['run'])
@@ -513,7 +730,7 @@ def collect(args, env, report, invoke, binaries, checkpoint, saved):
                 report['go_runs'][-1]['window'] = evidence(window, attempt + 1)
                 if checkpoint:
                     checkpoint.save(dict(window=window, run=report['go_runs'][-1]))
-            errors = validate_work(window, args.smoke, traffic['contracts'][arm])
+            errors = validate_work(window, args.smoke, traffic['contracts'][arm], page_client(traffic, arm))
             if not window['gaps'] or errors or attempt == MAX_RETRIES:
                 break
             traffic['discarded'].append(window)
@@ -536,6 +753,8 @@ def run(args, env, report, invoke, frozen, database):
                                        paired_versions=bool(args.baseline), verdict='不可判定',
                                        untested=['实际部署', 'TLS', '工作台各专项', '完整长周期任务'])
     traffic['batches'] = []
+    if args.views:
+        traffic['untested'] = ['实际部署', 'TLS', '浏览器', '单次读取预算', '加权负载', '完整长周期任务']
     if args.mixed_only:
         try:
             available_cpus = len(os.sched_getaffinity(0))
@@ -549,9 +768,11 @@ def run(args, env, report, invoke, frozen, database):
         binaries = build(Path(directory), env, args, frozen)
         try:
             with database:
+                contracts = build_contracts(frozen['fixtures'])
                 manifest = dict(**frozen, paired_versions=bool(args.baseline), smoke=args.smoke,
-                                contracts=build_contracts(frozen['fixtures']),
-                                parameters=parameters(args.smoke, args.parallel, mixed_only=args.mixed_only),
+                                contracts=contracts,
+                                parameters=parameters(args.smoke, args.parallel, mixed_only=args.mixed_only, views=args.views,
+                                                      workbench='workbench' in contracts.values()),
                                 storage=report['mysql_storage'],
                                 interpolate=env.get('RELAYGAUGE_TEST_INTERPOLATE') == '1')
                 traffic.update(manifest)
