@@ -71,6 +71,7 @@ type modelsRequest struct {
 }
 
 type benchmarkHandler struct {
+	readCache      workspaceReadCache
 	store          httpStore
 	relay          *relayService
 	responses      *responses.Proxy
@@ -123,6 +124,9 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", sitePolicy)
+	if workspaceMutation(r) {
+		w = &workspaceMutationWriter{ResponseWriter: w, cache: &h.readCache}
+	}
 
 	switch r.URL.EscapedPath() {
 	case "/v1/responses", "/v1/models", "/v1/chat/completions":
@@ -205,6 +209,11 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "请先输入访问密码。")
 		return
 	}
+	h.readCache.serve(w, r, h.getAuthenticated)
+}
+
+func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.EscapedPath()
 	switch path {
 	case "/feishu.js":
 		writeAsset(w, path[1:], "text/javascript")
