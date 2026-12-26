@@ -128,6 +128,8 @@ GITLEAKS_SUITES = {
     "scripts/test_security_hooks.py": HOOK_INPUTS,
     "scripts/test_security_hooks_repair.py": HOOK_INPUTS | {
         "scripts/repair_security_hooks.py", "scripts/test_security_hooks.py"},
+    "scripts/test_preflight_check.py": GITHUB_INPUTS | HOOK_INPUTS | {
+        "scripts/preflight_check.py", "scripts/test_security_hooks.py"},
 }
 PYTHON_SUITES = {
     "scripts/test_issue_check.py": GITHUB_INPUTS,

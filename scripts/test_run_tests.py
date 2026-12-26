@@ -618,9 +618,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py"}
+    preflight = "scripts/test_preflight_check.py"
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", preflight}
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
-                "scripts/test_security_hooks_repair.py"}
+                "scripts/test_security_hooks_repair.py", preflight}
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -680,6 +681,7 @@ class Example(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_formal_requires_explicit_clean_revision_and_new_report(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         (self.repo / "scripts/issue_check.py").write_text("pass\n")
         commit = self.commit()
@@ -706,6 +708,7 @@ class Example(unittest.TestCase):
             self.assertNotEqual(self.command("affected", "--formal", *flags, "--report", target).returncode, 0)
 
     def test_git_checks_stop_formal_execution_between_suites(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         suite = self.repo / "scripts/test_delivery_check.py"
         with suite.open("a") as stream:
@@ -741,6 +744,7 @@ class Example(unittest.TestCase):
         return result.stdout
 
     def test_verification_binds_original_commit_base_and_conditions(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         (self.repo / "scripts/issue_check.py").write_text("pass\n")
         commit = self.commit()
@@ -758,6 +762,7 @@ class Example(unittest.TestCase):
         self.verify(dict(report, formal=False), commit, code=1)
 
     def test_formal_replays_selection_and_requires_completed_stages(self):
+        self.gitleaks("8.30.1")
         base = self.commit()
         (self.repo / "README.md").touch()
         self.commit()
@@ -1156,7 +1161,24 @@ printf'''))
         sample = self.github | self.security
         self.assertCountEqual([suite for suite in plan["python_tests"] if suite in sample], expected)
 
-    def test_shared_github_changes_explain_both_suites_once(self):
+    def test_preflight_requires_its_own_source_and_hook_fixture(self):
+        for source in ("scripts/preflight_check.py", self.preflight, "scripts/test_security_hooks.py",
+                       "scripts/commit_preflight.py", "scripts/security_hooks.py"):
+            with self.subTest(source=source):
+                path = self.repo / source
+                original = path.read_bytes() if path.exists() else None
+                path.write_text("pass\n")
+                expected = {self.preflight} if source in (self.preflight, "scripts/preflight_check.py") else (
+                    self.security - {"scripts/test_check_sensitive.py"})
+                plan = self.preview()
+                self.assert_sample_selection(plan, expected)
+                self.assertTrue(any(source in reason and self.preflight in reason for reason in plan["reasons"]))
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+
+    def test_shared_github_changes_explain_all_suites_once(self):
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
@@ -1265,7 +1287,7 @@ class Extra(unittest.TestCase):
             self.assertEqual(result.stdout.splitlines().count(f"executed {extra}"), 1)
         shutil.copy2("scripts/test_run_tests.py", self.repo / "scripts/test_run_tests.py")
         check = subprocess.run([sys.executable, "scripts/test_run_tests.py",
-                                "DeliverySelectionTests.test_shared_github_changes_explain_both_suites_once"],
+                                "DeliverySelectionTests.test_shared_github_changes_explain_all_suites_once"],
                                cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=20)
         self.assertEqual(check.returncode, 0, check.stderr)
 
