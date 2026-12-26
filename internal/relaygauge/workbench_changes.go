@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -94,9 +95,15 @@ func (h *benchmarkHandler) workbenchEvents(w http.ResponseWriter, r *http.Reques
 type workbenchQuery func(context.Context, *sql.Tx) (any, error)
 
 func (s *store) workbenchRead(r *http.Request, read workbenchQuery) (any, error) {
-	path := r.URL.Path
+	u := *r.URL
+	scope := bulkRead
+	if u.Path == "/api/workbench/changes" {
+		scope = smallRead
+	}
 	return s.shareWorkbenchRead(r, func(ctx context.Context, revision uint64) (any, error) {
-		return s.readWorkbenchSnapshot(ctx, path, revision, read)
+		return pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
+			return s.workbenchSession(ctx, conn, u, revision, read)
+		})
 	})
 }
 
@@ -184,51 +191,94 @@ type workbenchFlight struct {
 	err        error
 }
 
-func (s *store) readWorkbenchSnapshot(ctx context.Context, path string, revision uint64, read workbenchQuery) (any, error) {
-	scope := bulkRead
-	if path == "/api/workbench/changes" {
-		scope = smallRead
-	}
-	return pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
-		return s.workbenchSession(ctx, conn, path, revision, read)
-	})
+// Both a borrowed connection and its read-only transaction can run the
+// identity check and the single statement used by summary.
+type workbenchReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, path string, revision uint64, read workbenchQuery) (any, error) {
-	var server, database, account, id string
-	var sealed []byte
-	var owner sql.NullInt64
-	err := conn.QueryRowContext(ctx, `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check,IS_USED_LOCK(?)
- FROM relaygauge_database_identity WHERE id=1`, instanceLockPrefix+s.instanceID).Scan(&server, &database, &account, &id, &sealed, &owner)
+type workbenchSettings struct {
+	autocommit bool
+	isolation  string
+}
+
+func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, revision uint64, read workbenchQuery) (any, error) {
+	var summary *workbenchSettings
+	if u.Path == "/api/workbench/summary" {
+		summary = &workbenchSettings{}
+	}
+	err := s.checkWorkbenchSession(ctx, conn, summary)
+	if summary != nil && !summary.autocommit {
+		// Never return an implicit transaction to the pool, even on rejection.
+		defer discardConnection(conn)
+	}
 	if err != nil {
-		if disconnected(err) {
-			return nil, err
-		}
-		if (errors.Is(err, sql.ErrNoRows) || missingTable(err)) && s.guard != nil {
-			return nil, s.guard.reject(errIdentityMissing)
-		}
-		return nil, errStoreUnavailable
+		return nil, err
 	}
-	if err = s.target.matchConnection(server, database, account); err != nil {
-		return nil, s.guard.reject(err)
-	}
-	if err = s.matchIdentity(s.target, id, sealed); err != nil {
-		return nil, s.guard.reject(err)
-	}
-	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
-		// Confirm on the lock-owning session before stopping this instance.
-		signalBackground(s.leaseWake)
-		return nil, errStoreUnavailable
-	}
-	if path == "/api/workbench/changes" {
+	if u.Path == "/api/workbench/changes" {
 		return workChanges(ctx, conn, revision)
+	}
+	if summary != nil {
+		// The single non-locking SELECT sees one committed statement snapshot.
+		if summary.autocommit && (summary.isolation == "READ-COMMITTED" || summary.isolation == "REPEATABLE-READ") {
+			return workSummary(ctx, conn, u.Query())
+		}
+		if !summary.autocommit {
+			// End the identity read before BeginTx sets the next isolation level.
+			if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+				return nil, err
+			}
+		}
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if summary != nil {
+		// The initial identity read may have used a stale or dirty snapshot.
+		if err := s.checkWorkbenchSession(ctx, tx, nil); err != nil {
+			return nil, err
+		}
+		return workSummary(ctx, tx, u.Query())
+	}
 	return read(ctx, tx)
+}
+
+func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, settings *workbenchSettings) error {
+	var server, database, account, id string
+	var sealed []byte
+	var owner sql.NullInt64
+	query := `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check,IS_USED_LOCK(?)`
+	dest := []any{&server, &database, &account, &id, &sealed, &owner}
+	if settings != nil {
+		query += `,@@autocommit,@@transaction_isolation`
+		dest = append(dest, &settings.autocommit, &settings.isolation)
+	}
+	err := db.QueryRowContext(ctx, query+`
+ FROM relaygauge_database_identity WHERE id=1`, instanceLockPrefix+s.instanceID).Scan(dest...)
+	if err != nil {
+		if disconnected(err) {
+			return err
+		}
+		if (errors.Is(err, sql.ErrNoRows) || missingTable(err)) && s.guard != nil {
+			return s.guard.reject(errIdentityMissing)
+		}
+		return errStoreUnavailable
+	}
+	if err = s.target.matchConnection(server, database, account); err != nil {
+		return s.guard.reject(err)
+	}
+	if err = s.matchIdentity(s.target, id, sealed); err != nil {
+		return s.guard.reject(err)
+	}
+	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
+		// Confirm on the lock-owning session before stopping this instance.
+		signalBackground(s.leaseWake)
+		return errStoreUnavailable
+	}
+	return nil
 }
 
 // A single statement also fixes the version and the queue at one snapshot.

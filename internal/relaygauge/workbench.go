@@ -21,13 +21,13 @@ func (h *benchmarkHandler) getWorkbench(w http.ResponseWriter, r *http.Request) 
 		writeError(w, 503, "工作台暂不可用。")
 		return
 	}
-	path, q := r.URL.Path, r.URL.Query()
+	u := *r.URL
 	result, err := s.workbenchRead(r, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		switch path {
+		switch u.Path {
 		case "/api/workbench/history":
-			return workHistory(ctx, tx, q)
+			return workHistory(ctx, tx, u.Query())
 		case "/api/workbench/review":
-			return workReview(ctx, tx, q.Get("id"))
+			return workReview(ctx, tx, u.Query().Get("id"))
 		case "/api/workbench/filter":
 			failed, err := loadLatestFailedGroupJudgments(ctx, tx)
 			if err != nil {
@@ -41,20 +41,6 @@ func (h *benchmarkHandler) getWorkbench(w http.ResponseWriter, r *http.Request) 
 			}
 			slices.Sort(ids)
 			return workFilter(ctx, tx, ids)
-		case "/api/workbench/summary":
-			ids := strings.Split(q.Get("groups"), ",")
-			if len(ids) > 200 {
-				return nil, validationError("每页最多 200 个分组。")
-			}
-			groups := make([]int64, 0, len(ids))
-			for _, raw := range ids {
-				id, err := strconv.ParseInt(raw, 10, 64)
-				if err != nil || id <= 0 {
-					return nil, validationError("分组编号无效。")
-				}
-				groups = append(groups, id)
-			}
-			return workSummary(ctx, tx, groups, q.Get("model"))
 		case "/api/workbench/config":
 			var version int64
 			if err := tx.QueryRowContext(ctx, "SELECT config FROM workbench_versions WHERE id=1").Scan(&version); err != nil {
@@ -72,7 +58,7 @@ func (h *benchmarkHandler) getWorkbench(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	if err == sql.ErrNoRows && (path == "/api/workbench/history" || path == "/api/workbench/review") {
+	if err == sql.ErrNoRows && (u.Path == "/api/workbench/history" || u.Path == "/api/workbench/review") {
 		writeError(w, 404, "作品不存在。")
 		return
 	}
@@ -88,11 +74,25 @@ const workScopeSQL = ` FROM runs r JOIN run_groups rg ON rg.run_id=r.id
  LEFT JOIN run_detection d ON d.run_id=r.id `
 const visibleWorkSQL = `(g.active=1 OR EXISTS(SELECT 1 FROM relay_group_bindings b WHERE b.group_id=g.id))`
 
-// Reduce to the last success and last manual judgment per model in MySQL.
-// A group only needs a single thumbnail, even if many models have evidence.
-func workSummary(ctx context.Context, tx *sql.Tx, groups []int64, model string) (any, error) {
+func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, error) {
+	ids := strings.Split(q.Get("groups"), ",")
+	if len(ids) > 200 {
+		return nil, validationError("每页最多 200 个分组。")
+	}
+	groups := make([]int64, 0, len(ids))
+	for _, raw := range ids {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, validationError("分组编号无效。")
+		}
+		groups = append(groups, id)
+	}
+	model := q.Get("model")
+
+	// Reduce to the last success and last manual judgment per model in MySQL.
+	// A group only needs a single thumbnail, even if many models have evidence.
 	data, _ := json.Marshal(groups)
-	rows, err := tx.QueryContext(ctx, `WITH ranked AS (
+	rows, err := db.QueryContext(ctx, `WITH ranked AS (
  SELECT r.id,r.station_id,rg.group_id,r.model,r.created_at,r.status,d.judgment,d.timed_out,
  ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model,r.status ORDER BY `+workTimeSQL+` DESC,r.id DESC) AS latest,
  ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model,r.status ORDER BY d.judgment IS NULL,`+workTimeSQL+` DESC,r.id DESC) AS judged

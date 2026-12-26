@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -307,7 +308,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 	if ranking.Load()-before != 4 {
 		t.Fatal("missing bulk routing for aggregates")
 	}
-	if _, err = s.readWorkbenchSnapshot(ctx, "/api/workbench/changes", 0, nil); err != nil {
+	if _, err = s.workbenchRead(httptest.NewRequestWithContext(ctx, "GET", "/api/workbench/changes", nil), nil); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.withConnection(func(ctx context.Context, c *sql.Conn) error { return c.PingContext(ctx) }); err != nil {

@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -86,7 +87,8 @@ func TestWorkbenchMySQL(t *testing.T) {
 		benchmarkState
 		Groups []detectionConclusion `json:"groups"`
 	}
-	get(fmt.Sprintf("/api/workbench/summary?groups=%d", group), 200, &summary)
+	summaryPath := fmt.Sprintf("/api/workbench/summary?groups=%d", group)
+	get(summaryPath, 200, &summary)
 	if len(summary.Runs) != 1 || summary.Runs[0].ID != 8 || len(summary.DetectionConclusions) != 2 || len(summary.Groups) != 1 {
 		t.Fatal("expected one current-page thumbnail and separate model conclusions")
 	}
@@ -239,7 +241,7 @@ func TestWorkbenchMySQL(t *testing.T) {
  SELECT i,?,'演示','','gpt-5.0','2025-12-01T00:00:00Z','success',REPEAT('x',4096) FROM n`, station.ID)
 	exec(`INSERT INTO run_groups(run_id,group_id,group_name) SELECT id,?,'组' FROM runs WHERE id>10`, group)
 	get(path, 200, &first)
-	get(fmt.Sprintf("/api/workbench/summary?groups=%d", group), 200, &summary)
+	get(summaryPath, 200, &summary)
 	get("/api/state", 200, &legacy)
 	if len(first.Runs) != 4 || len(summary.Runs) != 1 || summary.Runs[0].ID != 8 || len(legacy.Runs) != 310 {
 		t.Fatal("history growth changed page bounds or truncated legacy works")
@@ -319,11 +321,29 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	db.SetMaxOpenConns(maxOpen)
 	get(path, 200, &first)
+
+	// A failed bulk connection must not let a stale main-pool snapshot
+	// authorize a summary after the database identity changed.
+	settings.Socket = t.TempDir() + "/missing"
+	offline, err := settings.openPool(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offline.Close()
+	reader.rankingDB, reader.selectiveReads, reader.allowPoolFallback = offline, true, true
+	if _, err := pool.Exec("SET autocommit=0"); err != nil {
+		t.Fatal(err)
+	}
 	var original []byte
-	if err := db.QueryRow("SELECT key_check FROM relaygauge_database_identity").Scan(&original); err != nil {
+	if err := pool.QueryRow("SELECT key_check FROM relaygauge_database_identity").Scan(&original); err != nil {
 		t.Fatal(err)
 	}
 	exec(`UPDATE relaygauge_database_identity SET key_check='invalid'`)
+	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, summaryPath, nil), session)
+	if resp.Code != 503 || reader.fallbackUntil.Load() == 0 {
+		t.Fatalf("expected identity rejection on pool fallback, HTTP %d", resp.Code)
+	}
+	get(summaryPath, 503, nil)
 	get(path, 503, nil)
 	exec(`UPDATE relaygauge_database_identity SET key_check=?`, original)
 	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
@@ -331,10 +351,75 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	get(summaryPath, 503, nil)
 	get("/api/workbench/changes", 503, nil)
 	select {
 	case <-s.lost():
 	case <-time.After(time.Second):
 		t.Fatal("lost work lease must stop the instance")
+	}
+}
+
+func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
+	b := newReadBenchmark(t, 200)
+	h, closeHandler := b.handler(t, "node-a")
+	defer closeHandler()
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	// Keep a competing review and multiplier change uncommitted while the
+	// authenticated reader uses a separate, warmed session.
+	writer, err := b.main.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	b.main.SetMaxIdleConns(1)
+	read := func(scene string, transaction bool) []byte {
+		t.Helper()
+		b.config.meter.Drain()
+		resp := callWeb(h, httptest.NewRequest(http.MethodGet, b.path(scene, 0), nil), cookie)
+		if resp.Code != http.StatusOK || !b.matches(scene, 0, resp.Body.Bytes()) {
+			t.Fatalf("%s: expected committed data, HTTP %d", scene, resp.Code)
+		}
+		sample := b.config.meter.Drain()
+		if !transaction && sample.Total.SQL != 2 {
+			t.Errorf("%s: expected only session check and summary, got %d statements", scene, sample.Total.SQL)
+		}
+		var controls int64
+		for _, row := range sample.Rows {
+			if row.Business == "transaction" {
+				controls += row.SQL
+			}
+		}
+		if transaction && controls < 2 || !transaction && controls != 0 {
+			t.Errorf("%s: %d transaction statements, want explicit transaction = %t", scene, controls, transaction)
+		}
+		return resp.Body.Bytes()
+	}
+	if err := b.main.PingContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	committed := read("summary", false)
+	if _, err := writer.Exec(`UPDATE run_detection d JOIN run_groups g ON g.run_id=d.run_id SET d.judgment='fail',g.multiplier=9 WHERE d.run_id=?`, b.works); err != nil {
+		t.Fatal(err)
+	}
+	read("config", true)
+	read("filter", true)
+	read("works", true)
+	for _, tc := range []struct {
+		setting     string
+		transaction bool
+	}{
+		{"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", false},
+		{"SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", true},
+		{"SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE", true},
+		{"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", false},
+		{"SET autocommit=0", true},
+	} {
+		if _, err := b.main.Exec(tc.setting); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(read("summary", tc.transaction), committed) {
+			t.Fatalf("%s changed the summary", tc.setting)
+		}
 	}
 }
