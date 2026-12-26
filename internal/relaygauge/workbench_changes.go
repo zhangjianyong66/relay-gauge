@@ -192,7 +192,7 @@ type workbenchFlight struct {
 }
 
 // Both a borrowed connection and its read-only transaction can run the
-// identity check and the single statement used by summary or filter.
+// identity check and single-statement workbench reads.
 type workbenchReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -206,36 +206,30 @@ type workbenchSettings struct {
 func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, revision uint64, read workbenchQuery) (any, error) {
 	var single func(workbenchReader) (any, error)
 	switch u.Path {
+	case "/api/workbench/changes":
+		single = func(db workbenchReader) (any, error) { return workChanges(ctx, db, revision) }
 	case "/api/workbench/summary":
 		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
 	case "/api/workbench/filter":
 		single = func(db workbenchReader) (any, error) { return workFilter(ctx, db) }
 	}
-	var settings *workbenchSettings
-	if single != nil {
-		settings = &workbenchSettings{}
-	}
-	err := s.checkWorkbenchSession(ctx, conn, settings)
-	if settings != nil && !settings.autocommit {
+	var settings workbenchSettings
+	err := s.checkWorkbenchSession(ctx, conn, &settings)
+	if !settings.autocommit {
 		// Never return an implicit transaction to the pool, even on rejection.
 		defer discardConnection(conn)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if u.Path == "/api/workbench/changes" {
-		return workChanges(ctx, conn, revision)
+	canReadCommittedSnapshot := settings.autocommit && (settings.isolation == "READ-COMMITTED" || settings.isolation == "REPEATABLE-READ")
+	if single != nil && canReadCommittedSnapshot {
+		return single(conn)
 	}
-	if settings != nil {
-		// The single non-locking SELECT sees one committed statement snapshot.
-		if settings.autocommit && (settings.isolation == "READ-COMMITTED" || settings.isolation == "REPEATABLE-READ") {
-			return single(conn)
-		}
-		if !settings.autocommit {
-			// End the identity read before BeginTx sets the next isolation level.
-			if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
-				return nil, err
-			}
+	if !settings.autocommit {
+		// End the identity read before BeginTx sets the next isolation level.
+		if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+			return nil, err
 		}
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
@@ -243,11 +237,13 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 		return nil, err
 	}
 	defer tx.Rollback()
-	if settings != nil {
+	if !canReadCommittedSnapshot {
 		// The initial identity read may have used a stale or dirty snapshot.
 		if err := s.checkWorkbenchSession(ctx, tx, nil); err != nil {
 			return nil, err
 		}
+	}
+	if single != nil {
 		return single(tx)
 	}
 	return read(ctx, tx)
@@ -289,11 +285,11 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 }
 
 // A single statement also fixes the version and the queue at one snapshot.
-func workChanges(ctx context.Context, conn *sql.Conn, revision uint64) (any, error) {
+func workChanges(ctx context.Context, db workbenchReader, revision uint64) (any, error) {
 	var config, works, reviews int64
 	var active, demands []byte
 	var notifications notificationSummary
-	err := conn.QueryRowContext(ctx, `SELECT config,works,reviews,latest,unread,judged,
+	err := db.QueryRowContext(ctx, `SELECT config,works,reviews,latest,unread,judged,
  (SELECT JSON_ARRAYAGG(JSON_OBJECT('id',r.id,'station_id',r.station_id,'station_name',r.station_name,'group_id',rg.group_id,
  'group_name',rg.group_name,'group_multiplier',rg.multiplier,'model',r.model,'created_at',r.created_at,'status',j.phase,
  'metrics',IF(m.started_at_ms IS NULL,NULL,JSON_OBJECT('started_at_ms',m.started_at_ms,'last_output_at_ms',m.last_output_at_ms,

@@ -350,8 +350,42 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	measure("warm filter", 5000, "/api/workbench/filter")
 
+	// The measured pool is limited to one connection. Each read must
+	// discard it when autocommit is disabled, even if the read fails.
+	disableAutocommit := func() {
+		t.Helper()
+		if _, err := pool.Exec("SET autocommit=0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Pin a snapshot, then advance the version on a separate connection.
+	disableAutocommit()
+	var old int64
+	if err := pool.QueryRow("SELECT works FROM workbench_versions WHERE id=1").Scan(&old); err != nil {
+		t.Fatal(err)
+	}
+	exec(worksChanged)
+	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, changes, nil), session)
+	var latest change
+	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &latest) != nil || latest.Works != old+1 {
+		t.Errorf("changes: HTTP %d, got works=%d, want committed %d", resp.Code, latest.Works, old+1)
+	}
+	if pool.Stats().OpenConnections != 0 {
+		t.Error("changes retained a session with autocommit disabled")
+	}
+
+	// The identity SELECT itself starts an implicit transaction on these
+	// sessions. The reader must still be able to start its own snapshot.
+	for _, endpoint := range []string{"/api/workbench/config", path, "/api/workbench/review?id=7"} {
+		disableAutocommit()
+		resp := callWeb(measured, httptest.NewRequest(http.MethodGet, endpoint, nil), session)
+		if resp.Code != 200 || pool.Stats().OpenConnections != 0 {
+			t.Errorf("%s: HTTP %d, want success and no retained session", endpoint, resp.Code)
+		}
+	}
+
 	// A failed bulk connection must not let a stale main-pool snapshot
-	// authorize either single-statement read after the database identity changed.
+	// authorize a read after the database identity changed.
 	settings.Socket = t.TempDir() + "/missing"
 	offline, err := settings.openPool(true, true)
 	if err != nil {
@@ -359,11 +393,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	defer offline.Close()
 	reader.rankingDB, reader.selectiveReads, reader.allowPoolFallback = offline, true, true
-	for _, endpoint := range []string{summaryPath, "/api/workbench/filter"} {
+	for _, endpoint := range []string{summaryPath, "/api/workbench/filter", "/api/workbench/config"} {
 		reader.fallbackUntil.Store(0)
-		if _, err := pool.Exec("SET autocommit=0"); err != nil {
-			t.Fatal(err)
-		}
+		disableAutocommit()
 		var original []byte
 		if err := pool.QueryRow("SELECT key_check FROM relaygauge_database_identity").Scan(&original); err != nil {
 			t.Fatal(err)
@@ -400,7 +432,7 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 	h, closeHandler := b.handler(t, "node-a")
 	defer closeHandler()
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
-	// Keep a competing review and multiplier change uncommitted while the
+	// Keep a version bump, review and multiplier change uncommitted while the
 	// authenticated reader uses a separate, warmed session.
 	writer, err := b.main.BeginTx(t.Context(), nil)
 	if err != nil {
@@ -408,7 +440,7 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 	}
 	defer writer.Rollback()
 	b.main.SetMaxIdleConns(1)
-	read := func(scene string, transaction bool) []byte {
+	read := func(scene string, fallback bool) []byte {
 		t.Helper()
 		b.config.meter.Drain()
 		resp := callWeb(h, httptest.NewRequest(http.MethodGet, b.path(scene, 0), nil), cookie)
@@ -417,8 +449,16 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		}
 		sample := b.config.meter.Drain()
 		t.Logf("%s: SQL=%d sent=%d received=%d", scene, sample.Total.SQL, sample.Total.Sent, sample.Total.Received)
+		multi := scene == "config" || scene == "works"
+		transaction := multi || fallback
 		if !transaction && sample.Total.SQL != 2 {
 			t.Errorf("%s: expected only session check and one snapshot query, got %d statements", scene, sample.Total.SQL)
+		}
+		if scene == "unchanged" && sample.Total.Sent+sample.Total.Received > 5000 {
+			t.Error("unchanged check exceeded 5 KB")
+		}
+		if multi && !fallback && sample.Total.SQL > 7 {
+			t.Errorf("%s: expected at most 7 statements on a normal session, got %d", scene, sample.Total.SQL)
 		}
 		var controls int64
 		for _, row := range sample.Rows {
@@ -434,15 +474,24 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 	if err := b.main.PingContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	committed := map[string][]byte{"summary": read("summary", false), "filter": read("filter", false)}
-	if _, err := writer.Exec(`UPDATE run_detection d JOIN run_groups g ON g.run_id=d.run_id SET d.judgment='fail',g.multiplier=9 WHERE d.run_id=?`, b.works); err != nil {
+	scenes := []string{"summary", "filter", "unchanged", "config", "works"}
+	committed := make(map[string][]byte)
+	for _, scene := range scenes {
+		committed[scene] = read(scene, false)
+	}
+	if _, err := writer.Exec(configChanged); err != nil {
 		t.Fatal(err)
 	}
-	read("config", true)
-	read("works", true)
+	if _, err := writer.Exec(worksChanged); err != nil {
+		t.Fatal(err)
+	}
+	// Include the latest work in the first group, the one history reads.
+	if _, err := writer.Exec(`UPDATE run_detection d JOIN run_groups g ON g.run_id=d.run_id SET d.judgment='fail',g.multiplier=9 WHERE d.run_id IN (?,?)`, b.works, b.works-9); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		setting     string
-		transaction bool
+		setting  string
+		fallback bool
 	}{
 		{"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", false},
 		{"SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", true},
@@ -450,11 +499,11 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		{"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", false},
 		{"SET autocommit=0", true},
 	} {
-		for _, scene := range []string{"summary", "filter"} {
+		for _, scene := range scenes {
 			if _, err := b.main.Exec(tc.setting); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(read(scene, tc.transaction), committed[scene]) {
+			if !bytes.Equal(read(scene, tc.fallback), committed[scene]) {
 				t.Fatalf("%s changed the %s", tc.setting, scene)
 			}
 		}
