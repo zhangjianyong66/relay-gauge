@@ -59,7 +59,13 @@ type channelOption struct {
 // The same aggregate is checked before every cursor read, without the cursor
 // predicate. A late terminal, recovery or price correction invalidates even
 // the first drill-down. Never send the matching request IDs to the client.
-const channelRowSQL = `UNHEX(SHA2(JSON_ARRAY(r.id,r.started_at,` + codexRequestStatus + `,fees.currency,` + historyAmountSQL + `,fees.estimate_reason),256))`
+// Hash the original estimate and raw backfill together: extracting just the
+// final amount is expensive and misses a new basis with an unchanged amount.
+// Only disconnected rows need to consult the interruption table.
+const channelRowSQL = `UNHEX(SHA2(CONCAT(HEX(r.id),':',HEX(r.model),':',r.started_at,':',r.status,':',
+ IF(r.status='disconnected',EXISTS(SELECT 1 FROM codex_relay_interruptions i WHERE i.request_id=r.id),0),':',
+ IFNULL(HEX(fees.currency),'-'),':',IFNULL(HEX(fees.estimate_amount),'-'),':',IFNULL(HEX(fees.estimate_reason),'-'),':',
+ IFNULL(HEX(fees.price_version),'-'),':',IFNULL(ce.calculated_at,'-'),':',IFNULL(ce.basis,'')),256))`
 const channelStampSQL = `IF(COUNT(*)=0,'',HEX(BIT_XOR(` + channelRowSQL + `)))`
 
 func (f codexChannelFilter) stamp(node string, station, group int64, digest string) string {
@@ -78,7 +84,7 @@ func (s *store) channelDirectory(ctx context.Context, tx *sql.Tx, f codexChannel
  SELECT `+codexChannelStationID+` AS station,`+codexRequestGroupID+` AS grp,`+codexRequestStationName+` AS name,r.group_name,
  ROW_NUMBER() OVER(PARTITION BY `+codexChannelStationID+`,`+codexRequestGroupID+` ORDER BY r.started_at DESC,r.id DESC) AS newest,
  `+channelRowSQL+` AS stamp
- `+historyJoins+codexInterruptionJoin+historyCostsSQL+where+`)
+ `+historyJoins+historyCostsSQL+where+`)
  SELECT station,grp,COALESCE(MAX(IF(newest=1,name,NULL)),''),MAX(IF(newest=1,group_name,NULL)),HEX(BIT_XOR(stamp))
  FROM directory GROUP BY station,grp ORDER BY station=0,station,grp=0,grp`, args...)
 	if err != nil {
@@ -207,7 +213,7 @@ func (s *store) channelSummaries(parent context.Context, f codexChannelFilter) (
 			return err
 		}
 		var digest string
-		if err := tx.QueryRowContext(ctx, "SELECT "+channelStampSQL+historyJoins+codexInterruptionJoin+historyCostsSQL+where, args...).Scan(&digest); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT "+channelStampSQL+historyJoins+historyCostsSQL+where, args...).Scan(&digest); err != nil {
 			return err
 		}
 		result.Snapshot = f.stamp(s.nodeID, *f.stationID, *f.groupID, digest)

@@ -286,7 +286,7 @@ func TestHistoryRankingIncrementalMySQL(t *testing.T) {
 	to := time.Now().UTC().Truncate(time.Hour).Add(-time.Minute)
 	since := to.AddDate(0, 0, -7)
 	exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,status) VALUES
- ('early','past',?,'g',?,'success'),('end','gpt-5',?,'g',?,'success'),('start','gpt-5',?,'g',?,'success'),('pending','gpt-5',?,'g',?,'running'),('full','gpt-5',?,'g',?,'error')`, group, since.Add(-time.Hour), group, to, group, since, group, since.Add(time.Hour), group, since.Add(2*time.Hour))
+ ('early','past',?,'g',?,'success'),('end','gpt-5',?,'g',?,'success'),('start','gpt-4.1',?,'g',?,'success'),('pending','gpt-5',?,'g',?,'running'),('full','gpt-5',?,'g',?,'error')`, group, since.Add(-time.Hour), group, to, group, since, group, since.Add(time.Hour), group, since.Add(2*time.Hour))
 	// Identical economic inputs count twice; a different cache price is a
 	// separate tier, and an inconsistent standard amount must stay excluded.
 	for _, id := range []string{"repeat-a", "repeat-b", "tier", "invalid"} {
@@ -311,6 +311,15 @@ func TestHistoryRankingIncrementalMySQL(t *testing.T) {
 		}
 	}
 	read(6)
+	// The partial first hour still has its facts. A missing hourly key must
+	// not silently drop that model when the remaining keys are merged.
+	first := since.Truncate(time.Hour)
+	move := "UPDATE group_ranking_hourly SET bucket=? WHERE bucket=?"
+	exec(move, first.Add(-24*time.Hour), first)
+	if _, err := queryRankings(t.Context(), db, filter, true); !errors.Is(err, errRankingPending) {
+		t.Fatalf("missing first hour must not omit the boundary model: %v", err)
+	}
+	exec(move, first, first.Add(-24*time.Hour))
 	exec("UPDATE codex_relay_requests SET status='disconnected' WHERE id='pending'")
 	exec("INSERT INTO codex_relay_interruptions(request_id) VALUES ('pending')")
 	read(7)
@@ -325,4 +334,101 @@ func TestHistoryRankingIncrementalMySQL(t *testing.T) {
 	if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 7 || got.Groups[0].EstimatedCount != 3 {
 		t.Fatal("detail fallback lost samples")
 	}
+}
+
+func TestHistoryRankingSnapshotMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	group := saveCodexFixtureGroup(t, s, "ranked", "gpt-5")
+	other := saveCodexFixtureGroup(t, s, "other", "gpt-5")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,status) VALUES
+ ('a','gpt-5',?,'ranked',UTC_TIMESTAMP(6),'error'),('b','gpt-5',?,'ranked',UTC_TIMESTAMP(6),'running'),
+ ('z','gpt-5',?,'ranked',UTC_TIMESTAMP(6),'success'),('pending','gpt-5',?,'other',UTC_TIMESTAMP(6),'running')`, group, group, group, other)
+	exec(`INSERT INTO codex_relay_request_costs(request_id,estimate_amount,currency) VALUES ('z','0','USD')`)
+	rankingMigration(t, db, "install")
+	drainRanking(t, db)
+	exec("UPDATE group_ranking_meta SET serving=1")
+	s.rankingSummary = true
+	get := historyReader(t, s)
+	const path = "/api/group-rankings?period=7d&page_size=1&exclude_failed=true"
+	var next, drill string
+	read := func(last string) {
+		t.Helper()
+		var page groupRankings
+		get(path+"&locate_group="+strconv.FormatInt(group, 10), false, 200, &page)
+		if page.Total != 2 || len(page.Groups) != 1 || page.Groups[0].GroupID != group || page.Groups[0].Total != 2 {
+			t.Fatal("wrong ranked population")
+		}
+		row := page.Groups[0]
+		next = path + "&page=" + strconv.Itoa(3-page.Page) + "&snapshot=" + page.Snapshot
+		var second groupRankings
+		get(next, false, 200, &second)
+		if len(second.Groups) != 1 || second.Groups[0].GroupID != other || second.Groups[0].Total != 0 {
+			t.Fatal("in-flight request leaked into ranking")
+		}
+		params := func(g groupRanking) url.Values {
+			return url.Values{
+				"station_id": {strconv.FormatInt(g.StationID, 10)}, "group_id": {strconv.FormatInt(g.GroupID, 10)},
+				"from": {page.From}, "to": {page.To}, "snapshot": {g.Snapshot},
+				"summary": {"1"}, "page_size": {"1"}, "exclude_failed": {"true"},
+			}
+		}
+		const requests = "/api/group-rankings/requests?"
+		var items channelSummaryPage
+		get(requests+params(second.Groups[0]).Encode(), false, 200, &items)
+		if len(items.Requests) != 0 {
+			t.Fatal("in-flight request leaked into drill-down")
+		}
+		q := params(row)
+		get(requests+q.Encode(), false, 200, &items)
+		if !items.HasMore || len(items.Requests) != 1 || items.Requests[0].ID != "z" {
+			t.Fatal("wrong first ranked request")
+		}
+		q.Set("before_id", "z")
+		q.Set("before_time", items.Requests[0].StartedAt)
+		drill = requests + q.Encode()
+		get(drill, false, 200, &items)
+		if items.HasMore || len(items.Requests) != 1 || items.Requests[0].ID != last {
+			t.Fatal("wrong last ranked request")
+		}
+	}
+	read("a")
+	// Same total, status distribution and newest request, different member.
+	exec(`DELETE FROM codex_relay_requests WHERE id='a'`)
+	exec(`UPDATE codex_relay_requests SET status='error' WHERE id='b'`)
+	get(next, false, 409, nil)
+	get(drill, false, 409, nil)
+	read("b")
+	// A backfill can change the pricing basis without changing the amount.
+	exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES ('z','{"version":2,"amount":"0"}',UTC_TIMESTAMP(6))`)
+	get(next, false, 409, nil)
+	get(drill, false, 409, nil)
+	read("b")
+	drainRanking(t, db)
+	get(next, false, 200, nil)
+	get(drill, false, 200, nil)
+
+	// A pre-upgrade v2 worker can rewrite an hour without row digests.
+	// Switching to live verification must keep the current snapshot valid.
+	exec(`UPDATE group_ranking_hourly SET data=JSON_OBJECT(
+ CONCAT('{"Group":',?,',"Station":0,"HasStation":false,"Model":"gpt-5"}'),JSON_OBJECT('Total',2,'Success',1,'Failed',1),
+ CONCAT('{"Group":',?,',"Station":0,"HasStation":false,"Model":"gpt-5"}'),JSON_OBJECT('Total',1))`, group, other)
+	get(next, false, 200, nil)
+	get(drill, false, 200, nil)
+
+	// Rebuild with the current worker. An interruption can be marked
+	// separately from the request table even after the queue drains.
+	exec("UPDATE group_ranking_meta SET price_epoch=price_epoch+1")
+	exec(`UPDATE codex_relay_requests SET status='disconnected' WHERE id='b'`)
+	drainRanking(t, db)
+	read("b")
+	exec(`INSERT INTO codex_relay_interruptions(request_id) VALUES ('b')`)
+	get(next, false, 409, nil)
+	get(drill, false, 409, nil)
+	read("b")
 }

@@ -4,12 +4,29 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
 // Keep historical models selectable without transferring all their hourly data.
 func rankingModels(ctx context.Context, tx *sql.Tx, models map[string]struct{}) error {
-	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT BINARY r.model "+groupRankingRequestBase+groupRankingMembership)
+	// Reject already selectable models before looking up route snapshots.
+	// Bound the parameter list; a large catalog can use the unfiltered query.
+	query := "SELECT DISTINCT BINARY r.model " + groupRankingRequestBase + groupRankingMembership
+	var args []any
+	budget := 4096
+	for model := range models {
+		budget -= len(model) + 3 // quotes and separator
+		if budget < 0 {
+			args = nil
+			break
+		}
+		args = append(args, model)
+	}
+	if len(args) > 0 {
+		query += " AND BINARY r.model NOT IN " + rankingPlaceholders(len(args))
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -155,6 +172,18 @@ func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog
 				add(c.next.Key, &c.next.Stats, -1)
 			}
 		}
+		counts := make(map[int64]int64)
+		for k, a := range sums {
+			// Partial-hour facts can outlive a missing hourly key. A key
+			// absent from all would otherwise disappear during filtering.
+			if a.Total < 0 || a.Total > all[k] {
+				return errRankingPending
+			}
+			counts[k.Group] += a.Total
+		}
+		if err := checkRankingPopulation(ctx, tx, since, to, counts); err != nil {
+			return err
+		}
 	}
 	allowed := map[rankingKey]bool{}
 	for _, p := range judged {
@@ -188,8 +217,51 @@ func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog
 		}
 	}
 	for i := range groups {
-		if err := totals[groups[i].GroupID].apply(&groups[i]); err != nil {
+		a := totals[groups[i].GroupID]
+		if err := a.apply(&groups[i]); err != nil {
 			return err
+		}
+		// paginate binds this intermediate digest to the full request filter.
+		// Interruptions have no independent ranking marker; recheck groups
+		// containing disconnected requests directly against the live tables.
+		if !to.IsZero() && a.Total > 0 && a.Total == a.Success+a.Failed {
+			groups[i].Snapshot = fmt.Sprintf("%X", a.Stamp)
+		}
+	}
+	return nil
+}
+
+// Reconcile before station, model and judgment filters. Facts include every
+// assigned request, so validating terminal counts here needs no route or cost
+// joins and still detects a completely missing hour (including the last key).
+func checkRankingPopulation(ctx context.Context, tx *sql.Tx, since, to time.Time, counts map[int64]int64) error {
+	query := `SELECT r.group_id,COUNT(*) FROM codex_relay_requests r WHERE r.group_id IS NOT NULL AND ` + codexTerminalSQL + ` AND r.started_at<?`
+	args := []any{to}
+	if !since.IsZero() {
+		query += " AND r.started_at>=?"
+		args = append(args, since)
+	}
+	rows, err := tx.QueryContext(ctx, query+" GROUP BY r.group_id", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, n int64
+		if err := rows.Scan(&id, &n); err != nil {
+			return err
+		}
+		if counts[id] != n {
+			return errRankingPending
+		}
+		delete(counts, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, n := range counts {
+		if n != 0 {
+			return errRankingPending
 		}
 	}
 	return nil

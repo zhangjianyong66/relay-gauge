@@ -9,43 +9,60 @@ import (
 	"time"
 )
 
-// Reconcile membership with the committed terminal rows. Missing hours or an
-// incomplete overlay must fall back to the detail reader, not rank a partial set.
-func (result *groupRankings) paginate(ctx context.Context, tx *sql.Tx, filter rankingFilter, scope string, args []any) error {
-	type population struct {
-		n      int64
-		digest string
+// Old v2 summaries, groups with disconnected requests and the detail path
+// need a live digest. Recheck only those groups, not the whole leaderboard.
+func (result *groupRankings) fillRankingDigests(ctx context.Context, tx *sql.Tx, scope string, args []any) error {
+	missing := make(map[int64]*groupRanking)
+	for i := range result.Groups {
+		g := &result.Groups[i]
+		if !g.DirectoryOnly && g.Total > 0 && g.Snapshot == "" {
+			missing[g.GroupID] = g
+			args = append(args, g.GroupID)
+		}
 	}
-	byGroup := map[int64]population{}
-	scope = groupRankingRequestBase + codexInterruptionJoin + historyCostsSQL + scope
-	rows, err := tx.QueryContext(ctx, `SELECT r.group_id,COUNT(*),`+channelStampSQL+` `+scope+` GROUP BY r.group_id`, args...)
+	if len(missing) == 0 {
+		return nil
+	}
+	query := `SELECT r.group_id,COUNT(*),` + channelStampSQL + ` ` + groupRankingRequestBase + historyCostsSQL + scope +
+		` AND r.group_id IN ` + rankingPlaceholders(len(missing)) + ` GROUP BY r.group_id`
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id int64
-		var v population
-		if err := rows.Scan(&id, &v.n, &v.digest); err != nil {
+		var id, n int64
+		var digest string
+		if err := rows.Scan(&id, &n, &digest); err != nil {
 			return err
 		}
-		byGroup[id] = v
+		g := missing[id]
+		if g == nil || g.Total != n {
+			return errRankingPending
+		}
+		g.Snapshot = digest
+		delete(missing, id)
 	}
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(missing) != 0 {
+		return errRankingPending
+	}
+	return nil
+}
+
+func (result *groupRankings) paginate(ctx context.Context, tx *sql.Tx, filter rankingFilter, scope string, args []any) error {
+	if err := result.fillRankingDigests(ctx, tx, scope, args); err != nil {
 		return err
 	}
 	result.To = filter.to.Format(time.RFC3339Nano)
 	for i := range result.Groups {
 		g := &result.Groups[i]
-		if g.DirectoryOnly {
-			continue
+		if !g.DirectoryOnly {
+			g.To = result.To
+			g.Snapshot = filter.stamp("", g.StationID, g.GroupID, g.Snapshot)
 		}
-		v := byGroup[g.GroupID]
-		if g.Total != v.n {
-			return errRankingPending
-		}
-		g.To = result.To
-		g.Snapshot = filter.stamp("", g.StationID, g.GroupID, v.digest)
 	}
 	page := *filter.page
 	page.Total = int64(len(result.Groups))

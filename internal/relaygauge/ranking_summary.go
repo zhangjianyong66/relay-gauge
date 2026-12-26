@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,9 @@ type rankingKey struct {
 }
 
 type rankStats struct {
+	// Version this field with channelRowSQL; missing versions use live rows.
+	Stamp []byte `json:"s1,omitempty"`
+
 	Total, Success, Failed                                                    int64
 	Duration, Durations, First, Firsts, Output, Elapsed, Hits, Input, Samples int64
 	Pricing                                                                   rankingPricing
@@ -54,6 +58,19 @@ func (h rankingHour) add(f *rankFact, sign int64) error {
 }
 
 func (a *rankStats) merge(b *rankStats, sign int64) {
+	// BIT_XOR is its own inverse: removing a fact and adding its replacement
+	// works for an hourly batch and the read-side overlay alike. Old v2
+	// documents lack the stamp; never publish a partial digest for them.
+	if a.Total == 0 {
+		a.Stamp = make([]byte, sha256.Size)
+	}
+	if len(a.Stamp) != sha256.Size || len(b.Stamp) != sha256.Size {
+		a.Stamp = nil
+	} else {
+		for i, v := range b.Stamp {
+			a.Stamp[i] ^= v
+		}
+	}
 	a.Total += sign * b.Total
 	a.Success += sign * b.Success
 	a.Failed += sign * b.Failed
@@ -101,13 +118,14 @@ func (a *rankStats) apply(g *groupRanking) error {
 }
 
 // Both the worker and read-side overlay derive contributions from the same snapshot.
-const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,cache) */ q.request_id, f.data, r.started_at, r.group_id, COALESCE(rs.station_id,d.station_id),COALESCE(r.model,''),
+const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id, COALESCE(rs.station_id,d.station_id),COALESCE(r.model,''),
  COALESCE(r.status,''),` + codexRequestDuration + `,` + codexRequestFirstByte + `,
  d.input_tokens,d.output_tokens,d.cached_tokens,u.input_status,u.cached_status,
  fees.standard_amount,fees.currency,
  COALESCE(fees.price_version,''), COALESCE(fees.input_price_per_million,''),COALESCE(fees.output_price_per_million,''),
  COALESCE(fees.long_context,0),COALESCE(fees.long_context_threshold,0),COALESCE(fees.long_context_input_multiplier,''),
- COALESCE(fees.long_context_output_multiplier,''),cache.basis
+ COALESCE(fees.long_context_output_multiplier,''),ce.basis,
+ ` + channelRowSQL + `
  FROM (`
 const rankingChangesJoins = `) q
  LEFT JOIN group_ranking_facts f ON f.request_id=q.request_id
@@ -116,7 +134,7 @@ const rankingChangesJoins = `) q
  LEFT JOIN codex_relay_request_details d ON d.request_id=q.request_id
  LEFT JOIN codex_relay_request_usage u ON u.request_id=q.request_id
  LEFT JOIN codex_relay_request_costs fees ON fees.request_id=q.request_id
- LEFT JOIN codex_cache_estimates cache ON cache.request_id=q.request_id`
+ LEFT JOIN codex_cache_estimates ce ON ce.request_id=q.request_id`
 
 type rankChange struct {
 	id        string
@@ -187,7 +205,7 @@ func rankingChanges(ctx context.Context, tx *sql.Tx, ids string, args ...any) ([
 		if err := rows.Scan(&c.id, &raw, &start, &group, &station, &f.Key.Model, &r.status, &r.duration, &r.first,
 			&r.input, &r.output, &r.cached, &r.inputStatus, &r.cacheStatus, &r.standard, &r.unit,
 			&r.version, &s.InputPricePerMillion, &s.OutputPricePerMillion, &s.LongContext, &s.LongContextThreshold,
-			&s.LongContextInputMultiplier, &s.LongContextOutputMultiplier, &r.basis); err != nil {
+			&s.LongContextInputMultiplier, &s.LongContextOutputMultiplier, &r.basis, &f.Stats.Stamp); err != nil {
 			return nil, err
 		}
 		if raw != nil {
