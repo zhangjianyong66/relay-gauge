@@ -214,15 +214,17 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   let fingerprintRuns = [];
   const requests = [];
   let runs = initialRuns;
+  let demands = [];
   let conclusions = [];
   let nextRead;
   let now = Date.now();
-  function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups) {
+  function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups, updatedDemands = []) {
     runs = updatedRuns;
+    demands = updatedDemands;
     conclusions = updatedConclusions;
     groups = updatedGroups;
   }
-  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions });
+  const state = () => Response.json({ runs, stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", detection_conclusions: conclusions, pelican_demands: demands });
 
   const context = vm.createContext({
     createOfficialPrices: () => ({ open() {}, leave() {} }),
@@ -268,9 +270,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         }
         case "/api/workspace-settings": {
           if (!options.method || options.method === "GET") {
-            return Response.json({ node_name: "node-a", node_id_short: "01234567", ...workspaceSettings,
-              detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 },
-              auto_pelican_enabled: false, auto_pelican_interval_minutes: 5 });
+            return Response.json({ node_name: "node-a", node_id_short: "01234567", auto_pelican_enabled: false, ...workspaceSettings,
+              detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 } });
           }
           const body = JSON.parse(options.body);
           workspaceSaves.push(body);
@@ -438,35 +439,125 @@ test("作品预览可发起并取消活动模型指纹运行", async () => {
   page.node("preview-dialog").close();
 });
 
-test("workspace settings can enable automatic pelican checks every ten minutes", async () => {
+test("workspace settings enable combined checks without overwriting other entries", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
   await settle();
   assert.equal(page.node("auto-pelican-enabled").checked, false);
-  assert.equal(page.node("auto-pelican-interval").value, "5");
+  assert.doesNotMatch(indexSource, /auto-pelican-(mode|interval|custom-interval|legacy-note)/);
   page.node("auto-pelican-enabled").checked = true;
-  page.node("auto-pelican-interval").value = "10";
   page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await settle();
   assert.equal(page.workspaceSaves[0].proxy_url, "");
   assert.equal(page.workspaceSaves[0].auto_pelican_enabled, true);
-  assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, 10);
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, undefined);
 });
 
-test("workspace settings save retry-only changes and share the limit across pelican modes", async () => {
+test("combined checks show rolling validity without sending a legacy timer", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
   await settle();
-  const retries = page.node("auto-pelican-retry-count");
-  assert.equal(retries.value, "0");
+  const validity = page.node("auto-pelican-validity");
+  assert.match(indexSource, /id="auto-pelican-validity"[^>]*min="5" max="1440" step="1" required/);
+  assert.equal(validity.value, "120");
+  validity.value = "60";
+  page.node("auto-pelican-enabled").checked = true;
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_validity_minutes, 60);
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, undefined);
+  assert.equal(page.workspaceSaves[0].auto_pelican_interval_minutes, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_validity_minutes = 60;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(validity.value, "60");
+});
+
+test("combined checks share a base threshold and cap cooldown at the current validity", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  const threshold = page.node("auto-pelican-request-threshold");
+  const cooldown = page.node("auto-pelican-cooldown");
+  assert.match(indexSource, /id="auto-pelican-request-threshold"[^>]*min="1" max="4294967295" step="1" required/);
+  assert.equal(threshold.value, "200");
+  assert.match(indexSource, /id="auto-pelican-cooldown"[^>]*min="1" max="120" step="1" required/);
+  assert.equal(cooldown.value, "15");
+  assert.equal(cooldown.max, "120");
+  const validity = page.node("auto-pelican-validity");
+  validity.value = "5";
+  validity.dispatchEvent(new Event("input"));
+  assert.equal(cooldown.max, "5");
+  threshold.value = "4294967295";
+  cooldown.value = "5";
+  page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 4294967295);
+  assert.equal(page.workspaceSaves[0].auto_pelican_cooldown_minutes, 5);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_cooldown_minutes = 5;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(cooldown.value, "5");
+});
+
+test("combined checks save and restore each review switch independently", async () => {
+  const page = await generationPage();
+  const slowdown = page.node("auto-pelican-pass-slowdown");
+  const limit = page.node("auto-pelican-pending-limit");
+  const recovery = page.node("auto-pelican-recovery-enabled");
+  const open = async () => {
+    page.node("detection-timeout-open").click();
+    await settle();
+  };
   const save = async () => {
     page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
     await settle();
     return page.workspaceSaves.at(-1);
   };
-  retries.value = "3";
+  await open();
+  assert.match(indexSource, /<div id="auto-pelican-review-fields">/);
+  assert.equal(slowdown.checked, true);
+  assert.equal(limit.checked, true);
+  assert.equal(recovery.checked, true);
+  slowdown.checked = false;
+  const first = await save();
+  assert.equal(first.auto_pelican_pass_slowdown, false);
+  assert.equal(first.auto_pelican_pending_limit, undefined);
+  assert.equal(first.auto_pelican_enabled, undefined);
+  limit.checked = false;
+  const second = await save();
+  assert.equal(second.auto_pelican_pending_limit, false);
+  assert.equal(second.auto_pelican_pass_slowdown, undefined);
+  recovery.checked = false;
+  const third = await save();
+  assert.equal(third.auto_pelican_recovery_enabled, false);
+  assert.equal(third.auto_pelican_pending_limit, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_pass_slowdown = true;
+  page.workspaceSettings.auto_pelican_pending_limit = false;
+  page.workspaceSettings.auto_pelican_recovery_enabled = false;
+  await open();
+  assert.equal(slowdown.checked, true);
+  assert.equal(limit.checked, false);
+  assert.equal(recovery.checked, false);
+});
+
+test("workspace settings save retry-only changes without overwriting the shared threshold", async () => {
+  const page = await generationPage();
+  page.node("detection-timeout-open").click();
+  await settle();
+  const retries = page.node("auto-pelican-retry-count");
+  assert.equal(retries.value, "3");
+  const save = async () => {
+    page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await settle();
+    return page.workspaceSaves.at(-1);
+  };
+  retries.value = "2";
   const updated = await save();
-  assert.equal(updated.auto_pelican_retry_count, 3);
+  assert.equal(updated.auto_pelican_retry_count, 2);
   assert.deepEqual(Object.keys(updated).sort(), ["auto_pelican_retry_count", "idle_timeout_ms", "proxy_url", "total_timeout_ms"]);
   assert.equal((await save()).auto_pelican_retry_count, undefined);
   page.node("detection-timeout-close").click();
@@ -474,36 +565,35 @@ test("workspace settings save retry-only changes and share the limit across peli
   page.node("detection-timeout-open").click();
   await settle();
   assert.equal(retries.value, "10");
-  page.node("auto-pelican-mode").value = "requests";
-  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
+  page.node("auto-pelican-request-threshold").value = "37";
   const trigger = await save();
-  assert.equal(trigger.auto_pelican_mode, "requests");
+  assert.equal(trigger.auto_pelican_request_threshold, 37);
+  assert.equal(trigger.auto_pelican_enabled, undefined);
   assert.equal(trigger.auto_pelican_retry_count, undefined);
   page.workspaceSettings.auto_pelican_request_threshold = 37;
   retries.value = "0";
   const disabled = await save();
   assert.equal(disabled.auto_pelican_retry_count, 0);
   assert.equal(disabled.auto_pelican_request_threshold, undefined);
+  page.node("detection-timeout-close").click();
+  page.workspaceSettings.auto_pelican_retry_count = 0;
+  page.node("detection-timeout-open").click();
+  await settle();
+  assert.equal(retries.value, "0");
 });
 
-test("workspace settings can select request-count pelican checks", async () => {
+test("workspace settings share threshold and retry limits even when disabled", async () => {
   const page = await generationPage();
   page.node("detection-timeout-open").click();
   await settle();
-  assert.equal(page.node("auto-pelican-mode").value, "time");
+  assert.match(indexSource, /id="auto-pelican-retry-count"[^>]*min="0" max="10" step="1" required/);
+  assert.match(indexSource, /推荐 3 次，升级保留原值/);
   assert.equal(page.node("auto-pelican-request-threshold").value, "200");
-  assert.equal(page.node("auto-pelican-request-threshold").disabled, true);
-  page.node("auto-pelican-enabled").checked = true;
-  page.node("auto-pelican-mode").value = "requests";
-  page.node("auto-pelican-mode").dispatchEvent(new Event("change"));
-  assert.equal(page.node("auto-pelican-interval-field").hidden, true);
-  assert.equal(page.node("auto-pelican-custom-interval").disabled, true);
-  assert.equal(page.node("auto-pelican-request-threshold").required, true);
   page.node("auto-pelican-request-threshold").value = "37";
   page.node("auto-pelican-retry-count").value = "2";
   page.node("detection-timeout-form").dispatchEvent(new Event("submit", { cancelable: true }));
   await settle();
-  assert.equal(page.workspaceSaves[0].auto_pelican_mode, "requests");
+  assert.equal(page.workspaceSaves[0].auto_pelican_mode, undefined);
   assert.equal(page.workspaceSaves[0].auto_pelican_request_threshold, 37);
   assert.equal(page.workspaceSaves[0].auto_pelican_retry_count, 2);
 });
@@ -1460,6 +1550,19 @@ test("a conflicting submission reports rejection and shows the active run from t
   assert.equal(generate.disabled, true);
 });
 
+test("waiting pelican demand shows merged reasons without blocking manual generation", async () => {
+  const page = await generationPage();
+  const demand = { station_id: station.id, group_id: primary.id, model: primary.model, reasons: ["expired", "count"] };
+  await page.refresh([], [], [primary], [demand]);
+  assert.equal(page.progress.hidden, false);
+  assert.equal(page.progressSummary.textContent, "1 个组合待测");
+  assert.equal(page.jobList.children.length, 1);
+  assert.match(page.jobList.firstElementChild.textContent, /测试站.*主分组.*gpt-5-nano.*检测过期.*请求量达标/);
+  assert.equal(page.openRow(primary).querySelector(".history-generate").disabled, false);
+  await page.refresh([]);
+  assert.equal(page.progress.hidden, true);
+});
+
 test("separate workbench sessions follow the same queued run through completion", async () => {
   const pages = await Promise.all([generationPage(), generationPage()]);
   const tracks = pages.map(page => page.openRow(primary).querySelector(".history-track"));
@@ -1766,6 +1869,43 @@ test("保存判断失败时不切换预览作品", async () => {
   assert.match(page.node("preview-review-message").textContent, /判断保存失败/);
 });
 
+test("通知设置独立加载与保存补提醒，拒绝越界间隔，关闭时保留分钟数", async () => {
+  const { context, node } = await generationPage();
+  const saves = [];
+  context.fetch = async (path, options) => {
+    assert.equal(path, "/api/notifications/reminder");
+    if (options.body) saves.push(JSON.parse(options.body));
+    return Response.json(saves.at(-1) ?? { enabled: true, interval_minutes: 15 });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "review-reminders.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  const enabled = node("review-reminder-enabled");
+  const interval = node("review-reminder-interval");
+  const submit = () => node("review-reminder-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  assert.equal(enabled.checked, true);
+  assert.equal(interval.value, "15");
+  for (const value of ["", "0", "1.5", "1441"]) {
+    interval.value = value;
+    submit();
+    assert.match(node("review-reminder-status").textContent, /1–1440/);
+  }
+  interval.value = "1440";
+  submit();
+  await settle();
+  enabled.checked = false;
+  enabled.dispatchEvent(new Event("change"));
+  assert.equal(interval.disabled, true);
+  submit();
+  await settle();
+  assert.deepEqual(saves, [{ enabled: true, interval_minutes: 1440 }, { enabled: false, interval_minutes: 1440 }]);
+  node("notification-settings").click();
+  await settle();
+  assert.equal(enabled.checked, false);
+  assert.equal(interval.value, "1440");
+  assert.equal(interval.disabled, true);
+});
+
 test("站内通知只弹出新增消息，点击打开对应作品，全部已读限定在列表最新编号", async () => {
   const page = await generationPage();
   const { node, context, document } = page;
@@ -1784,7 +1924,7 @@ test("站内通知只弹出新增消息，点击打开对应作品，全部已�
       }
       return Response.json({ read: true });
     }
-    if (path.includes("?after=")) return Response.json({ items: items.filter(item => item.id > Number(path.split("=")[1])) });
+    if (path.includes("?after=")) return Response.json({ items: items.filter(item => item.id > Number.parseInt(path.split("=")[1], 10)) });
     return Response.json({ items: items.toReversed() });
   };
   const toasts = node("notification-toasts");
@@ -1811,6 +1951,133 @@ test("站内通知只弹出新增消息，点击打开对应作品，全部已�
   await settle();
   assert.deepEqual(writes, [["/api/notifications/2/read", {}], ["/api/notifications/read-all", { through_id: 2 }]]);
   assert.equal(node("notification-count").hidden, true);
+});
+
+test("铃铛分类保留已读异常和历史，评审后跨组合继续，不回到旧作品", async () => {
+  const latest = run(8, primary);
+  const previous = run(7, primary);
+  const other = { ...run(6, secondary), station_id: 12, station_name: "第二站" };
+  const page = await generationPage([latest, previous, other]);
+  const { node, context } = page;
+  const records = [
+    { id: 4, run: latest, event: "quality_paused", result: "fail" },
+    { id: 3, run: latest, event: "count" },
+    { id: 2, run: previous, event: "manual" },
+    { id: 1, run: other, event: "recovery" },
+  ].map(item => ({ ...item, created_ms: Date.now(), read: true }));
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 4, unread: 0, judged: page.reviews.length });
+    const view = new URL(path, "https://example.test").searchParams.get("view");
+    const items = records.filter(item => view === "all" || (view === "exceptions" && item.id === 4) ||
+      (view === "pending" && [1, 3].includes(item.id) && !page.reviews.some(review => review.runId === item.run.id)));
+    return Response.json({ items });
+  };
+  node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  node("notification-bell").click();
+  await settle();
+  const list = node("notification-list");
+  assert.equal(list.children.length, 2);
+  node("notification-exceptions").click();
+  await settle();
+  assert.match(list.textContent, /质量暂停/);
+  node("notification-all").click();
+  await settle();
+  assert.equal(list.children.length, 4);
+  node("notification-pending").click();
+  await settle();
+  list.children[0].click();
+  node("preview-pass").click();
+  await settle();
+  assert.equal(node("single-preview").src, "/api/runs/6/preview");
+  node("preview-fail").click();
+  await settle();
+  assert.match(node("preview-review-message").textContent, /没有更多待评审作品/);
+});
+
+test("耗尽通知显示最后结果并直达模型路由处理", async () => {
+  const latest = run(8, primary);
+  const { node, context } = await generationPage([latest]);
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 1, unread: 0, judged: 1 });
+    return Response.json({ items: [{ id: 1, run: latest, event: "recovery_exhausted", result: "fail", read: true, created_ms: Date.now() }] });
+  };
+  node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  node("notification-bell").click();
+  await settle();
+  const item = node("notification-list").children[0];
+  assert.match(item.textContent, /恢复额度耗尽.*仍不过关.*处理计划/);
+  item.click();
+  await settle();
+  assert.equal(node("page-crumb").textContent, "模型与接入");
+});
+
+test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
+  const { node, context } = await generationPage();
+  const posts = [];
+  context.fetch = async (path, options) => {
+    if (options.body) posts.push([path, JSON.parse(options.body)]);
+    return Response.json({ configured: posts.length > 0, signed: posts.length > 0,
+      origin: "https://workspace.example.test", last_ms: posts.length === 2 ? Date.now() : 0,
+      last_result: posts.length === 2 ? "测试失败：连接飞书超时。" : "" });
+  };
+  assert.match(indexSource, /src="\/feishu.js"/);
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  assert.equal(node("feishu-test").disabled, true);
+  node("feishu-webhook").value = "fixture-address";
+  node("feishu-secret").value = "fixture-signature";
+  node("feishu-robot").dispatchEvent(new Event("submit"));
+  await settle();
+  assert.equal(node("feishu-webhook").value, "");
+  assert.equal(node("feishu-secret").value, "");
+  assert.match(node("feishu-secret").placeholder, /已设置/);
+  node("feishu-test").click();
+  await settle();
+  assert.match(node("feishu-result").textContent, /超时/);
+  assert.deepEqual(posts, [
+    ["/api/notifications/feishu", { webhook: "fixture-address", secret: "fixture-signature" }],
+    ["/api/notifications/feishu/test", {}],
+  ]);
+});
+
+test("通知设置分别保存浏览器和飞书订阅", async () => {
+  const { node, context } = await generationPage();
+  const saved = [];
+  context.fetch = async (path, options) => {
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 0, unread: 0 });
+    assert.equal(path, "/api/notifications/subscriptions");
+    if (options.body) {
+      saved.push(JSON.parse(options.body));
+      return Response.json(saved.at(-1));
+    }
+    return Response.json({ browser: { enabled: false, events: ["first"] }, feishu: { enabled: true, events: ["count"] } });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  node("notification-settings").click();
+  await settle();
+  const form = node("notification-browser");
+  const inputs = form.querySelectorAll("input");
+  const { triggers, exceptions } = require("../testdata/pelican-events.json");
+  assert.deepEqual(Array.from(inputs).slice(1).map(input => input.value).sort(), [...Object.keys(triggers), ...exceptions].sort());
+  for (const [event, label] of Object.entries(triggers)) {
+    assert.ok(form.textContent.includes(label));
+    assert.equal(context.pelicanReasonLabel([event]), label);
+  }
+  assert.equal(inputs[0].checked, false);
+  assert.equal(node("notification-feishu").querySelector("input").checked, true);
+  inputs[0].checked = true;
+  inputs.find(input => input.value === "manual").checked = true;
+  form.dispatchEvent(new Event("submit"));
+  await settle();
+  assert.deepEqual(saved, [{ channel: "browser", enabled: true, events: ["first", "manual"] }]);
 });
 
 test("分组缩略图仅加载可见作品，并为连续刷新保留连接", async () => {

@@ -48,11 +48,15 @@
 
 工作台预览提供默认关闭的旁证折叠区，可发起独立运行并查看历史、进度与费用，亦可取消排队或执行中运行。工程入口不代表生产启用授权。包外发布清单记录审核、回放、版本和独立摘要；各受理节点完成只读包与固定题集复核并在 60 秒内全部就绪后才切换共用版本，停用、撤销和重启均不会绕过复核。上线前仍需评估已知错配的区分度、跨渠道稳定性、解释边界、费用和耗时。如另行授权实采，每个模型 × 渠道组合先做 3 轮、每轮 3 道数字挑战；失败和截断单独记录，不静默补样。实验不改变现有作品过关、选组、路由或普通中转统计。
 
-### 站内通知（2026-12-18 确认，已实现）
+### 站内通知（2026-12-25，评审中心已实现）
 
-以下为现行行为。下一版铃铛分类、连续评审及浏览器和飞书推送见[评审通知规划](batch-generation.md#评审通知已确认未实现)。
+每次鹈鹕测试成功、失败或超时后在任务结束事务中按任务编号去重，只通知最终结果。手动重试是新任务。铃铛区分待评审、异常和全部历史；标为已读不等于已评审。正常评审入口沿用同组历史顺序，从通知打开时则跨组合连续评审，其他设备同步移除已评审作品。历史通知、已读异常和被新作品替代的旧作品仍可查。[站内通知操作说明](../../../docs/relay-stations.md#站内通知)
 
-每次鹈鹕测试成功、失败或超时后发一条站内通知。全站顶部铃铛显示未读数，新通知短暂弹出。成功作品尚未判定时通知可查看；选择过关或不过关后通知从列表和未读数中移除。失败或超时通知点击一次标为已读后从列表和未读数中移除。关闭页面后仍可查看未处理通知，同一工作台各设备共享通知及已读状态。服务端在任务结束的事务中按任务编号去重，重试按新任务处理。[站内通知操作说明](../../../docs/relay-stations.md#站内通知)
+[评审通知](batch-generation.md#评审通知)共用 `workspace_notifications` 事件。工作台通过 `GET /api/notifications?view=pending|exceptions|all` 分页，`after` 升序、`before` 倒序；`/#notification=<通知编号>` 登录后用 `GET /api/notifications?id=<通知编号>` 定位历史。链接不携带判定操作或登录信息。
+
+- 自动任务认领事务中，`setPelicanNotificationTrigger` 固化可订阅原因（`first`、`expired`、`count`、`recovery`）。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮各渠道最多一次。执行中追加的原因保留在任务详情，不改变通知分类。沿用终态通知，不在尝试级写入。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。
+- `notifyQualityPaused(ctx, tx, runID)` 在通知事务中按模型认领 `codex_quality_pauses`，首个入口的不过关作品用于定位。各入口出口差异、连续不过关和临时放行不重开周期；已保存渠道有效过关或保存过关路由时清除暂停。`notifyRecoveryExhausted(ctx, tx, runID)` 传计划最后一次失败或判不过关的任务；`notifyReviewReminder(ctx, tx, runID)` 仅为最新未评审的成功作品追加第二轮。通知仍按事件类型和任务编号去重；调用方负责判断业务触发条件与时机。
+- 推送端用 `s.notificationFeed(0, after, "all")` 增量读 `Items` 和 `More`，`ID` 是通知游标，`Event` 为订阅事件，`Round` 为轮次，`Result` 为当时结果（含 `fail` 人工不过关），`Link` 为工作台相对链接。作品提醒须检查 `Pending`，不能以 `Read` 代替。`s.notificationSubscription("browser" 或 "feishu")` 取得渠道配置，用 `Accepts(event)` 检查是否启用并订阅。`GET /api/notifications/subscriptions` 回显两渠道，POST 同路径按 `channel`、`enabled`、`events` 单独保存。
 
 ### 发起检测
 

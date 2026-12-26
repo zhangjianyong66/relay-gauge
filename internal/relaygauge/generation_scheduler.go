@@ -38,10 +38,12 @@ func (s *store) scheduleGenerations() {
 			_ = s.reapStoppedInstances()
 			continue
 		case <-autoCheck.C:
-			_ = s.processAutoPelican(time.Time{})
+			_ = s.processReviewReminders(time.Time{})
+			_ = s.processAutoPelican()
 		case <-retry.C:
+			_ = s.drainAutoPelican()
 		case <-s.schedulerWake:
-			_ = s.processAutoPelican(time.Time{})
+			_ = s.processAutoPelican()
 		}
 		for s.dispatchNextGeneration() {
 		}
@@ -108,8 +110,7 @@ func (s *store) dispatchNextGeneration() bool {
 		if !mine {
 			return nil
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE generation_jobs SET phase = 'running' WHERE run_id = ?", id)
-		return err
+		return startPelicanRun(ctx, tx, id)
 	})
 	if err != nil || task.id == 0 {
 		return false
@@ -127,9 +128,6 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 		JOIN model_fingerprint_runs r ON r.id=c.run_id WHERE r.accepted_instance=?`, instance); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM auto_pelican_targets WHERE instance_id = ? AND run_id IS NULL", instance); err != nil {
-		return err
-	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE run_generation_metrics m JOIN runs r ON r.id = m.run_id
 		JOIN run_owners o ON o.run_id = r.id
@@ -143,6 +141,9 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 		WHERE run_owners.instance_id = ? AND runs.status = 'running'`, stoppedMessage, instance); err != nil {
 		return err
 	}
+	if err := finishInterruptedPelicanRuns(ctx, tx, instance); err != nil {
+		return err
+	}
 	if err := notifyInterruptedRuns(ctx, tx, instance); err != nil {
 		return err
 	}
@@ -154,7 +155,6 @@ func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
 func (s *store) reapStoppedInstances() error {
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT instance_id FROM (SELECT instance_id FROM generation_jobs WHERE phase IN ('queued', 'running')
-			UNION SELECT instance_id FROM auto_pelican_targets WHERE run_id IS NULL
 			UNION SELECT accepted_instance FROM model_fingerprint_runs WHERE status IN ('queued','running')) owners
             WHERE IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), instance_id)) = 1`, instanceLockPrefix)
 		if err != nil {

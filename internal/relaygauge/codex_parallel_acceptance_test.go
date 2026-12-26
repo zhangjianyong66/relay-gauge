@@ -528,7 +528,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		unavailable := start(t, key, relayRequest{model: modelM, label: "unavailable-before-rebind", group: "A", status: http.StatusServiceUnavailable, unavailable: true})
-		if body := readBody(t, unavailable); !strings.Contains(body, `"model_route_unavailable"`) {
+		if body := readBody(t, unavailable); !strings.Contains(body, `"relay_unavailable"`) {
 			t.Fatalf("unavailable route response = %q", body)
 		}
 		choose(t, modelM, "B")
@@ -569,7 +569,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		}
 		key := issue(t, 0)
 		missing := start(t, key, relayRequest{model: missingModel, label: "missing-group", missingGroupID: missingGroupID, status: http.StatusServiceUnavailable})
-		if body := readBody(t, missing); !strings.Contains(body, `"model_route_unavailable"`) {
+		if body := readBody(t, missing); !strings.Contains(body, `"relay_unavailable"`) {
 			t.Fatalf("missing group response = %q", body)
 		}
 		assertRecord(t, missing.id, "error", "不可用")

@@ -71,17 +71,20 @@
   let draftChannels = [];
   let originalChannels = [];
   let routeDetails = new Map();
+  let routeQuality = new Map();
+  let qualitySettings;
+  const qualityPolicy = byId("route-quality-policy");
+  const qualitySave = byId("route-quality-save");
   let candidateRead;
   let keyRevoked = false;
   let keyViewVersion = 0;
   let detectionResume;
   let groupViewOrigin;
 
+  openWorkspaceRoute = (model, onReturn) => showWorkspacePage("models", { model, onReturn });
   const overview = createRelayOverview({
     showPage: showWorkspacePage,
-    openRoute(model, onReturn) {
-      showWorkspacePage("models", { model, onReturn });
-    },
+    openRoute: openWorkspaceRoute,
     refreshSettings: readRelaySettings,
   });
 
@@ -130,7 +133,7 @@
     }
     window.scrollTo(0, 0);
     overview.showPage(page);
-    if (page === "overview" || (page === "models" && !preserveRoutes)) void readRelaySettings();
+    if (page === "overview" || (page === "models" && (!preserveRoutes || qualitySettings))) void readRelaySettings();
     if (page === "official-prices") void officialPrices.open();
     else if (previousPage === "official-prices") officialPrices.leave();
     if (page === "proxies") void proxyUI.open();
@@ -245,6 +248,8 @@
   }
 
   function updateRelayControls() {
+    qualityPolicy.disabled = reading || writing || !qualitySettings;
+    qualitySave.disabled = qualityPolicy.disabled || (!qualitySettings.needs_confirmation && qualitySettings.policy === qualityPolicy.value);
     for (const row of routeRows.values()) {
       for (const button of row.buttons) button.disabled = reading || writing;
     }
@@ -484,7 +489,125 @@
   byId("egress-refresh").addEventListener("click", () => void readEgress());
   window.setInterval(() => {
     if (!document.hidden && egressData?.sites.some(s => s.mode === "auto")) void readEgress();
+    if (!document.hidden && currentPage === "models" && !routeDialog.open &&
+        [...routeDetails.values()].some(channel => Date.parse(channel.override_until) <= Date.now())) {
+      void readRelaySettings();
+    }
   }, 5000);
+
+  function qualityPreview() {
+    const affected = [...routeQuality.values()].filter(route => route.strict_paused).map(route => route.model);
+    return affected.length ? `严格模式可能暂停：${affected.join("、")}。` : "当前没有因严格模式暂停的模型。";
+  }
+
+  function showQualityPolicy() {
+    byId("route-quality").hidden = !qualitySettings;
+    if (!qualitySettings) return;
+    const hints = {
+      strict: "优先过关渠道，其次允许未评审的历史渠道，最后才使用临时放行的不过关渠道；否则暂停转发。",
+      prefer_pass: "优先过关渠道；没有可用的过关渠道时按原顺序转发。",
+      notify_only: "仅提示评审结果，按原顺序转发。",
+    };
+    byId("route-quality-hint").textContent = `${hints[qualityPolicy.value]}独立于自动检测，仅影响新请求。`;
+    const upgrade = qualitySettings.needs_confirmation;
+    const preview = upgrade || (qualityPolicy.value === "strict" && qualitySettings.policy !== "strict");
+    setMessage(byId("route-quality-preview"), preview ?
+      (upgrade ? "升级后保留仅提醒，不会自动切换。请选择并保存策略。" : "") + qualityPreview() : "", true);
+  }
+
+  function applyRouteOverview(result) {
+    const routes = Array.isArray(result?.routes) ? result.routes : [];
+    routeDetails = new Map(routes.flatMap(route =>
+      (route.channels || []).map(channel => [`${route.model}:${channel.group_id}`, channel])));
+    routeQuality = new Map(routes.map(route => [route.model, route]));
+    qualitySettings = result?.quality;
+    if (qualitySettings) qualityPolicy.value = qualitySettings.policy;
+    showQualityPolicy();
+  }
+
+  qualityPolicy.addEventListener("change", () => {
+    showQualityPolicy();
+    updateRelayControls();
+  });
+  qualitySave.addEventListener("click", () => {
+    const policy = qualityPolicy.value;
+    if (policy === "strict" && !window.confirm(`${qualityPreview()}确认对所有新请求启用严格模式？`)) return;
+    void runRelayAction(async () => {
+      await request("/api/codex/quality", { policy });
+      applyRouteOverview(await request(routesPath));
+      renderRoutes();
+      setMessage(relayMessage, "质量策略已保存，所有入口的新请求已生效。");
+    });
+  });
+
+  const overrideMinutes = [15, 30, 60, 120];
+
+  function renderQualityOverride(parent, model, channel, buttons) {
+    const ending = Boolean(channel.override_until);
+    if (!ending && (qualitySettings?.policy !== "strict" || channel.judgment !== "fail" || channel.status !== "available")) return;
+    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
+    const controls = element("div", "route-override");
+    const duration = element("select");
+    if (ending) {
+      controls.append(element("small", "", `放行至 ${clock(Date.parse(channel.override_until))}`));
+    } else {
+      duration.setAttribute("aria-label", `放行时长 ${label}`);
+      duration.append(...overrideMinutes.map(minutes => new Option(`${minutes} 分钟`, String(minutes))));
+      duration.value = "30";
+      controls.append(duration);
+      buttons.push(duration);
+    }
+    const action = routeButton(ending ? "提前结束" : "临时放行", label, () => {
+      const target = { station_id: channel.station_id, group_id: channel.group_id, model };
+      if (!ending) {
+        if (!overrideMinutes.some(minutes => String(minutes) === duration.value)) {
+          setMessage(relayMessage, "请选择有效的临时放行时长。", true);
+          return;
+        }
+        target.minutes = Number(duration.value);
+        if (!window.confirm(`临时放行「${label}」${target.minutes} 分钟？仅在没有过关或未评审渠道时使用，不改变人工结论、技术限制和恢复计划。`)) return;
+      }
+      void runRelayAction(async () => {
+        await request("/api/codex/quality/override", target, { method: ending ? "DELETE" : "POST" });
+        applyRouteOverview(await request(routesPath));
+        renderRoutes();
+        setMessage(relayMessage, `${label} 已${ending ? "结束临时放行" : "临时放行"}，仅影响新请求。`);
+      });
+    });
+    buttons.push(action);
+    controls.append(action);
+    parent.append(controls);
+  }
+
+  function renderRecovery(parent, model, channel, buttons, multiple) {
+    const plan = channel.recovery;
+    if (!plan) return;
+    const labels = { waiting: "等待复测", running: "恢复检测中", review: "等待人工评审", backoff: "技术退避", exhausted: "恢复额度耗尽" };
+    const controls = element("div", "route-override");
+    const due = plan.due_ms ? ` · 最早 ${clock(plan.due_ms)}` : "";
+    controls.append(element("small", "", `${labels[plan.state]}${due} · 剩余 ${plan.remaining}/3`));
+    const target = { station_id: channel.station_id, group_id: channel.group_id, model };
+    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
+    if (multiple && channel.group?.models.includes(model)) {
+      const manual = routeButton("复测此渠道", label, trigger => openWorkspaceDetection(target, trigger, "模型与接入"));
+      buttons.push(manual);
+      controls.append(manual);
+    }
+    if (plan.state === "exhausted") {
+      const restart = routeButton("重启恢复计划", label, () => {
+        if (!window.confirm(`为「${label}」重启恢复计划？30 分钟后可自动复测，重新获得 3 个任务额度。每个任务可能重试并产生费用。`)) return;
+        void runRelayAction(async () => {
+          await request("/api/codex/quality/recovery/restart", { ...target, confirm: true });
+          applyRouteOverview(await request(routesPath));
+          renderRoutes();
+          setMessage(relayMessage, `${label} 已重启恢复计划。`);
+        });
+      });
+      buttons.push(restart);
+      controls.append(restart);
+    }
+    parent.append(controls);
+  }
 
   function renderRoutes() {
     const groups = new Map(settings.groups.map(group => [group.id, group]));
@@ -504,9 +627,15 @@
       const primary = channels[0];
       const group = primary?.group;
       const saved = group || primary?.known;
-      const available = channels.some(channel => channel.group?.models.includes(model));
-      const judgment = available && group && detectionConclusions.get(historyRowKey(group.station_id, group.id, model))?.judgment;
-      const [label, tone] = !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
+      const route = routeQuality.get(model);
+      const selected = channels.find(channel => channel.group_id === route?.selected_group_id);
+      const testChannel = channels.find(channel => channel.group?.models.includes(model) && channel.status === "available") ||
+        channels.find(channel => channel.group?.models.includes(model));
+      const available = testChannel && route?.quality_status !== "unavailable";
+      const judgment = route?.quality_status || (group && detectionConclusions.get(historyRowKey(group.station_id, group.id, model))?.judgment);
+      const [label, tone] = judgment === "paused" ? ["无过关渠道", "warn"] :
+        judgment === "override" ? ["临时放行中", "warn"] :
+        !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
         judgment === "fail" ? ["复测不过关", "warn"] : ["未评审", "pending"];
       const tr = element("tr");
       if (model === targetModel) {
@@ -515,16 +644,19 @@
       }
       const status = element("td");
       status.append(element("span", "route-tag " + tone, label));
-      if (available && judgment !== "pass") status.append(element("small", "", "仍在转发"));
+      if (judgment === "paused") status.append(element("small", "", "已暂停，请复测、修改路由或临时放行"));
+      else if (judgment === "override") status.append(element("small", "", "评审不过关，应急转发中"));
+      else if (available && judgment !== "pass") status.append(element("small", "", "仍在转发，请复测"));
+      if (selected && selected !== primary) status.append(element("small", "", `当前使用渠道 ${selected.position}`));
       const actions = element("div", "route-actions");
       const edit = routeButton("修改", model, () => editRoute(model));
       const remove = routeButton("删除", model, () => confirmRemoval(model));
       const buttons = [edit];
       let retest;
-      if (available) {
-        savedModels.push(model);
+      if (testChannel) {
+        if (available) savedModels.push(model);
         retest = routeButton("复测", model, trigger => {
-          const target = { station_id: group.station_id, group_id: primary.group_id, model };
+          const target = { station_id: testChannel.group.station_id, group_id: testChannel.group_id, model };
           openWorkspaceDetection(target, trigger, "模型与接入", () => {
             routeRows.get(model)?.retest?.focus({ preventScroll: true });
           });
@@ -547,8 +679,13 @@
           const until = channel.frozen_until ? `，恢复 ${clock(Date.parse(channel.frozen_until))}` : "";
           item.append(element("small", "route-channel-frozen", `临时冻结${channel.freeze_reason ? ` · ${routeFailureLabels[channel.freeze_reason] || channel.freeze_reason}` : ""}${until}`));
         } else {
-          item.append(element("small", "route-channel-available", channel.status === "available" ? "可用" : "状态未知"));
+          const review = channel.judgment === "pass" ? "过关" : channel.judgment === "fail" ? "不过关" : "未评审";
+          const detail = channel.status === "available" ? `可用 · ${review}` :
+            channel.status === "egress_unavailable" ? "出口不可用" : channel.status === "unavailable" ? "不可用" : "状态未知";
+          item.append(element("small", channel.judgment === "fail" ? "route-channel-frozen" : "route-channel-available", detail));
         }
+        renderQualityOverride(channels.length === 1 ? status : item, model, channel, buttons);
+        renderRecovery(channels.length === 1 ? status : item, model, channel, buttons, channels.length > 1);
         channelDetails.append(item);
       });
       if (channels.length > 1 || channels.some(channel => channel.status === "frozen")) routeCell.append(channelDetails);
@@ -786,6 +923,7 @@
         setMessage(relayMessage, `已保存 ${model} 的路由。`);
       }
       routeDialog.close();
+      if (qualitySettings) applyRouteOverview(await request(routesPath));
       renderRoutes();
       (routeRows.get(model)?.tr || byId("codex-relay-models-title")).focus();
     }, routeFeedback);
@@ -836,7 +974,7 @@
   }
 
   refreshCodexRelayView = (stationsChanged) => {
-    if (settings && stationsChanged && !reading && !writing) {
+    if (settings && (stationsChanged || (currentPage === "models" && qualitySettings)) && !reading && !writing) {
       // The settings endpoint also checks the group's encrypted upstream key.
       void readRelaySettings();
     }
@@ -853,22 +991,13 @@
     setMessage(relayMessage, "正在读取模型分组…");
     try {
       const result = await request("/api/codex/relay-settings");
-      let routeResult = { routes: [] };
-      if (currentPage === "models" && result.route_channels) {
-        try {
-          routeResult = await request(routesPath);
-        } catch {
-          // Older workbench test seams and older nodes expose route order through
-          // relay-settings only. The route table remains usable without health details.
-        }
-      }
       if (typeof result?.key_id !== "string" || !Array.isArray(result.groups) ||
           !result.routes || typeof result.routes !== "object" || Array.isArray(result.routes) ||
           Object.values(result.routes).some((id) => !Number.isInteger(id) || id <= 0)) {
         throw new Error("工作台返回的模型路由无法识别。");
       }
-      routeDetails = new Map((Array.isArray(routeResult?.routes) ? routeResult.routes : []).flatMap(route =>
-        (route.channels || []).map(channel => [`${route.model}:${channel.group_id}`, channel])));
+      const routeResult = currentPage === "models" && result.route_channels ? await request(routesPath) : null;
+      applyRouteOverview(routeResult);
       if (settings?.key_id !== result.key_id || !result.key_viewable) showKey();
       settings = result;
       setMessage(relayMessage);
@@ -1048,6 +1177,7 @@
       void readRelaySettings();
     } else if (currentPage === "models") {
       void readEgress();
+      if (qualitySettings && !routeDialog.open) void readRelaySettings();
     } else if (currentPage === "requests") {
       void overview.refreshRequests();
     }
@@ -1123,25 +1253,25 @@
   });
   let detectionSettingsOpener;
   const autoEnabled = byId("auto-pelican-enabled");
-  const autoMode = byId("auto-pelican-mode");
-  const autoInterval = byId("auto-pelican-interval");
-  const autoCustom = byId("auto-pelican-custom-interval");
+  const autoValidity = byId("auto-pelican-validity");
+  const autoCooldown = byId("auto-pelican-cooldown");
+  const autoPassSlowdown = byId("auto-pelican-pass-slowdown");
+  const autoPendingLimit = byId("auto-pelican-pending-limit");
+  const autoRecovery = byId("auto-pelican-recovery-enabled");
+  const syncCooldownLimit = () => { autoCooldown.max = autoValidity.value; };
+  autoValidity.addEventListener("input", syncCooldownLimit);
   const autoRequestThreshold = byId("auto-pelican-request-threshold");
   const autoRetryCount = byId("auto-pelican-retry-count");
-  const autoRequestThresholdField = byId("auto-pelican-request-threshold-field");
-  const syncAutoMode = () => {
-    const requestMode = autoMode.value === "requests";
-    byId("auto-pelican-interval-field").hidden = requestMode;
-    autoInterval.disabled = requestMode;
-    autoCustom.hidden = requestMode || autoInterval.value !== "custom";
-    autoCustom.disabled = autoCustom.hidden;
-    autoCustom.required = !autoCustom.hidden;
-    autoRequestThreshold.disabled = !requestMode;
-    autoRequestThresholdField.hidden = !requestMode;
-    autoRequestThreshold.required = requestMode;
-  };
-  autoInterval.addEventListener("change", syncAutoMode);
-  autoMode.addEventListener("change", syncAutoMode);
+  const autoSettings = () => ({
+    auto_pelican_enabled: autoEnabled.checked,
+    auto_pelican_validity_minutes: Number(autoValidity.value),
+    auto_pelican_cooldown_minutes: Number(autoCooldown.value),
+    auto_pelican_request_threshold: Number(autoRequestThreshold.value),
+    auto_pelican_retry_count: Number(autoRetryCount.value),
+    auto_pelican_pass_slowdown: autoPassSlowdown.checked,
+    auto_pelican_pending_limit: autoPendingLimit.checked,
+    auto_pelican_recovery_enabled: autoRecovery.checked,
+  });
   // The settings API requires the original rollback snapshot on every save.
   let legacyProxyURL;
   let savedAuto;
@@ -1157,17 +1287,15 @@
       byId("detection-total-timeout").value = settings.detection_timeouts.total_timeout_ms / 60000;
       byId("detection-idle-timeout").value = settings.detection_timeouts.idle_timeout_ms / 1000;
       autoEnabled.checked = settings.auto_pelican_enabled ?? false;
-      autoMode.value = ["time", "requests"].includes(settings.auto_pelican_mode) ? settings.auto_pelican_mode : "time";
-      const intervalValue = Number(settings.auto_pelican_interval_minutes ?? 5);
-      autoInterval.value = [5, 10, 15, 30, 60, 120].includes(intervalValue) ? String(intervalValue) : "custom";
-      autoCustom.value = autoInterval.value === "custom" ? String(intervalValue) : "";
+      autoValidity.value = String(settings.auto_pelican_validity_minutes ?? 120);
+      autoCooldown.value = String(settings.auto_pelican_cooldown_minutes ?? 15);
+      autoPassSlowdown.checked = settings.auto_pelican_pass_slowdown ?? true;
+      autoPendingLimit.checked = settings.auto_pelican_pending_limit ?? true;
+      autoRecovery.checked = settings.auto_pelican_recovery_enabled ?? true;
       autoRequestThreshold.value = String(settings.auto_pelican_request_threshold ?? 200);
-      autoRetryCount.value = String(settings.auto_pelican_retry_count ?? 0);
-      syncAutoMode();
-      savedAuto = {
-        enabled: autoEnabled.checked, interval: intervalValue, mode: autoMode.value,
-        threshold: Number(autoRequestThreshold.value), retryCount: Number(autoRetryCount.value),
-      };
+      autoRetryCount.value = String(settings.auto_pelican_retry_count ?? 3);
+      syncCooldownLimit();
+      savedAuto = autoSettings();
       detectionTimeoutSave.disabled = false;
     }).catch((error) => {
       setMessage(detectionTimeoutMessage, error.message, true);
@@ -1179,22 +1307,10 @@
     event.preventDefault();
     detectionTimeoutSave.disabled = true;
     detectionTimeoutMessage.hidden = true;
-    const auto = {
-      enabled: autoEnabled.checked,
-      mode: autoMode.value,
-      interval: autoInterval.disabled ? savedAuto.interval : Number(autoInterval.value === "custom" ? autoCustom.value : autoInterval.value),
-      threshold: autoRequestThreshold.disabled ? savedAuto.threshold : Number(autoRequestThreshold.value),
-      retryCount: Number(autoRetryCount.value),
-    };
-    const triggerChanged = ["enabled", "interval", "mode", "threshold"].some((key) => auto[key] !== savedAuto[key]);
+    const auto = autoSettings();
+    const changes = Object.entries(auto).filter(([key, value]) => value !== savedAuto[key]);
     void request("/api/workspace-settings", {
-      ...(triggerChanged && {
-        auto_pelican_enabled: auto.enabled,
-        auto_pelican_interval_minutes: auto.interval,
-        auto_pelican_mode: auto.mode,
-        auto_pelican_request_threshold: auto.threshold,
-      }),
-      ...(auto.retryCount !== savedAuto.retryCount && { auto_pelican_retry_count: auto.retryCount }),
+      ...Object.fromEntries(changes),
       proxy_url: legacyProxyURL,
       total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,
       idle_timeout_ms: Number(byId("detection-idle-timeout").value) * 1000,

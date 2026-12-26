@@ -15,7 +15,7 @@ RelayGauge 是一个可自部署的模型中转与质量检测工作台。你可
 | 中转站管理 | 通过访问令牌或浏览器扩展导入站点，同步分组、模型、报价和专用 Key。 |
 | 模型检测 | 用同一道「鹈鹕骑自行车」题目生成 SVG 动画，跨分组对比，或回看同一模型的历史作品。 |
 | 分组比较 | 按模型和时段对比计算倍率、缓存命中率、首字耗时、输出速度和成功率。 |
-| 模型路由 | 为每个模型安排多个渠道的优先顺序。后续请求会跳过冻结中的渠道。 |
+| 模型路由 | 为每个模型安排多个渠道，跳过冻结渠道，并按[全局质量策略](docs/codex-cli.md#全局质量策略)使用人工评审结果。 |
 | 客户端接入 | 通过统一的 Base URL 和客户端 Key 转发 Responses 和 Chat Completions 请求。 |
 | 用量与费用 | 查看实时负载、请求趋势和单笔 Token 用量，并用可获取的站点账单核对估算费用。 |
 | 代理与线路 | 管理代理节点，比较不同线路到同一站点的延迟，选择直连或代理。 |
@@ -75,7 +75,7 @@ flowchart LR
 | 任务 | 指南 |
 | --- | --- |
 | 维护站点 | [同步分组](docs/relay-stations.md#同步已导入的站点) · [排查导入失败](docs/relay-stations.md#导入失败与日志) · [代理与线路](docs/relay-stations.md#工作台设置与上游代理) |
-| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) |
+| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
 | 分析请求 | [实时负载](docs/codex-cli.md#查看实时负载和分钟趋势) · [缓存指标](docs/codex-cli.md#查看缓存指标) · [渠道统计](docs/codex-cli.md#查看渠道统计) |
 | 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与账单](docs/request-billing.md) · [术语表](GLOSSARY.md) |
 

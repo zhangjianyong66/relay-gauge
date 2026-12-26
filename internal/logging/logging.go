@@ -68,7 +68,11 @@ func ErrorAttrs(err error) []any {
 	if err == nil {
 		return nil
 	}
-	attrs := []any{"error", err.Error(), "error_type", fmt.Sprintf("%T", err)}
+	return append([]any{"error", err.Error()}, ErrorMetadata(err)...)
+}
+
+func ErrorMetadata(err error) []any {
+	attrs := []any{"error_type", fmt.Sprintf("%T", err)}
 	var mysqlError *mysql.MySQLError
 	if errors.As(err, &mysqlError) {
 		attrs = append(attrs, "mysql_code", mysqlError.Number, "sqlstate", string(mysqlError.SQLState[:]))

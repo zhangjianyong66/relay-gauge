@@ -262,7 +262,7 @@ stream_max_retries = 0
 	var failure struct {
 		Error struct{ Code, Message string }
 	}
-	if err := json.Unmarshal(unavailable, &failure); err != nil || failure.Error.Code != "model_route_unavailable" || !strings.Contains(failure.Error.Message, movingModel) {
+	if err := json.Unmarshal(unavailable, &failure); err != nil || failure.Error.Code != "relay_unavailable" || !strings.Contains(failure.Error.Message, movingModel) {
 		t.Fatalf("unavailable route response: %s", unavailable)
 	}
 	read(request(http.MethodDelete, "/api/codex/routes", "", fmt.Sprintf(`{"model":%q}`, extraModel)), http.StatusOK)

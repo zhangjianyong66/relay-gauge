@@ -19,7 +19,8 @@ login.addEventListener("submit", async event => {
       body: JSON.stringify({password: password.value}),
     });
     if (response.ok) {
-      window.location.replace("/");
+      const target = window.location.hash;
+      window.location.replace(/^#notification=[1-9]\d*$/.test(target) ? "/" + target : "/");
       return;
     }
     error.textContent = (await response.json()).error;
