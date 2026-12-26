@@ -37,9 +37,14 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	observer := newTrafficObserver(t)
 	work := newTrafficWorkload(t, meters)
 	defer work.close()
+	var checkID uint64
+	if err := work.check.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
 	var window databaseTrafficWindow
 	window.Warmup = work.run(scenario, warmup)
 	time.Sleep(50 * time.Millisecond)
+	observer.waitForCheckIdle(t, checkID)
 	work.checkMeter.Drain()
 	window.Before = observer.snapshot(t)
 	for _, meter := range meters {
@@ -47,6 +52,7 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	}
 	window.Start = time.Now()
 	window.Work = work.run(scenario, duration)
+	observer.waitForCheckIdle(t, checkID)
 	window.Seconds = time.Since(window.Start).Seconds()
 	for index, meter := range meters {
 		window.Nodes[index] = meter.Drain()
@@ -241,18 +247,29 @@ func newTrafficObserver(t *testing.T) trafficObserver {
 
 func (observer trafficObserver) disconnectedSnapshot(t *testing.T, user string) serverTraffic {
 	t.Helper()
+	observer.waitForSessionState(t, `SELECT NOT EXISTS(
+		SELECT 1 FROM performance_schema.threads WHERE PROCESSLIST_USER = ?
+	)`, user)
+	return observer.snapshot(t)
+}
+
+func (observer trafficObserver) waitForCheckIdle(t *testing.T, checkID uint64) {
+	t.Helper()
+	observer.waitForSessionState(t, `SELECT PROCESSLIST_COMMAND = 'Sleep'
+		FROM performance_schema.threads WHERE PROCESSLIST_ID = ?`, checkID)
+}
+
+func (observer trafficObserver) waitForSessionState(t *testing.T, query string, target any) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	for {
-		var connected bool
-		err := observer.QueryRowContext(ctx, `SELECT EXISTS(
-			SELECT 1 FROM performance_schema.threads WHERE PROCESSLIST_USER = ?
-		)`, user).Scan(&connected)
-		if err != nil {
-			t.Fatalf("waiting for traffic connections to close: %v", err)
+		var ready bool
+		if err := observer.QueryRowContext(ctx, query, target).Scan(&ready); err != nil {
+			t.Fatalf("waiting for traffic session state: %v", err)
 		}
-		if !connected {
-			return observer.snapshot(t)
+		if ready {
+			return
 		}
 		time.Sleep(time.Millisecond)
 	}

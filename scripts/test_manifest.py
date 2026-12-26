@@ -61,6 +61,7 @@ TEST_DOMAINS = (
 )
 
 TRAFFIC_PACKAGE = "./internal/relaygauge"
+TRAFFIC_GO_PACKAGE = "relaygauge/" + TRAFFIC_PACKAGE.removeprefix("./")
 TRAFFIC_CALIBRATIONS = ("TestDBTrafficMySQL", "TestDBTrafficLogMySQL", "TestDBTrafficRankingFallbackMySQL")
 TRAFFIC_WINDOW = "TestDBTrafficWindowMySQL"
 
@@ -108,7 +109,7 @@ FULL_RUNNER_PATHS = frozenset({
     "scripts/runner_evidence.py",
     "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
-    "scripts/db_traffic.py",
+    "scripts/db_traffic.py", "scripts/check_db_traffic.py",
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",
     "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py", "scripts/check_mysql_faults.py",
 })
