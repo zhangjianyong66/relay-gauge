@@ -4,7 +4,7 @@
 
 #333 的[服务连接策略](../../docs/db-connections.md)和[独立实验](../../docs/db-traffic-pools.md)保留主池与独立排名压缩池的默认范围。连接身份验证与汇总可用性是不同判定；读侧断线重试不适用于提交结果未知的写入。未取得完整资源、并发和延迟证据前不扩大默认范围。
 
-#328 已有[后台调度候选](../../docs/db-traffic.md#后台调度候选328)，尚未正式验收；[旧版排名 marker 兼容发现](../../docs/ranking-marker-compatibility.md)合并了空闲查询，但六表顺序读量未降。
+#328 已有[后台调度候选](../../docs/db-traffic.md#后台调度候选328)，尚未正式验收；[旧版排名 marker 兼容发现](../../docs/ranking-marker-compatibility.md)合并了空闲查询。默认仍扫描六表；可独立撤销的索引在隔离实验中降低了顺序读量，未进一步降低 SQL 或字节，不默认安装。
 
 2026-12-25 确认的是[优化目标和范围](https://github.com/zhangjianyong66/relay-gauge/issues/310)，不是已测得的降幅。以下为[基线研究](https://github.com/zhangjianyong66/relay-gauge/issues/311)建议。#326 已实现 Go 采集器和隔离回放，见[实测与复跑](../../docs/db-traffic.md)。目标实例仍需另行授权；不能拿浏览器响应量、主机总流量或单个定时器推算数据库日流量。
 

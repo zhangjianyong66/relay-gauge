@@ -364,4 +364,4 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
    ```
 
 5. 异常时先将 id=1 的 serving 和 enabled 设为 0，切回明细并暂停后台。变更采集仍生效。请求 ID 必须稳定。手改主键、TRUNCATE、级联删除或触发器缺失可能漏记，修复后执行 `UPDATE group_ranking_meta SET serving=0,price_epoch=price_epoch+1,enabled=1 WHERE id=1`。确保有启动时读到 enabled=1 的新节点，重建完成后重复对照。重建会清空并重新生成事实及小时数据。
-6. 完整撤销时先停用汇总并让新版节点以明细模式重启，确认无后台任务、无写入，核对对象归属后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)。脚本按完整安装编写，先禁用汇总，再删除触发器、六个不可见列和辅助表。部分安装只撤销已建对象。复核原始请求、明细排名和业务写入。仅回退应用会留下标记和变更队列。
+6. 完整撤销时先停用汇总并让新版节点以明细模式重启，确认无后台任务、无写入，核对对象归属。若临时库做过[独立 marker 索引实验](ranking-marker-compatibility.md#可选索引安装和独立回退)，先单独撤销索引。之后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)。脚本按完整安装编写，先禁用汇总，再删除触发器、六个不可见列和辅助表。部分安装只撤销已建对象。复核原始请求、明细排名和业务写入。仅回退应用会留下标记和变更队列。
