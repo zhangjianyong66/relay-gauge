@@ -239,6 +239,84 @@ func TestTrafficPageSlowRankingMySQL(t *testing.T) {
 	}
 }
 
+func TestTrafficPageMixedSlowFailureMySQL(t *testing.T) {
+	p := &pageReplay{trafficWorkload: newTrafficWorkload(t, [2]*dbtraffic.Meter{{}, {}})}
+	defer p.close()
+	p.seedPages()
+	// Hold one viewer's group read until the other independent views start.
+	// A slow failed channel read must outlive the watch deadline, not escape it.
+	started := make(chan struct{}, 3)
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/state", "/api/workbench/changes":
+			timeout := time.After(2 * time.Second)
+			for range 3 {
+				select {
+				case <-started:
+				case <-timeout:
+					t.Error("group read blocked independent mixed views")
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+			}
+		case "/api/codex/overview", "/api/codex/overview/live", "/api/codex/requests":
+			started <- struct{}{}
+		case "/api/codex/channel-stats":
+			started <- struct{}{}
+			time.Sleep(3100 * time.Millisecond)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		p.nodes[0].ServeHTTP(w, r)
+	})
+	work := p.watchPage("view-mix", 2*time.Second, [2]http.Handler{slow, p.nodes[1]})
+	page := work.Page
+	if page.Groups != 2 || page.Home != 2 || page.Rankings != 2 || page.Lists != 2 || page.Channels != 1 {
+		t.Errorf("lost mixed reads: %+v", page)
+	}
+	if work.Workspace.Started != 2 || work.Workspace.Completed != 1 || work.Workspace.Errors != 1 || work.Workspace.P95MS < 3100 || work.WatchMS < 3100 {
+		t.Errorf("lost slow failure: watch=%dms rounds=%+v", work.WatchMS, work.Workspace)
+	}
+}
+
+func TestTrafficPageMixedRankingMySQL(t *testing.T) {
+	p := &pageReplay{trafficWorkload: newTrafficWorkload(t, [2]*dbtraffic.Meter{{}, {}})}
+	defer p.close()
+	p.seedPages()
+	// Ranking starts independently of state. Only a server-paged directory
+	// needs the ranking result to identify the visible groups for summary.
+	ranking := make(chan struct{})
+	failed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/state", "/api/workbench/changes":
+			select {
+			case <-ranking:
+			case <-time.After(2 * time.Second):
+				t.Error("ranking blocked on group state")
+			}
+		case "/api/group-rankings":
+			close(ranking)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case "/api/workbench/summary":
+			if pageHistory == "paged" {
+				t.Error("read summary without a valid server page")
+			}
+		}
+		p.nodes[0].ServeHTTP(w, r)
+	})
+	work := p.watchPage("view-mix", 2*time.Second, [2]http.Handler{failed, p.nodes[1]})
+	groups := 2
+	if pageClient == "workbench" && pageHistory == "paged" {
+		groups = 1
+	}
+	page := work.Page
+	if page.Rankings != 1 || page.Groups != groups || page.Home != 2 || page.Lists != 2 || page.Channels != 2 ||
+		work.Workspace.Started != 2 || work.Workspace.Completed != 1 || work.Workspace.Errors != 1 {
+		t.Errorf("wrong ranking failure accounting: %+v rounds=%+v", page, work.Workspace)
+	}
+}
+
 func TestDBTrafficViewsMySQL(t *testing.T) {
 	scenario := os.Getenv("RELAYGAUGE_TEST_TRAFFIC")
 	switch scenario {
@@ -408,7 +486,7 @@ func (v *pageViewer) configuration(version *uint64) bool {
 	return v.state.Prompt != "" && len(v.state.Stations) == 2 && ids[v.trafficGroup] && ids[v.target.GroupID]
 }
 
-func (v *pageViewer) refresh(force bool) bool {
+func (v *pageViewer) refresh(force bool, ranking <-chan bool) bool {
 	if pageClient == "state" {
 		v.state = benchmarkState{}
 		return v.get("/api/state", &v.state) && v.configuration(nil)
@@ -440,6 +518,11 @@ func (v *pageViewer) refresh(force bool) bool {
 		if !slices.Contains(filter.Models, model) {
 			return false
 		}
+	}
+	// On paged entry the browser waits for both the workbench filters and
+	// the ranking directory before requesting the visible groups' works.
+	if v.paged && ranking != nil && !<-ranking {
+		return false
 	}
 	var summary struct {
 		benchmarkState
@@ -825,6 +908,29 @@ func (p *pageReplay) submit() int64 {
 	return id
 }
 
+// Mixed views share a schedule, not a navigation sequence. Only the group
+// refresh mutates viewer state. Join every read, including after a failure.
+func (v *pageViewer) mixedRound(at time.Time, work *pageWork, count func(*int, bool) bool) bool {
+	page := &work.Page
+	var components sync.WaitGroup
+	var ranked, home, list, channels bool
+	directory := make(chan bool, 1) // Legacy state and failed refreshes need not receive.
+	components.Go(func() {
+		ranked = count(&page.Rankings, v.ranking())
+		directory <- ranked
+	})
+	components.Go(func() { home = count(&page.Home, v.home()) })
+	components.Go(func() { list = count(&page.Lists, v.history()) })
+	components.Go(func() { channels = count(&page.Channels, v.channels(at)) })
+	groups := v.refresh(true, directory)
+	if groups {
+		_, _, groups = v.render(page.Works, v.latest, 0)
+		count(&page.Groups, groups)
+	}
+	components.Wait()
+	return groups && ranked && home && list && channels
+}
+
 func (p *pageReplay) watchPage(scenario string, duration time.Duration, handlers [2]http.Handler) pageWork {
 	mix := scenario == "view-mix"
 	home, groups := scenario == "home" || mix, scenario != "home"
@@ -889,7 +995,7 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration, handlers
 			time.Sleep(min(100*time.Millisecond, time.Until(at)))
 			v := viewers[index]
 			if v.versions.Revision == nil || *v.versions.Revision < revision {
-				if !v.refresh(false) || *v.versions.Revision < revision {
+				if !v.refresh(false, nil) || *v.versions.Revision < revision {
 					p.t.Fatal("workbench event did not refresh")
 				}
 			}
@@ -937,10 +1043,14 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration, handlers
 				mu.Lock()
 				page.MaxLagMS = max(page.MaxLagMS, began.Sub(at).Milliseconds())
 				mu.Unlock()
+				if mix {
+					reads.record(began, v.mixedRound(at, &result, count))
+					return
+				}
 				ok := true
 				if groups || tick == 0 {
 					if groups || pageClient == "state" {
-						ok = v.refresh(mix) && (groups || len(v.state.Runs) == page.Works)
+						ok = v.refresh(false, nil) && (groups || len(v.state.Runs) == page.Works)
 					} else {
 						ok = v.configuration(nil)
 					}
@@ -966,12 +1076,8 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration, handlers
 					})
 					return
 				}
-				if groups && (tick == 0 || mix) {
+				if groups && tick == 0 {
 					ok = count(&page.Rankings, v.ranking()) && ok
-				}
-				if mix {
-					ok = count(&page.Lists, v.history()) && ok
-					ok = count(&page.Channels, v.channels(at)) && ok
 				}
 				reads.record(began, ok)
 			})
